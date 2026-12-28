@@ -208,7 +208,10 @@ namespace InariOnline.Game.Coop
         private int _sceneSyncMoveCount;
         private int _teleportCount;
         private string _lastRequestedHostScene = string.Empty;
+        private string _lastLoggedHostScene = string.Empty;
         private bool _storySyncApplied;
+        private bool _joinSyncCompleted;      // 首次加入同步（跳过房主已过剧情 + 传送到房主位置）是否已完成
+        private bool _allowSnapshotTeleport = true; // 仅在首次加入同步时用快照位置对齐一次
         public StorySyncMsg PendingStorySync { get; private set; }
         public bool SyncStoryEnabled { get; set; } = true;
         public string HostSceneName => _hostSceneName;
@@ -265,12 +268,23 @@ namespace InariOnline.Game.Coop
             try
             {
                 string scene = baseline != null ? Encoding.UTF8.GetString(baseline) : string.Empty;
-                if (!string.IsNullOrEmpty(scene) && scene != _hostSceneName)
+                if (string.IsNullOrEmpty(scene)) return;
+                if (_joinSyncCompleted)
+                {
+                    // 首次加入同步完成后，房主后续切换场景不再同步给客人，避免把进度领先的客人拉回房主场景
+                    if (scene != _hostSceneName && scene != _lastLoggedHostScene)
+                    {
+                        _lastLoggedHostScene = scene;
+                        CoopLog.I($"[SceneSync] 已过首次加入同步，忽略房主后续场景变化（房主现在 {scene}，客人保持本地进度）");
+                    }
+                    return;
+                }
+                if (scene != _hostSceneName)
                 {
                     if (_hostSceneName != scene) { _lastRequestedHostScene = string.Empty; _sceneSyncMoveCount = 0; }
                     _hostSceneName = scene;
                     _sceneSynced = false;
-                    CoopLog.I($"[SceneSync] 收到房主当前场景：{_hostSceneName}");
+                    CoopLog.I($"[SceneSync] 收到房主当前场景（仅首次加入同步使用）：{_hostSceneName}");
                     TrySyncScene();
                 }
             }
@@ -361,6 +375,7 @@ namespace InariOnline.Game.Coop
         /// <summary>客人端场景同步：本地场景与房主不一致时，调用游戏原生 MoveScene 切到房主的关卡场景。</summary>
         public void TrySyncScene()
         {
+            if (_joinSyncCompleted) return;
             if (string.IsNullOrEmpty(_hostSceneName)) return;
             try
             {
@@ -377,7 +392,11 @@ namespace InariOnline.Game.Coop
                         _lastRequestedHostScene = _hostSceneName;
                         CoopLog.I($"[SceneSync] 客人本地已处于房主场景 {_hostSceneName}");
                     }
-                    if (!_sceneSynced) _sceneSynced = true;
+                    if (!_sceneSynced)
+                    {
+                        _sceneSynced = true;
+                        CoopLog.I($"[SceneSync] 首次加入同步的场景部分完成（{_hostSceneName}），之后不再跟随房主切换场景");
+                    }
                     return;
                 }
 
@@ -422,6 +441,10 @@ namespace InariOnline.Game.Coop
                 }
                 _sceneSynced = true;
 
+                // 只有在“首次加入同步”时用快照里的克隆体位置把客人对齐到房主身边一次；
+                // 之后不再用快照拉客人位置（否则进度领先的客人会被不断拉回房主处）。
+                if (!_allowSnapshotTeleport || _joinSyncCompleted) return;
+
                 bool found = false;
                 float x = 0f, y = 0f;
                 for (int i = 0; i < snap.Players.Length; i++)
@@ -435,13 +458,12 @@ namespace InariOnline.Game.Coop
                 Vector3 cur = machine.transform.position;
                 Vector2 delta = new Vector2(cur.x - x, cur.y - y);
                 float dist = delta.magnitude;
-                float threshold = _teleportCount == 0 ? 0.5f : 3.0f; // 首次对齐立即传送；之后只纠偏大偏差
-                if (dist <= threshold) return;
-
+                _allowSnapshotTeleport = false;
+                _joinSyncCompleted = true;
                 _teleportCount++;
                 _nextTeleportAllowed = Time.unscaledTime + 1.5f;
-                CoopLog.I($"[SceneSync] 客人本地角色对齐到房主位置 ({x:0.0},{y:0.0})，原位置 ({cur.x:0.0},{cur.y:0.0})，偏差 {dist:0.00}（第 {_teleportCount} 次）");
-                machine.OnTeleport(new Vector3(x, y, cur.z), false);
+                CoopLog.I($"[SceneSync] 首次加入同步：客人角色对齐到房主位置 ({x:0.0},{y:0.0})（原位置 {cur.x:0.0},{cur.y:0.0}，偏差 {dist:0.00}）；之后不再自动拉回");
+                if (dist > 0.25f) machine.OnTeleport(new Vector3(x, y, cur.z), false);
             }
             catch (Exception ex)
             {

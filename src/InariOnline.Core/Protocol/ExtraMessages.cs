@@ -209,3 +209,23 @@ namespace InariOnline.Core.Protocol
         }
     }
 }
+
+namespace InariOnline.Core.Protocol
+{
+    /// <summary>客人→房主：本地触发了一段剧情（全员共同剧情开启时，由房主裁决并广播给所有人同时播放）。</summary>
+    public sealed class CutsceneTriggerMsg
+    {
+        public string Key = string.Empty;
+        public byte[] Encode()
+        {
+            var w = new PacketWriter(80); w.WriteByte((byte)MsgId.CutsceneTrigger); w.WriteString(Key, ProtocolConstants.MaxStringBytes); return w.ToArray();
+        }
+        public static bool TryDecode(PacketReader r, out CutsceneTriggerMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadString(ProtocolConstants.MaxStringBytes, out var key) || !r.IsAtEnd) return false;
+            msg = new CutsceneTriggerMsg { Key = key };
+            return true;
+        }
+    }
+}

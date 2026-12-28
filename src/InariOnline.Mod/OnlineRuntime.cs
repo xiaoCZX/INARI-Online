@@ -476,6 +476,47 @@ namespace InariOnline.Mod
             foreach (var id in _joinedScratch) _hostSession.SendControl(id, bytes);
         }
 
+        // ---- 全员共同剧情（CutsceneSync） ----
+
+        private static void OnLocalCutscenePlayed(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return;
+            if (Role == LobbyRole.Host) HostBroadcastCutsceneStart(key, 0);
+            else if (Role == LobbyRole.Guest && _clientSession != null)
+            {
+                _clientSession.SendControl(new CutsceneTriggerMsg { Key = key }.Encode());
+                InariOnlinePlugin.Log.LogInfo($"[Cutscene] 客人本地上报剧情触发：{key}");
+            }
+        }
+
+        private static void HostHandleCutsceneTrigger(byte pid, CutsceneTriggerMsg msg)
+        {
+            if (msg != null) HostBroadcastCutsceneStart(msg.Key, pid);
+        }
+
+        private static void HostBroadcastCutsceneStart(string key, byte triggerFrom)
+        {
+            if (_hostSession == null || string.IsNullOrEmpty(key)) return;
+            var rules = CoopRuntime.Rules;
+            if (rules == null || !rules.CoopCutsceneAllPlayers)
+            {
+                InariOnlinePlugin.Log.LogInfo($"[Cutscene] 全员共同剧情未开启，忽略剧情同步 {key}");
+                return;
+            }
+            // 房主本地也播放同一段剧情（抑制再次上报）
+            CutsceneSync.PlayRemote(key);
+            var bytes = new CutsceneSyncMsg { Action = 0, Key = key }.Encode();
+            _hostSession.GetJoinedPlayerIds(_joinedScratch);
+            int sent = 0;
+            foreach (var id in _joinedScratch)
+            {
+                if (triggerFrom != 0 && id == triggerFrom) continue; // 触发者已经在播放
+                _hostSession.SendControl(id, bytes);
+                sent++;
+            }
+            InariOnlinePlugin.Log.LogInfo($"[Cutscene] 全员共同剧情：广播剧情 {key}（触发者 P{triggerFrom}），已通知 {sent} 位客人");
+        }
+
         // ---- 房主：BOSS 战状态扫描 + 召集处理 ----
 
         private static void HostPollGather()
@@ -1034,6 +1075,8 @@ namespace InariOnline.Mod
             _hostSession.GatherResponded += (pid, msg) => HostHandleGatherResponse(pid, msg);
             _hostSession.BossGoRequested += pid => HostHandleBossGo(pid);
             _hostSession.ChatSendRequested += (pid, msg) => HostAcceptChat(pid, msg != null ? msg.Text : string.Empty);
+            _hostSession.CutsceneTriggerReceived += (pid, msg) => HostHandleCutsceneTrigger(pid, msg);
+            CutsceneSync.LocalCutscenePlayed = OnLocalCutscenePlayed;
             ResetGatherState();
             ResetChatState();
             AddLocalSystemChat("房间已创建，等待好友加入");
@@ -1156,6 +1199,11 @@ namespace InariOnline.Mod
                 if (st == SessionState.InGame) { Status = "已进入游戏：你的操作正在同步给房主"; AddLocalSystemChat("已进入游戏，你的操作正在同步给房主"); }
             };
             _clientSession.BaselineApplied += bytes => InariOnlinePlugin.Log.LogInfo($"[Session] 客人收到基线 {bytes.Length} 字节");
+            _clientSession.CutsceneSyncReceived += msg =>
+            {
+                if (msg != null && msg.Action == 0) CutsceneSync.PlayRemote(msg.Key);
+            };
+            CutsceneSync.LocalCutscenePlayed = OnLocalCutscenePlayed;
             _clientSession.StorySyncReceived += msg =>
             {
                 if (_clientGame != null) _clientGame.ApplyStorySync(msg);
@@ -1231,6 +1279,7 @@ namespace InariOnline.Mod
         private static void DisposeHostTunnel()
         {
             ResetGatherState();
+            CutsceneSync.LocalCutscenePlayed = null;
             try { _hostSession?.Dispose(); } catch { }
             _hostSession = null;
             _hostAdapter = null;
@@ -1247,6 +1296,7 @@ namespace InariOnline.Mod
         private static void DisposeClientTunnel()
         {
             ResetGatherState();
+            CutsceneSync.LocalCutscenePlayed = null;
             try { _clientSession?.Dispose(); } catch { }
             _clientSession = null;
             try { _clientGame?.Dispose(); } catch { }

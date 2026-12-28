@@ -608,9 +608,11 @@ namespace InariOnline.Mod
                 if (!string.IsNullOrEmpty(_joinCodeMessage)) Label(0f, ref y, W, Muted(_joinCodeMessage), BodyScale, null, 4f);
                 if (!string.IsNullOrEmpty(OnlineRuntime.LastInviteMessage)) Label(0f, ref y, W, Teal(OnlineRuntime.LastInviteMessage), BodyScale, null, 4f);
                 DrawMembers(lobby, ref y, W);
-                if (Button(new Rect(0f, y, W, 52f), $"剧情与房主同步：{(InariOnlinePlugin.Cfg.SyncStoryWithHost.Value ? "开" : "关")}")) ToggleStorySetting(InariOnlinePlugin.Cfg.SyncStoryWithHost, false);
+                float sh = (W - 12f) / 2f;
+                if (Button(new Rect(0f, y, sh, 52f), $"全员共同剧情：{(InariOnlinePlugin.Cfg.CoopCutsceneAllPlayers.Value ? "开" : "关")}")) ToggleStorySetting(InariOnlinePlugin.Cfg.CoopCutsceneAllPlayers, true);
+                if (Button(new Rect(sh + 12f, y, sh, 52f), $"剧情与房主同步：{(InariOnlinePlugin.Cfg.SyncStoryWithHost.Value ? "开" : "关")}")) ToggleStorySetting(InariOnlinePlugin.Cfg.SyncStoryWithHost, false);
                 y += 60f;
-                Label(0f, ref y, W, Muted("剧情同步只在客人加入房间时执行一次：跳过房主已经过的剧情，并把客人传送到房主位置。"), BodyScale, null, 6f);
+                Label(0f, ref y, W, Muted("全员共同剧情（只取房主设置，默认关）：任意一人触发新剧情时所有人同时播放。剧情与房主同步：仅在客人加入房间时执行一次，跳过房主已过的剧情并传送到房主位置。"), BodyScale, null, 6f);
                 string status;
                 string sub;
                 if (OnlineRuntime.HostInGame || (OnlineRuntime.HostInLoading && OnlineRuntime.HostPeerCount > 0))
@@ -633,10 +635,13 @@ namespace InariOnline.Mod
             {
                 Label(0f, ref y, W, Teal("已加入房间"), BodyScale, null, 6f);
                 DrawMembers(lobby, ref y, W);
-                if (Button(new Rect(0f, y, W, 52f), $"剧情与房主同步：{(InariOnlinePlugin.Cfg.SyncStoryWithHost.Value ? "开" : "关")}")) ToggleStorySetting(InariOnlinePlugin.Cfg.SyncStoryWithHost, false);
+                float gh = (W - 12f) / 2f;
+                if (Button(new Rect(0f, y, gh, 52f), $"剧情与房主同步：{(InariOnlinePlugin.Cfg.SyncStoryWithHost.Value ? "开" : "关")}")) ToggleStorySetting(InariOnlinePlugin.Cfg.SyncStoryWithHost, false);
+                GUI.Box(new Rect(gh + 12f, y, gh, 52f), GUIContent.none, t.Box);
+                t.Text.DrawSingle(gh + 24f, y + 17f, $"全员共同剧情：{(OnlineRuntime.RoomCoopCutscene ? "开" : "关")}（房主设置）", BodyScale, PixelTheme.ColMuted, gh - 20f);
                 y += 60f;
-                Label(0f, ref y, W, Muted("开启后，你加入房间时会跳过房主已经过的剧情，并被传送到房主位置。"), BodyScale, null, 6f);
-                if (Button(new Rect(0f, y, (W - 12f) / 2f, 54f), "离开房间", true, true)) OnlineRuntime.LeaveFromUi();
+                Label(0f, ref y, W, Muted("剧情与房主同步：加入房间时执行一次，跳过房主已过的剧情并传送到房主位置。"), BodyScale, null, 6f);
+                if (Button(new Rect(0f, y, gh, 54f), "离开房间", true, true)) OnlineRuntime.LeaveFromUi();
                 y += 66f;
                 string status;
                 string sub;
@@ -754,7 +759,7 @@ namespace InariOnline.Mod
                 $"{Gold("规则")} 死亡：模式 {(int)cfg.DeathMode.Value}（{penalty}）",
                 $"追赶传送：{(cfg.CatchUpEnabled.Value ? "开" : "关")}，相差 ≥ {cfg.CatchUpGapThreshold.Value} 点，限制 {limit}；强制 {(cfg.ForceTeleportEnabled.Value ? $"开（超过 {cfg.ForceTeleportGapThreshold.Value} 点，{cfg.ForceTeleportCountdownSeconds.Value:0.#}s）" : "关")}",
                 $"联机平衡：{cfg.BuildBalanceOptions().Describe(cfg.MaxPlayers.Value)}",
-                $"剧情同步（仅客人加入时执行）：与房主同步={(cfg.SyncStoryWithHost.Value ? "开" : "关")}",
+                $"剧情：与房主同步（仅加入时执行）={(cfg.SyncStoryWithHost.Value ? "开" : "关")}，全员共同剧情={(OnlineRuntime.RoomCoopCutscene ? "开" : "关")}（房主设置）",
                 $"记号归属：{(CoopRuntime.AuthoritativeMarkRules ? "已启用" : "未启用")} · 已登记 {CoopRuntime.Marks.GetAllOwners().Count} 个");
 
             Label(0f, ref y, W, Muted($"字体：{t.Text.Status}"), BodyScale, null, 2f);

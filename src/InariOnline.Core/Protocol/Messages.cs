@@ -54,6 +54,7 @@ namespace InariOnline.Core.Protocol
         ChatSend = 0x67,
         ChatBroadcast = 0x68,
         StorySyncData = 0x69,
+        CutsceneTrigger = 0x6A,
         RejoinRequest = 0x50,
         RejoinAccepted = 0x51,
         RejoinRejected = 0x52

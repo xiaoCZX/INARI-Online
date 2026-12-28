@@ -122,6 +122,13 @@
   3. 客人关闭该开关时：忽略剧情记录与跳过，仅保留必要的场景/位置同步（仍可正常操作同步）。
 - 新增协议消息 `StorySyncData(0x69)`；日志前缀 `[StorySync]`。
 
+## 3.12 剧情同步只在加入时一次；恢复“全员共同剧情”（2026-12-29）
+
+- **“剧情与房主同步”只在客人首次加入房间/开局时执行一次**：房主后续切换场景不再把客人拉过去（`ApplyBaseline` 在 `_joinSyncCompleted` 后忽略房主场景变化）；快照位置对齐只做首次一次（把客人传到房主身边），之后不再用快照拉客人位置，避免进度领先的客人被传回房主处。
+- **恢复“全员共同剧情”开关与功能**：房主大厅可切换（默认关，只取房主设置，写入 `SessionRules.CoopCutsceneAllPlayers`）；客人端只读显示。
+  - 实现：Harmony 后置补丁 `TimelineModulePlayer.Play`（可选补丁，已实测 OK，共 5 个补丁）→ `CutsceneSync.NotifyLocalPlayed` 上报剧情 key（Timeline ID 或层级路径）；房主用 `CutsceneSync.PlayRemote(key)` 本地播放并广播 `CutsceneSyncMsg(Action=0)`，客人收到后在本地 `Resources.FindObjectsOfTypeAll<TimelineModulePlayer>()` 找到同 ID 的剧情调用 `Play()` 同时播放；客人本地触发时通过 `CutsceneTriggerMsg(0x6A)` 上报房主统一广播。远程播放加抑制标记防止回环；仅过场类时间线（CutSceneMode/InGameCutSceneMode/FreeCutSceneMode）参与同步。
+  - 限制：找不到同 ID 剧情（双方不在同一场景/该剧情不在本地场景中）时只记录日志；各玩家可自行手动跳过本地过场，暂不强制同步“跳过”动作。
+
 ## 4. 尚未实现 / 下一步（按优先级）
 
 1. **E1/E2/E3：双人角色同场与输入接管（最大工作项）**

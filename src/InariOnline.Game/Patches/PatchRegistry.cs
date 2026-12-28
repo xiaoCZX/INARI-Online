@@ -56,6 +56,7 @@ namespace InariOnline.Game.Patches
             new Descriptor { Name = "BossShuriken.RequestShuriken (mark ownership)", PatchType = typeof(Patch_BossShuriken_RequestShuriken), Required = true },
             new Descriptor { Name = "EnemyWeakPoint.ResetWeakPoint (mark reset)", PatchType = typeof(Patch_EnemyWeakPoint_Reset), Required = true },
             new Descriptor { Name = "DamageReactionModule.TriggerWeakPointExplosion (detonation eligibility)", PatchType = typeof(Patch_DamageReaction_TriggerWeakPointExplosion), Required = true },
+            new Descriptor { Name = "TimelineModulePlayer.Play (all-player cutscene sync, optional)", PatchType = typeof(Patch_TimelineModulePlayer_Play), Required = false },
         };
 
         public static PatchReport ApplyAll(Harmony harmony)

@@ -83,6 +83,7 @@ namespace InariOnline.Core.Net
         public event Action<byte, GatherResponseMsg> GatherResponded;
         public event Action<byte> BossGoRequested;
         public event Action<byte, ChatSendMsg> ChatSendRequested;
+        public event Action<byte, CutsceneTriggerMsg> CutsceneTriggerReceived;
 
         public HostSession(IPacketTransport transport, IHostGame game, HostOptions options)
         {
@@ -200,6 +201,13 @@ namespace InariOnline.Core.Net
                     if (ChatSendMsg.TryDecode(r, out var chat))
                     {
                         if (_peers.TryGetValue(peerId, out var pc) && pc.Joined) ChatSendRequested?.Invoke(peerId, chat);
+                    }
+                    else InvalidPackets++;
+                    break;
+                case MsgId.CutsceneTrigger:
+                    if (CutsceneTriggerMsg.TryDecode(r, out var ct))
+                    {
+                        if (_peers.TryGetValue(peerId, out var pt) && pt.Joined) CutsceneTriggerReceived?.Invoke(peerId, ct);
                     }
                     else InvalidPackets++;
                     break;
