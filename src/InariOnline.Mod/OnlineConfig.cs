@@ -11,6 +11,8 @@ namespace InariOnline.Mod
         public ConfigEntry<bool> Enabled { get; }
         public ConfigEntry<int> MaxPlayers { get; }
 
+        public ConfigEntry<int> PanelFontScale { get; }
+        public ConfigEntry<int> ChatFontScale { get; }
         public ConfigEntry<bool> SyncStoryWithHost { get; }
         public ConfigEntry<bool> CoopCutsceneAllPlayers { get; }
 
@@ -50,6 +52,8 @@ namespace InariOnline.Mod
             _file = cfg;
             Enabled = cfg.Bind("General", "Enabled", true, "模组总开关；关闭后等同原版单机。");
             MaxPlayers = cfg.Bind(new ConfigDefinition("Network", "MaxPlayers"), 2, new ConfigDescription("房间人数上限（含房主）。v1 先验收 2 人合作，允许 2–4。", new AcceptableValueRange<int>(2, 4)));
+            PanelFontScale = cfg.Bind(new ConfigDefinition("Ui", "PanelFontScale"), 2, new ConfigDescription("联机面板（房间/设置/诊断）字号倍率：1=小(12px) 2=标准(24px) 3=大(36px)。", new AcceptableValueRange<int>(1, 3)));
+            ChatFontScale = cfg.Bind(new ConfigDefinition("Ui", "ChatFontScale"), 2, new ConfigDescription("留言板字号倍率：1=小(12px) 2=标准(24px) 3=大(36px)。", new AcceptableValueRange<int>(1, 3)));
             SyncStoryWithHost = cfg.Bind("Story", "SyncStoryWithHost", true, "剧情与房主同步（仅在客人加入房间时执行一次）：跳过房主已经过的剧情，并把客人传送到房主位置。");
             CoopCutsceneAllPlayers = cfg.Bind("Story", "CoopCutsceneAllPlayers", false, "全员共同剧情（只取房主设置，默认关闭）：开启后任意一名玩家触发新剧情时，所有玩家同时播放同一段剧情（除非各自手动跳过）。");
             BalanceEnabled = cfg.Bind("Rules.CoopBalance", "Enabled", false, "联机平衡（可选，默认关闭）：开启后对怪物血量与韧性条应用下面的增幅。");

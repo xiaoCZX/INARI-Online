@@ -23,6 +23,8 @@ namespace InariOnline.Game.Coop
     {
         private readonly HashSet<byte> _joined = new HashSet<byte>();
         private readonly HashSet<byte> _spawned = new HashSet<byte>();
+        private readonly HashSet<byte> _present = new HashSet<byte>();
+        private bool _inGame;
         private readonly Dictionary<byte, Vector3> _lastPos = new Dictionary<byte, Vector3>();
         private readonly Dictionary<byte, Vector3> _lastVel = new Dictionary<byte, Vector3>();
         private float _lastCollectTime = -1f;
@@ -34,12 +36,14 @@ namespace InariOnline.Game.Coop
         public void OnPlayerJoined(byte playerId)
         {
             _joined.Add(playerId);
+            _present.Add(playerId);
             CoopLog.I($"[NetGame] 客人 P{playerId} 通过会话校验加入房间");
         }
 
         public void OnPlayerLeft(byte playerId, DisconnectReasonCode reason)
         {
             _joined.Remove(playerId);
+            _present.Remove(playerId);
             if (_spawned.Remove(playerId))
             {
                 _lastPos.Remove(playerId);
@@ -172,9 +176,44 @@ namespace InariOnline.Game.Coop
             return msg;
         }
 
+        /// <summary>客人在场状态：客人退出存档回到标题时隐藏/移除克隆角色（仍留在房间）；重新进入游戏时再生成。</summary>
+        public void SetPlayerPresent(byte playerId, bool present)
+        {
+            if (!_joined.Contains(playerId)) return;
+            if (present)
+            {
+                _present.Add(playerId);
+                if (_inGame && !_spawned.Contains(playerId))
+                {
+                    SpawnClone(playerId);
+                    CoopLog.I($"[NetGame] 客人 P{playerId} 回到游戏，重新生成克隆角色");
+                }
+            }
+            else
+            {
+                _present.Remove(playerId);
+                if (_spawned.Remove(playerId))
+                {
+                    _lastPos.Remove(playerId);
+                    _lastVel.Remove(playerId);
+                    PlayerCloneService.Despawn(playerId);
+                    CoopLog.I($"[NetGame] 客人 P{playerId} 退出存档回到标题，已移除其克隆角色（仍在房间内）");
+                }
+            }
+        }
+
+        private void SpawnClone(byte p)
+        {
+            var offset = new Vector3(1.5f * p, 0f, 0f);
+            var h = PlayerCloneService.Spawn(p, offset, out var error);
+            if (h != null) _spawned.Add(p);
+            else CoopLog.W($"[NetGame] 为客人 P{p} 生成克隆角色失败：{error}");
+        }
+
         /// <summary>一轮游戏结束回到房间（房间不关闭）：移除本轮为客人生成的克隆角色，保留已加入玩家列表，下一轮重新生成。</summary>
         public void ResetRound()
         {
+            _inGame = false;
             foreach (var p in new List<byte>(_spawned))
             {
                 _lastPos.Remove(p);
@@ -191,13 +230,16 @@ namespace InariOnline.Game.Coop
             Rules = rules ?? new SessionRules();
             CoopRuntime.Rules = Rules;
             _lastCollectTime = -1f;
+            _inGame = true;
             foreach (var p in _joined)
             {
                 if (_spawned.Contains(p)) continue;
-                var offset = new Vector3(1.5f * p, 0f, 0f);
-                var h = PlayerCloneService.Spawn(p, offset, out var error);
-                if (h != null) _spawned.Add(p);
-                else CoopLog.W($"[NetGame] 为客人 P{p} 生成克隆角色失败：{error}");
+                if (!_present.Contains(p))
+                {
+                    CoopLog.I($"[NetGame] 客人 P{p} 当前不在游戏中（在标题页），暂不生成克隆角色");
+                    continue;
+                }
+                SpawnClone(p);
             }
             CoopLog.I($"[NetGame] 会话开始：规则 死亡模式={Rules.DeathMode} 惩罚={Rules.DeathPenaltyEnabled} 追赶={Rules.CatchUpEnabled} 平衡={Rules.BalanceEnabled}，已生成克隆 {_spawned.Count} 个");
         }

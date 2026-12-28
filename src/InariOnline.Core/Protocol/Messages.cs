@@ -56,6 +56,7 @@ namespace InariOnline.Core.Protocol
         StorySyncData = 0x69,
         CutsceneTrigger = 0x6A,
         ReturnToLobby = 0x6B,
+        PlayerPresence = 0x6C,
         RejoinRequest = 0x50,
         RejoinAccepted = 0x51,
         RejoinRejected = 0x52

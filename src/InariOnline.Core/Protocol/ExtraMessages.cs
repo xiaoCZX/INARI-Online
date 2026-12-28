@@ -249,3 +249,20 @@ namespace InariOnline.Core.Protocol
         }
     }
 }
+
+namespace InariOnline.Core.Protocol
+{
+    /// <summary>客人→房主：客人在房主世界里是否“在场”（进入关卡 / 退出存档回到标题）。房主据此显示或移除客人克隆角色，但保留房间成员身份。</summary>
+    public sealed class PlayerPresenceMsg
+    {
+        public bool InGame;
+        public byte[] Encode() { var w = new PacketWriter(4); w.WriteByte((byte)MsgId.PlayerPresence); w.WriteBool(InGame); return w.ToArray(); }
+        public static bool TryDecode(PacketReader r, out PlayerPresenceMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadBool(out var inGame) || !r.IsAtEnd) return false;
+            msg = new PlayerPresenceMsg { InGame = inGame };
+            return true;
+        }
+    }
+}

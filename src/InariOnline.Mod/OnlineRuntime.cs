@@ -127,6 +127,7 @@ namespace InariOnline.Mod
         private static bool _hostSelfInBoss;
         private static float _gatherNoticeUntil;
         private static float _guestAutoLeaveAt;
+        private static bool _guestPresenceInGame;
         public static bool SelfInBossFight { get; private set; }
         public static bool BossFightActive { get; private set; }
         public static bool CanGoToBoss { get; private set; }
@@ -865,6 +866,17 @@ namespace InariOnline.Mod
                 _clientPump?.Poll();
                 _clientTransport?.Poll();
                 _clientSession?.Tick(Time.deltaTime);
+                // 客人在场状态上报：进入关卡 / 退出存档回标题（会话仍是 InGame，但房主需要据此显示/移除客人克隆角色）
+                if (_clientSession != null && _clientSession.State == SessionState.InGame && _clientGame != null)
+                {
+                    bool inGameMode = IsLocalInGameMode();
+                    if (inGameMode != _guestPresenceInGame)
+                    {
+                        _guestPresenceInGame = inGameMode;
+                        try { _clientSession.SendControl(new PlayerPresenceMsg { InGame = inGameMode }.Encode()); } catch (Exception) { }
+                        InariOnlinePlugin.Log.LogInfo($"[Presence] 客人上报：{(inGameMode ? "已进入游戏" : "已退出存档回到标题")}");
+                    }
+                }
                 if (PendingInvite != null && Time.unscaledTime > PendingInviteDeadline) { PendingInvite = null; PendingInviteDeadline = 0f; }
                 if (_guestAutoLeaveAt > 0f && Time.unscaledTime >= _guestAutoLeaveAt)
                 {
@@ -1145,6 +1157,11 @@ namespace InariOnline.Mod
             _hostSession.BossGoRequested += pid => HostHandleBossGo(pid);
             _hostSession.ChatSendRequested += (pid, msg) => HostAcceptChat(pid, msg != null ? msg.Text : string.Empty);
             _hostSession.CutsceneTriggerReceived += (pid, msg) => HostHandleCutsceneTrigger(pid, msg);
+            _hostSession.PlayerPresenceReceived += (pid, inGame) =>
+            {
+                InariOnlinePlugin.Log.LogInfo($"[Presence] 客人 P{pid} {(inGame ? "进入游戏" : "退出存档回到标题")}");
+                try { _hostGame?.SetPlayerPresent(pid, inGame); } catch (Exception) { }
+            };
             CutsceneSync.LocalCutscenePlayed = OnLocalCutscenePlayed;
             ResetGatherState();
             ResetChatState();
@@ -1286,6 +1303,7 @@ namespace InariOnline.Mod
                 try { _clientGame?.ExitSaveToMainMenu(); } catch (Exception) { }
                 try { _clientGame?.ResetForNextRound(); } catch (Exception) { }
                 PendingInvite = null; PendingInviteDeadline = 0f;
+                _guestPresenceInGame = false;
                 ResetGatherState();
                 CanGoToBoss = false; SelfInBossFight = false; BossFightActive = false;
                 Status = "房主结束了本轮游戏，房间保持开放，等待房主再次开始游戏";
@@ -1386,6 +1404,7 @@ namespace InariOnline.Mod
             _clientAdapter = null;
             _clientHostPeer = null;
             _guestAutoLeaveAt = 0f;
+            _guestPresenceInGame = false;
             if (_clientTransport != null) { try { _clientTransport.Dispose(); } catch { } _clientTransport = null; }
             if (_clientPump != null) { try { _clientPump.Dispose(); } catch { } _clientPump = null; }
             _clientLink = null;
