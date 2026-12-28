@@ -220,6 +220,9 @@ namespace InariOnline.Steam
         public ulong ConnectionId => _connectionId;
         public ulong RemoteSteamId => _remoteSteamId;
         public bool IsConnected => _state == ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_Connected;
+        public bool IsClosed => _state == ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_ClosedByPeer ||
+                                _state == ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_ProblemDetectedLocally ||
+                                (_connectionId == 0);
         public ESteamNetworkingConnectionState State => _state;
 
         internal SteamSnsLink(SteamSnsListener listener, ulong remoteSteamId, bool outbound, bool forceRelay, uint connectionId = 0)

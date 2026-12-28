@@ -101,6 +101,8 @@ namespace InariOnline.Mod
         private static NetPeer _clientHostPeer;
 
         private static float _nextRelayPoll;
+        private static float _clientTunnelStartedAt;
+        private static bool _clientTunnelTimedOut;
         private static float _nextOwnerCheck;
         private static bool _wasRelayReady;
 
@@ -277,6 +279,14 @@ namespace InariOnline.Mod
             }
             else if (Role == LobbyRole.Guest)
             {
+                if (_clientPump != null && _clientPump.State != ClientPumpState.Open && !_clientTunnelTimedOut && !TunnelReady &&
+                    Time.unscaledTime - _clientTunnelStartedAt > 20f)
+                {
+                    _clientTunnelTimedOut = true;
+                    Status = "连接房主超时：请确认双方网络正常，然后离开房间重试。";
+                    InariOnlinePlugin.Log.LogWarning("[Tunnel] 客人隧道 20 秒内未完成建立，判定超时");
+                    try { _clientLink?.Close(0, "connect timeout"); } catch { }
+                }
                 _clientPump?.Poll();
                 _clientTransport?.Poll();
                 if (now >= _nextOwnerCheck && Lobby != null && Lobby.CurrentLobbyId != 0)
@@ -534,9 +544,19 @@ namespace InariOnline.Mod
                 ModVersion = GameBuildCatalog.ModVersion
             };
             _clientPump = new ClientPump(_clientLink, hello);
+            _clientTunnelStartedAt = Time.unscaledTime;
+            _clientTunnelTimedOut = false;
             _clientPump.Opened += OnClientPumpOpened;
             _clientPump.Rejected += OnClientPumpRejected;
-            _clientPump.Closed += reason => InariOnlinePlugin.Log.LogWarning($"[Tunnel] 客人隧道关闭：{reason}");
+            _clientPump.Closed += reason =>
+            {
+                InariOnlinePlugin.Log.LogWarning($"[Tunnel] 客人隧道关闭：{reason}");
+                if (!_clientTunnelTimedOut && _clientPump != null && _clientPump.State == ClientPumpState.Closed)
+                {
+                    TunnelReady = false;
+                    Status = "连接房主失败：对方可能已离开房间，或网络无法建立 P2P 连接。请离开房间后重试。";
+                }
+            };
 
             _clientTransport = new LiteNetTransport();
             _clientTransport.StartClient();

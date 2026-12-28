@@ -65,6 +65,8 @@ namespace InariOnline.Transport
             if (_disposed) return;
             if (State == ClientPumpState.Rejected || State == ClientPumpState.Closed) return;
 
+            // 外层 SNS 连接可能仍在 Connecting/FindingRoute：此时 IsConnected=false 但 IsClosed=false，必须继续等待，
+            // 不能当成断开处理（真实 Steam P2P 建连需要时间；旧实现会在这里误判 sns-closed 导致永远连不上）。
             if (!_helloSent && _link.IsConnected)
             {
                 if (!_link.Send(_helloBytes, _helloBytes.Length, reliable: true))
@@ -78,16 +80,20 @@ namespace InariOnline.Transport
             // 先读取连接上已有的消息：即使底层刚刚关闭，也要先把 Reject/Welcome 读出来
             if (_helloSent && DrainLinkMessages()) return;
 
-            if (!_link.IsConnected)
+            if (_link.IsClosed)
             {
                 TransitionClosed("sns-closed");
                 return;
+            }
+            if (!_link.IsConnected)
+            {
+                return; // 仍在建立 P2P 连接（Connecting / FindingRoute）
             }
 
             if (State == ClientPumpState.Open)
             {
                 DrainLoopback();
-                if (!_link.IsConnected)
+                if (_link.IsClosed || !_link.IsConnected)
                 {
                     if (DrainLinkMessages()) return;
                     TransitionClosed("sns-closed");

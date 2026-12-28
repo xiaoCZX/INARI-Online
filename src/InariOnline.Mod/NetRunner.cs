@@ -310,8 +310,8 @@ namespace InariOnline.Mod
                 DrawMembers(lobby, ref y, W);
                 if (Button(new Rect(0f, y, (W - 12f) / 2f, 54f), "离开房间", true, true)) OnlineRuntime.LeaveFromUi();
                 y += 66f;
-                string status = OnlineRuntime.TunnelReady ? Success("已连接房主，等待房主开始游戏") : "正在连接房主……";
-                Box(0f, ref y, W, status, Muted("若长时间没有反应，请确认双方网络正常后重新加入。"));
+                string status = OnlineRuntime.TunnelReady ? Success("已连接房主，等待房主开始游戏") : (OnlineRuntime.Busy ? "正在加入房间……" : OnlineRuntime.Status);
+                Box(0f, ref y, W, status, Muted(OnlineRuntime.TunnelReady ? "现在可以等待房主开始游戏了。" : "若超过 20 秒没有反应，会提示连接失败；请离开房间后重新加入。"));
             }
 
             FinishLobby(ref y);

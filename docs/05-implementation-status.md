@@ -79,6 +79,14 @@
   - 另提供“复制加入码 / 输入加入码加入”：房主复制大厅 ID，好友在大厅界面粘贴后点“加入”（走 `JoinLobby` + `io_proto/io_game` 版本校验）。
 - 用户截图已确认：游戏关卡内按 `F7` 生成的 P1 克隆体可见、可被脚本输入驱动移动与攻击（E1/E2 初步通过）；仍需修正单玩家硬编码访问点并接入网络输入。
 
+## 3.7 双机实测 bug 修复（2026-12-29）
+
+- **好友列表误报离线**：游戏本身不请求好友信息，`GetFriendPersonaState` 本地缓存为空导致在线好友显示“离线”。改为对每位好友 `RequestUserInformation` + `RequestFriendRichPresence`，监听 `PersonaStateChange_t`，好友列表打开期间每秒刷新；状态返回前显示“获取状态中…”，邀请按钮始终可用。
+- **客人隧道秒断（`sns-closed`）**：真实 Steam P2P 的 `ConnectP2P` 会先经历 Connecting/FindingRoute（`IsConnected=false` 但未关闭），旧 `ClientPump.Poll` 把它误判为已断开，导致 `ClientSession` 永远等不到隧道（日志表现为 `客人隧道关闭：sns-closed` 出现在 `FindingRoute -> Connected` 之前）。新增 `ISnsLink.IsClosed` 区分“建立中”和“已关闭”，ClientPump 在建立中只等待；新增 `DelayedConnectTests` 回归测试。
+- 客人侧增加 20 秒建连超时与失败/断开的中文状态提示，并显示在大厅界面。
+- “复制加入码”增加醒目提示；Steam 加入失败原因（如房间不存在/已关闭、已满、未开放）映射为中文并显示。
+- 测试总数：**81 通过 / 0 失败**。
+
 ## 4. 尚未实现 / 下一步（按优先级）
 
 1. **E1/E2/E3：双人角色同场与输入接管（最大工作项）**

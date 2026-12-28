@@ -14,6 +14,8 @@ namespace InariOnline.Transport
         ulong ConnectionId { get; }
         ulong RemoteSteamId { get; }
         bool IsConnected { get; }
+        /// <summary>连接是否已经明确关闭/失败（与“仍在 Connecting/FindingRoute 建立中”区分）。</summary>
+        bool IsClosed { get; }
         /// <summary>发送一条有边界的消息。reliable=false 时应使用 Unreliable|NoNagle|NoDelay。</summary>
         bool Send(byte[] data, int length, bool reliable);
         /// <summary>非阻塞取出一条消息；返回 0 表示当前没有消息。lane 为 SNS 泳道号（0=隧道，1=语音）。</summary>
@@ -177,6 +179,9 @@ namespace InariOnline.Transport
         {
             get { lock (_gate) return Connected && !_closed && Peer != null && Peer.Connected && !Peer._closed; }
         }
+
+        // 内存链路没有 Connecting/FindingRoute 阶段：未连接即视为已关闭
+        public bool IsClosed => !IsConnected;
 
         public bool Send(byte[] data, int length, bool reliable)
         {
