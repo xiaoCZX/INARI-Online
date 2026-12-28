@@ -33,6 +33,10 @@
       <HintPath>$(GameManagedDir)\UnityEngine.AudioModule.dll</HintPath>
       <Private>false</Private>
     </Reference>
+    <Reference Include="UnityEngine.Physics2DModule">
+      <HintPath>$(GameManagedDir)\UnityEngine.Physics2DModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
     <Reference Include="Inari.Runtime">
       <HintPath>$(GameManagedDir)\Inari.Runtime.dll</HintPath>
       <Private>false</Private>

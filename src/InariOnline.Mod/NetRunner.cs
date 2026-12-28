@@ -295,7 +295,7 @@ namespace InariOnline.Mod
             try
             {
                 var gm = Singleton<GameManager>.Instance;
-                if (gm == null) return;
+                if (gm == null || gm.PlayMode != PlayMode.GameMode) return; // 退出存档/主菜单/加载等非游戏模式不显示名牌
                 Camera cam = gm.MainCamera != null ? gm.MainCamera : Camera.main;
                 if (cam == null) return;
                 if (role == LobbyRole.Host)
@@ -309,8 +309,11 @@ namespace InariOnline.Mod
                 }
                 else if (role == LobbyRole.Guest)
                 {
+                    // 客人端：本地角色 + 房主操控角色的镜像（快照驱动）
                     byte self = OnlineRuntime.LocalPlayerIdValue;
                     if (self < 4 && gm.PlayerStateMachine != null) DrawNameplateFor(cam, self, gm.PlayerStateMachine.transform);
+                    var hostView = CoopRemotePlayerView.HostTransform;
+                    if (hostView != null && self != 0) DrawNameplateFor(cam, 0, hostView);
                 }
             }
             catch (Exception) { }
@@ -318,7 +321,7 @@ namespace InariOnline.Mod
 
         private void DrawNameplateFor(Camera cam, byte playerId, Transform target)
         {
-            if (target == null) return;
+            if (target == null || !target.gameObject.activeInHierarchy) return;
             var t = _theme;
             Vector3 world = target.position + Vector3.up * 1.55f;
             Vector3 sp = cam.WorldToScreenPoint(world);

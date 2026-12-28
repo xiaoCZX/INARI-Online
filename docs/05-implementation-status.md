@@ -129,6 +129,13 @@
   - 实现：Harmony 后置补丁 `TimelineModulePlayer.Play`（可选补丁，已实测 OK，共 5 个补丁）→ `CutsceneSync.NotifyLocalPlayed` 上报剧情 key（Timeline ID 或层级路径）；房主用 `CutsceneSync.PlayRemote(key)` 本地播放并广播 `CutsceneSyncMsg(Action=0)`，客人收到后在本地 `Resources.FindObjectsOfTypeAll<TimelineModulePlayer>()` 找到同 ID 的剧情调用 `Play()` 同时播放；客人本地触发时通过 `CutsceneTriggerMsg(0x6A)` 上报房主统一广播。远程播放加抑制标记防止回环；仅过场类时间线（CutSceneMode/InGameCutSceneMode/FreeCutSceneMode）参与同步。
   - 限制：找不到同 ID 剧情（双方不在同一场景/该剧情不在本地场景中）时只记录日志；各玩家可自行手动跳过本地过场，暂不强制同步“跳过”动作。
 
+## 3.13 退出存档/主菜单名牌、房主退出联动、客人看到房主角色（2026-12-29）
+
+- **主菜单残留名牌**：`DrawNameplates` 现在只在 `PlayMode == GameMode` 且对象激活时绘制；退出存档/回主菜单/加载中不再显示玩家名字、信号与气泡。
+- **房主退出存档 → 客人自动退出**：房主端检测到 `GameMode → MenuMode`（退出存档回主菜单）时向客人发 `SessionEnd("房主结束了游戏")` + 系统留言，0.8 秒后关闭房间；客人收到会话结束/连接关闭后在游戏中自动发布 `GameInGame2MainMenuScenarioEvent` 回到主菜单，并自动离开房间。房主直接关闭游戏进程时，客人由 SNS 断开触发同样的自动退出。
+- **客人端显示房主操控的角色**：`CoopRemotePlayerView` 在客人端克隆一个只做显示的房主角色镜像（关闭玩法/输入/碰撞/物理/相机，仅保留外观），位置/朝向由快照 `PlayerId=0` 驱动；房主名牌、四格信号与发言气泡也显示在这个镜像角色头顶。客人离开/会话结束/退出存档时销毁镜像。
+- 场景/位置同步、全员共同剧情等保持 3.12 的行为；测试 92 通过。注意：若本机测试目录仍开着游戏，`tools/build.ps1` 的自动部署会因文件占用失败，重新解压新测试包或关掉游戏后再运行 `tools/build.ps1` 即可。
+
 ## 4. 尚未实现 / 下一步（按优先级）
 
 1. **E1/E2/E3：双人角色同场与输入接管（最大工作项）**

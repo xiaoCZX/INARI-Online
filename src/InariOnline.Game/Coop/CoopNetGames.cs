@@ -260,6 +260,52 @@ namespace InariOnline.Game.Coop
             LastSnapshot = snap;
             SnapshotsReceived++;
             SyncLocalPlayerFromSnapshot(snap);
+            SyncHostViewFromSnapshot(snap);
+        }
+
+        /// <summary>客人端显示房主操控的角色：用快照里的 PlayerId=0 状态驱动一个只做显示的克隆镜像。</summary>
+        private void SyncHostViewFromSnapshot(Snapshot snap)
+        {
+            try
+            {
+                var gm = Singleton<GameManager>.Instance;
+                if (gm == null || gm.PlayMode != PlayMode.GameMode) return;
+                for (int i = 0; i < snap.Players.Length; i++)
+                {
+                    if (snap.Players[i].PlayerId == 0)
+                    {
+                        CoopRemotePlayerView.UpdateFromSnapshot(gm, snap.Players[i]);
+                        return;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                CoopLog.W("[HostView] 更新房主角色镜像异常：" + ex.Message);
+            }
+        }
+
+        /// <summary>会话结束（房主退出存档/关闭房间/掉线）时，客人自动退出当前存档回到主菜单。</summary>
+        public bool ExitSaveToMainMenu()
+        {
+            try
+            {
+                CoopRemotePlayerView.Destroy();
+                var gm = Singleton<GameManager>.Instance;
+                if (gm == null) return false;
+                if (gm.PlayMode == PlayMode.MenuMode || gm.PlayMode == PlayMode.LoadingMode || gm.PlayMode == PlayMode.ReStartMode)
+                {
+                    return false; // 已经在主菜单/加载中，无需退出存档
+                }
+                CoopLog.I("[Session] 房主已退出或会话结束，客人自动退出存档回到主菜单");
+                EventBus.Publish(new DHUtil.Scenario.GameInGame2MainMenuScenarioEvent());
+                return true;
+            }
+            catch (Exception ex)
+            {
+                CoopLog.W("[Session] 客人自动退出存档异常：" + ex.GetType().Name + ": " + ex.Message);
+                return false;
+            }
         }
 
         public void ApplyBaseline(byte[] baseline)
@@ -570,6 +616,7 @@ namespace InariOnline.Game.Coop
             _sampler?.Dispose();
             _sampler = null;
             _samplerOwner = null;
+            CoopRemotePlayerView.Destroy();
         }
     }
 }

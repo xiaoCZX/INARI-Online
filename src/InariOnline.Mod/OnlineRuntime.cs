@@ -126,6 +126,8 @@ namespace InariOnline.Mod
         private static float _nextBossScan;
         private static bool _hostSelfInBoss;
         private static float _gatherNoticeUntil;
+        private static float _hostLeavePendingAt;
+        private static float _guestAutoLeaveAt;
         public static bool SelfInBossFight { get; private set; }
         public static bool BossFightActive { get; private set; }
         public static bool CanGoToBoss { get; private set; }
@@ -783,7 +785,24 @@ namespace InariOnline.Mod
                     InariOnlinePlugin.Log.LogInfo($"[Session] 检测到房主进入游戏模式（场景 {sceneName}），会话状态={(_hostSession != null ? _hostSession.State.ToString() : "null")}");
                     if (_hostSession != null && _hostSession.State == SessionState.Lobby) TryBeginHostLoad(sceneName);
                 }
+                if (!inGame && _hostWasInGameMode)
+                {
+                    bool hostReturnedToMenu = false;
+                    try { var gm0 = Singleton<GameManager>.Instance; hostReturnedToMenu = gm0 != null && gm0.PlayMode == PlayMode.MenuMode; } catch (Exception) { }
+                    if (hostReturnedToMenu && Lobby != null && Lobby.Role == LobbyRole.Host)
+                    {
+                        InariOnlinePlugin.Log.LogInfo("[Session] 检测到房主退出存档回到主菜单，结束联机会话并通知客人退出");
+                        HostBroadcastSystemChat("房主结束了游戏，房间即将关闭");
+                        try { _hostSession?.EndSession("房主结束了游戏"); } catch (Exception) { }
+                        _hostLeavePendingAt = Time.unscaledTime + 0.8f;
+                    }
+                }
                 _hostWasInGameMode = inGame;
+                if (_hostLeavePendingAt > 0f && Time.unscaledTime >= _hostLeavePendingAt)
+                {
+                    _hostLeavePendingAt = 0f;
+                    LeaveFromUi("已退出游戏，房间已关闭");
+                }
                 if (_hostBeginLoadPending && _hostSession != null && _hostSession.State == SessionState.Lobby && _hostSession.JoinedPlayerCount > 0 && inGame)
                 {
                     TryBeginHostLoad(sceneName);
@@ -803,6 +822,11 @@ namespace InariOnline.Mod
                 _clientTransport?.Poll();
                 _clientSession?.Tick(Time.deltaTime);
                 if (PendingInvite != null && Time.unscaledTime > PendingInviteDeadline) { PendingInvite = null; PendingInviteDeadline = 0f; }
+                if (_guestAutoLeaveAt > 0f && Time.unscaledTime >= _guestAutoLeaveAt)
+                {
+                    _guestAutoLeaveAt = 0f;
+                    LeaveFromUi("房主已退出，已离开房间");
+                }
                 if (now >= _nextOwnerCheck && Lobby != null && Lobby.CurrentLobbyId != 0)
                 {
                     _nextOwnerCheck = now + 2f;
@@ -1177,8 +1201,10 @@ namespace InariOnline.Mod
             };
             _clientGame.OnSessionEndedCallback = msg =>
             {
-                Status = "加入会话失败或已结束：" + msg;
+                Status = "房主已退出或会话已结束：" + msg;
                 InariOnlinePlugin.Log.LogWarning("[Session] 客人会话结束：" + msg);
+                try { _clientGame?.ExitSaveToMainMenu(); } catch (Exception) { }
+                _guestAutoLeaveAt = Time.unscaledTime + 0.6f; // 下一帧起自动离开房间
             };
             _clientSession = new ClientSession(_clientAdapter, _clientGame, new ClientOptions
             {
@@ -1286,6 +1312,7 @@ namespace InariOnline.Mod
             _hostGame = null;
             _hostBeginLoadPending = false;
             _hostWasInGameMode = false;
+            _hostLeavePendingAt = 0f;
             _hostPeers.Clear();
             if (_hostTransport != null) { try { _hostTransport.Dispose(); } catch { } _hostTransport = null; }
             if (_hostPump != null) { try { _hostPump.Dispose(); } catch { } _hostPump = null; }
@@ -1303,6 +1330,7 @@ namespace InariOnline.Mod
             _clientGame = null;
             _clientAdapter = null;
             _clientHostPeer = null;
+            _guestAutoLeaveAt = 0f;
             if (_clientTransport != null) { try { _clientTransport.Dispose(); } catch { } _clientTransport = null; }
             if (_clientPump != null) { try { _clientPump.Dispose(); } catch { } _clientPump = null; }
             _clientLink = null;
