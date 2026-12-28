@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Net;
 using System.Security.Cryptography;
 using System.Threading.Tasks;
@@ -9,6 +10,7 @@ using InariOnline.Game;
 using InariOnline.Steam;
 using InariOnline.Transport;
 using LiteNetLib;
+using Steamworks;
 using UnityEngine;
 
 namespace InariOnline.Mod
@@ -102,6 +104,104 @@ namespace InariOnline.Mod
         private static float _nextOwnerCheck;
         private static bool _wasRelayReady;
 
+        public sealed class FriendEntry
+        {
+            public ulong SteamId;
+            public string Name;
+            public string Status;
+            public bool PlayingThisGame;
+        }
+
+        public static string LastInviteMessage { get; private set; } = string.Empty;
+        private static ulong? _pendingLaunchLobbyId;
+
+        /// <summary>Steam 好友列表（供无覆盖层时的 UI 内邀请）；正在玩本游戏/在线的好友排前面。</summary>
+        public static List<FriendEntry> GetFriendsForInvite()
+        {
+            var list = new List<FriendEntry>();
+            if (!Attached) return list;
+            try
+            {
+                int count = SteamFriends.GetFriendCount(EFriendFlags.k_EFriendFlagImmediate);
+                for (int i = 0; i < count; i++)
+                {
+                    var id = SteamFriends.GetFriendByIndex(i, EFriendFlags.k_EFriendFlagImmediate);
+                    if (!id.IsValid()) continue;
+                    string name = SteamFriends.GetFriendPersonaName(id);
+                    var state = SteamFriends.GetFriendPersonaState(id);
+                    bool playing = false;
+                    if (SteamFriends.GetFriendGamePlayed(id, out var info))
+                    {
+                        uint app = info.m_gameID.AppID().m_AppId;
+                        playing = app == 5573140u || app == 3910680u;
+                    }
+                    string status = playing ? "正在玩 INARI" : (state == EPersonaState.k_EPersonaStateOffline || state == EPersonaState.k_EPersonaStateInvisible ? "离线"
+                        : state == EPersonaState.k_EPersonaStateOnline ? "在线" : state == EPersonaState.k_EPersonaStateBusy ? "忙碌" : state == EPersonaState.k_EPersonaStateAway ? "离开" : state == EPersonaState.k_EPersonaStateSnooze ? "打盹" : "在线");
+                    list.Add(new FriendEntry { SteamId = id.m_SteamID, Name = string.IsNullOrEmpty(name) ? id.m_SteamID.ToString() : name, Status = status, PlayingThisGame = playing });
+                }
+                list.Sort((a, b) =>
+                {
+                    int c = b.PlayingThisGame.CompareTo(a.PlayingThisGame);
+                    if (c != 0) return c;
+                    bool ao = a.Status != "离线", bo = b.Status != "离线";
+                    c = bo.CompareTo(ao);
+                    if (c != 0) return c;
+                    return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+                });
+            }
+            catch (Exception ex)
+            {
+                InariOnlinePlugin.Log.LogWarning("[Online] 读取好友列表失败：" + ex.Message);
+            }
+            return list;
+        }
+
+        /// <summary>不依赖 Steam 覆盖层：通过 InviteUserToGame 发送带 "+connect_lobby" 的邀请，对方在 Steam 中接受后游戏会收到回调或带参数启动。</summary>
+        public static bool InviteFriend(ulong steamId)
+        {
+            if (!Attached || Lobby == null || Lobby.Role != LobbyRole.Host || Lobby.CurrentLobbyId == 0)
+            {
+                LastInviteMessage = "请先创建房间";
+                return false;
+            }
+            try
+            {
+                string connect = "+connect_lobby " + Lobby.CurrentLobbyId.ToString(CultureInfo.InvariantCulture);
+                bool ok = SteamFriends.InviteUserToGame(new CSteamID(steamId), connect);
+                string name = SteamFriends.GetFriendPersonaName(new CSteamID(steamId));
+                LastInviteMessage = ok ? $"已向 {name} 发送邀请，等待对方接受…" : $"邀请发送失败（{name} 可能离线）";
+                InariOnlinePlugin.Log.LogInfo($"[Lobby] InviteUserToGame({steamId}) ok={ok} connect=\"{connect}\"");
+                return ok;
+            }
+            catch (Exception ex)
+            {
+                LastInviteMessage = "邀请发送失败：" + ex.Message;
+                InariOnlinePlugin.Log.LogWarning("[Lobby] InviteUserToGame 异常：" + ex.Message);
+                return false;
+            }
+        }
+
+        private static void ParseLaunchArgsOnce()
+        {
+            try
+            {
+                var args = Environment.GetCommandLineArgs();
+                for (int i = 0; i < args.Length - 1; i++)
+                {
+                    if (string.Equals(args[i], "+connect_lobby", StringComparison.OrdinalIgnoreCase) &&
+                        ulong.TryParse(args[i + 1], NumberStyles.None, CultureInfo.InvariantCulture, out var lobbyId) && lobbyId != 0)
+                    {
+                        _pendingLaunchLobbyId = lobbyId;
+                        InariOnlinePlugin.Log.LogInfo($"[Online] 启动参数携带邀请大厅：{lobbyId}");
+                        break;
+                    }
+                }
+            }
+            catch (Exception)
+            {
+            }
+        }
+
         public static void Poll()
         {
             var gate = InariOnlinePlugin.State.Gate;
@@ -126,6 +226,14 @@ namespace InariOnline.Mod
                     _wasRelayReady = ready;
                     InariOnlinePlugin.Log.LogInfo("[Online] 中继网络访问 " + (ready ? "就绪" : "未就绪") + "：" + relayText);
                 }
+            }
+
+            if (_pendingLaunchLobbyId.HasValue && !Busy && Role == LobbyRole.None)
+            {
+                ulong lobbyId = _pendingLaunchLobbyId.Value;
+                _pendingLaunchLobbyId = null;
+                InariOnlinePlugin.Log.LogInfo($"[Online] 处理启动参数邀请，加入大厅 {lobbyId}");
+                JoinFromUi(lobbyId);
             }
 
             if (Role == LobbyRole.Host)
@@ -161,6 +269,7 @@ namespace InariOnline.Mod
                 Lobby = new SteamLobbyService(state.Fingerprint.ShortTag);
                 Lobby.InviteJoinRequested += OnInviteJoinRequested;
                 Attached = true;
+                ParseLaunchArgsOnce();
                 SteamGateway.RequestRelayAccess(out var relayText);
                 RelayStatus = relayText;
                 Status = "Steam 已就绪";
@@ -211,6 +320,7 @@ namespace InariOnline.Mod
             try
             {
                 LeaveLocalSession();
+                LastInviteMessage = string.Empty;
                 Status = "正在创建大厅…";
                 var id = await Lobby.HostAsync(InariOnlinePlugin.Cfg.MaxPlayers.Value, publicLobby: false, allowLateJoin: true);
                 try

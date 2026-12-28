@@ -68,6 +68,17 @@
 - 实测 Unity 6 下 `Font.CreateDynamicFontFromOSFont` 对私有/用户级字体不可用（文字不渲染/行高为 0）。改为 `tools/bake_zpix_atlas.py` 预烘焙 7544 字形的 `zpix-atlas.png` + `.tsv`，由 `ZpixBitmapFont` 用 `GUI.DrawTextureWithTexCoords` 逐字绘制；无需安装系统字体。
 - 已截图确认 F8/F9 面板以 Zpix 像素字体 + 像素边框正常显示。`assets/fonts/zpix.ttf` 仅作为烘焙源保留，运行时不再加载。
 
+## 3.6 UI 与邀请体验修正（2026-12-28 晚）
+
+- **默认不弹窗**：联机大厅与诊断面板启动时均隐藏；左上角常驻一个半透明像素风按钮“联机 F8”，点击或按 `F8` 打开大厅，`F9` 打开诊断。
+- **字号放大**：正文字号 2x（24px 像素字形）、标题 3x（36px），窗口加宽到 924px；Zpx 位图字体，实机截图确认清晰可读。
+- **玩家界面去技术化**：大厅只保留“创建房间/搜索房间/加入码/邀请好友/复制加入码/房间成员/友好状态”；版本指纹、SteamID、nonce、补丁名、回环泵/LiteNetLib 等技术信息全部移到 F9 诊断面板（默认隐藏）与日志。
+- **无 Steam 覆盖层时的邀请方案**：
+  - 房主点“邀请好友”打开 UI 内好友列表（`GetFriendCount/GetFriendByIndex/GetFriendPersonaName/GetFriendGamePlayed`，正在玩 INARI 的好友排前），点“邀请”调用 `SteamFriends.InviteUserToGame(friend, "+connect_lobby <lobbyId>")`，不依赖覆盖层；
+  - 好友在 Steam 中接受邀请：游戏运行中走 `GameLobbyJoinRequested_t` 回调自动加入；游戏未运行则由 Steam 带 `+connect_lobby <id>` 启动，插件解析启动参数自动加入；
+  - 另提供“复制加入码 / 输入加入码加入”：房主复制大厅 ID，好友在大厅界面粘贴后点“加入”（走 `JoinLobby` + `io_proto/io_game` 版本校验）。
+- 用户截图已确认：游戏关卡内按 `F7` 生成的 P1 克隆体可见、可被脚本输入驱动移动与攻击（E1/E2 初步通过）；仍需修正单玩家硬编码访问点并接入网络输入。
+
 ## 4. 尚未实现 / 下一步（按优先级）
 
 1. **E1/E2/E3：双人角色同场与输入接管（最大工作项）**

@@ -32,6 +32,7 @@ namespace InariOnline.Mod
         public GUIStyle ButtonHover { get; private set; }
         public GUIStyle ButtonActive { get; private set; }
         public GUIStyle ButtonDisabled { get; private set; }
+        public GUIStyle TextField { get; private set; }
 
         private Texture2D _panelTex, _boxTex, _buttonTex, _buttonHoverTex, _buttonActiveTex, _buttonDisabledTex;
 
@@ -87,6 +88,25 @@ namespace InariOnline.Mod
             ButtonHover = MakeButtonStyle(_buttonHoverTex);
             ButtonActive = MakeButtonStyle(_buttonActiveTex);
             ButtonDisabled = MakeButtonStyle(_buttonDisabledTex);
+
+            TextField = new GUIStyle
+            {
+                font = GUI.skin.font,
+                fontSize = 24,
+                richText = false,
+                alignment = TextAnchor.MiddleLeft,
+                border = new RectOffset(4, 4, 4, 4),
+                padding = new RectOffset(10, 10, 6, 6),
+                clipping = TextClipping.Clip
+            };
+            TextField.normal.background = _boxTex;
+            TextField.focused.background = _boxTex;
+            TextField.hover.background = _boxTex;
+            TextField.active.background = _boxTex;
+            TextField.normal.textColor = ColText;
+            TextField.focused.textColor = ColGold;
+            TextField.hover.textColor = ColText;
+            TextField.active.textColor = ColText;
         }
 
         private static GUIStyle MakeButtonStyle(Texture2D tex)

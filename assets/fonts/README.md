@@ -2,7 +2,7 @@
 
 - 文件：`zpix.ttf`（v3.3.0，字族名 `Zpix`，4,681,088 字节）
 - 来源：https://github.com/SolidZORO/zpix-pixel-font （Release v3.3.0）
-- 用途：`InariOnline.Mod` 的像素风 IMGUI 界面。运行时由 `PixelTheme` 用 `AddFontResourceExW(..., FR_PRIVATE)` 以进程私有方式加载，不写入系统字体目录、退出不残留。
+- 用途：`InariOnline.Mod` 的像素风 IMGUI 界面。**运行时不直接加载 TTF**：`tools/bake_zpix_atlas.py` 把字形预烘焙为 `zpix-atlas.png` + `zpix-atlas.tsv`（7544 字形，12px，1-bit 像素），由 `ZpixBitmapFont` 逐字绘制，无需安装系统字体。`zpix.ttf` 仅作为重新烘焙的源文件保留。
 
 ## 授权（重要）
 
