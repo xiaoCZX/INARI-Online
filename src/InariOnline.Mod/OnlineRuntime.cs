@@ -1,0 +1,488 @@
+using System;
+using System.Collections.Generic;
+using System.Net;
+using System.Security.Cryptography;
+using System.Threading.Tasks;
+using BepInEx.Logging;
+using InariOnline.Core.GameBuild;
+using InariOnline.Game;
+using InariOnline.Steam;
+using InariOnline.Transport;
+using LiteNetLib;
+using UnityEngine;
+
+namespace InariOnline.Mod
+{
+    /// <summary>
+    /// 联机运行时（M2 大厅 + M3 回环隧道的最小闭环）：
+    /// 房主创建大厅 → 创建 SNS 监听与 HostPump/LiteNetLib；客人搜索/加入大厅 → SNS ConnectP2P → ClientPump 握手 → LiteNetLib 连接。
+    /// 全部在主线程 Update 中轮询，不阻塞游戏。
+    /// 目前只建立“可用的 P2P 隧道”，游戏世界同步（M4+）尚未接入。
+    /// </summary>
+    public static class OnlineRuntime
+    {
+        private sealed class LobbyValidator : IPumpHandshakeValidator
+        {
+            private readonly SteamLobbyService _lobby;
+            private readonly HashSet<byte> _assigned = new HashSet<byte>();
+
+            public LobbyValidator(SteamLobbyService lobby) => _lobby = lobby;
+
+            public void Release(PlayerIdValue id) => _assigned.Remove(id.Value);
+
+            public PumpValidationResult Validate(PumpHandshakeRequest req)
+            {
+                if (_lobby.Role != LobbyRole.Host || _lobby.CurrentLobbyId == 0 || req.Hello.LobbyId != _lobby.CurrentLobbyId)
+                    return PumpValidationResult.Reject(PumpRejectReason.StaleSession, "lobby mismatch");
+                if (req.Hello.SessionNonce != _lobby.SessionNonce)
+                    return PumpValidationResult.Reject(PumpRejectReason.StaleSession, "session nonce mismatch");
+                if (!string.Equals(req.Hello.ModVersion, GameBuildCatalog.ModVersion, StringComparison.Ordinal))
+                    return PumpValidationResult.Reject(PumpRejectReason.VersionMismatch, "mod version mismatch");
+
+                var fp = InariOnlinePlugin.State.Fingerprint;
+                if (fp == null || !TagsEqual(req.Hello.GameFingerprintTag, PumpHello.TagFromHex(fp.ShortTag)))
+                    return PumpValidationResult.Reject(PumpRejectReason.GameBuildMismatch, "game build mismatch");
+
+                if (req.RemoteSteamId == _lobby.HostSteamId)
+                    return PumpValidationResult.Reject(PumpRejectReason.NotMember, "host cannot join as guest");
+
+                bool isMember = false;
+                foreach (var m in _lobby.GetMembers())
+                {
+                    if (m.SteamId == req.RemoteSteamId) { isMember = true; break; }
+                }
+                if (!isMember) return PumpValidationResult.Reject(PumpRejectReason.NotMember, "not a lobby member");
+                if (req.CurrentGuestCount >= req.MaxPlayers - 1)
+                    return PumpValidationResult.Reject(PumpRejectReason.LobbyFull, "room is full");
+
+                for (byte id = 1; id < req.MaxPlayers; id++)
+                {
+                    if (!_assigned.Contains(id))
+                    {
+                        _assigned.Add(id);
+                        return PumpValidationResult.Accept(new PlayerIdValue(id));
+                    }
+                }
+                return PumpValidationResult.Reject(PumpRejectReason.LobbyFull, "no free player slot");
+            }
+
+            private static bool TagsEqual(byte[] a, byte[] b)
+            {
+                if (a == null || b == null || a.Length != b.Length) return false;
+                for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
+                return true;
+            }
+        }
+
+        public static bool Attached { get; private set; }
+        public static bool RelayReady { get; private set; }
+        public static string RelayStatus { get; private set; } = "未初始化";
+        public static string Status { get; private set; } = "Steam 连接中…";
+        public static string TunnelInfo { get; private set; } = string.Empty;
+        public static bool TunnelReady { get; private set; }
+        public static bool HostListening => _snsListener != null && _snsListener.IsListening;
+        public static int HostPeerCount => _hostPeers.Count;
+        public static bool Busy { get; private set; }
+        public static List<LobbySummary> SearchResults { get; private set; } = new List<LobbySummary>();
+        public static LobbyRole Role => Lobby != null ? Lobby.Role : LobbyRole.None;
+        public static SteamLobbyService Lobby { get; private set; }
+
+        private static SteamSnsListener _snsListener;
+        private static LobbyValidator _validator;
+        private static HostPump _hostPump;
+        private static LiteNetTransport _hostTransport;
+        private static readonly List<NetPeer> _hostPeers = new List<NetPeer>();
+
+        private static SteamSnsLink _clientLink;
+        private static ClientPump _clientPump;
+        private static LiteNetTransport _clientTransport;
+        private static NetPeer _clientHostPeer;
+
+        private static float _nextRelayPoll;
+        private static float _nextOwnerCheck;
+        private static bool _wasRelayReady;
+
+        public static void Poll()
+        {
+            var gate = InariOnlinePlugin.State.Gate;
+            if (gate == null || !gate.OnlineAllowed) return; // 版本门禁未通过：不接触 Steam 联机接口
+
+            if (!Attached)
+            {
+                TryAttach();
+                if (!Attached) return;
+            }
+
+            SteamGateway.Pump();
+
+            float now = Time.unscaledTime;
+            if (now >= _nextRelayPoll)
+            {
+                _nextRelayPoll = now + 2f;
+                bool ready = SteamGateway.RequestRelayAccess(out var relayText);
+                RelayStatus = relayText;
+                if (ready != _wasRelayReady)
+                {
+                    _wasRelayReady = ready;
+                    InariOnlinePlugin.Log.LogInfo("[Online] 中继网络访问 " + (ready ? "就绪" : "未就绪") + "：" + relayText);
+                }
+            }
+
+            if (Role == LobbyRole.Host)
+            {
+                _hostPump?.Poll();
+                _hostTransport?.Poll();
+                RegisterHostPlayerIfNeeded();
+            }
+            else if (Role == LobbyRole.Guest)
+            {
+                _clientPump?.Poll();
+                _clientTransport?.Poll();
+                if (now >= _nextOwnerCheck && Lobby != null && Lobby.CurrentLobbyId != 0)
+                {
+                    _nextOwnerCheck = now + 2f;
+                    if (!Lobby.IsHostStillOwner())
+                    {
+                        InariOnlinePlugin.Log.LogWarning("[Online] 检测到房主已离开（大厅所有权变化），结束会话");
+                        LeaveFromUi("房主已离开，会话结束");
+                    }
+                }
+            }
+        }
+
+        private static void TryAttach()
+        {
+            if (!SteamGateway.IsReady()) return;
+            var state = InariOnlinePlugin.State;
+            if (state.Fingerprint == null) return;
+            try
+            {
+                SteamGateway.LogSink = msg => InariOnlinePlugin.Log.LogInfo(msg);
+                Lobby = new SteamLobbyService(state.Fingerprint.ShortTag);
+                Lobby.InviteJoinRequested += OnInviteJoinRequested;
+                Attached = true;
+                SteamGateway.RequestRelayAccess(out var relayText);
+                RelayStatus = relayText;
+                Status = "Steam 已就绪";
+                InariOnlinePlugin.Log.LogInfo($"[Online] Steam 已附着：appId={SteamGateway.AppId} steamId={SteamGateway.LocalSteamId} persona={SteamGateway.LocalPersonaName} overlay={SteamGateway.IsOverlayEnabled} relay={relayText}");
+            }
+            catch (Exception ex)
+            {
+                Status = "Steam 附着失败：" + ex.Message;
+                InariOnlinePlugin.Log.LogError("[Online] Steam 附着失败：" + ex);
+            }
+        }
+
+        private static void RegisterHostPlayerIfNeeded()
+        {
+            if (CoopRuntime.Players.HostEntity != null) return;
+            try
+            {
+                var gm = Singleton<GameManager>.Instance;
+                var entity = gm != null && gm.PlayerStateMachine != null ? gm.PlayerStateMachine.Entity : null;
+                if (entity != null)
+                {
+                    CoopRuntime.Players.RegisterHost(entity);
+                    InariOnlinePlugin.Log.LogInfo("[Online] 已登记房主玩家实体用于记号归属判定");
+                }
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        private static void OnInviteJoinRequested(ulong lobbyId)
+        {
+            if (Busy) return;
+            if (Lobby != null && Lobby.Role != LobbyRole.None)
+            {
+                InariOnlinePlugin.Log.LogInfo("[Online] 已在会话中，忽略邀请加入请求");
+                return;
+            }
+            JoinFromUi(lobbyId);
+        }
+
+        // ------------------------------------------------------------------ UI 入口（fire-and-forget，内部捕获所有异常）
+
+        public static async void HostFromUi()
+        {
+            if (Busy || !Attached) return;
+            Busy = true;
+            try
+            {
+                LeaveLocalSession();
+                Status = "正在创建大厅…";
+                var id = await Lobby.HostAsync(InariOnlinePlugin.Cfg.MaxPlayers.Value, publicLobby: false, allowLateJoin: true);
+                try
+                {
+                    StartHostTunnel();
+                    Status = HostListening ? $"大厅已就绪（2 人合作）：{id}" : $"大厅已创建（{id}），但 P2P 监听失败";
+                }
+                catch (Exception ex)
+                {
+                    Status = "P2P 监听初始化失败：" + ex.Message;
+                    InariOnlinePlugin.Log.LogError("[Online] StartHostTunnel 失败：" + ex);
+                }
+            }
+            catch (Exception ex)
+            {
+                Status = "创建大厅失败：" + ex.Message;
+                InariOnlinePlugin.Log.LogWarning("[Online] HostFromUi：" + ex.Message);
+                if (Lobby != null && Lobby.Role == LobbyRole.None) LeaveLocalSession();
+            }
+            finally { Busy = false; }
+        }
+
+        public static async void SearchFromUi()
+        {
+            if (Busy || !Attached) return;
+            Busy = true;
+            try
+            {
+                Status = "正在搜索大厅…";
+                var list = await Lobby.SearchAsync();
+                SearchResults = list;
+                Status = list.Count == 0 ? "没有找到可加入的大厅" : $"找到 {list.Count} 个大厅";
+            }
+            catch (Exception ex)
+            {
+                Status = "搜索失败：" + ex.Message;
+                InariOnlinePlugin.Log.LogWarning("[Online] SearchFromUi：" + ex.Message);
+            }
+            finally { Busy = false; }
+        }
+
+        public static async void JoinFromUi(ulong lobbyId)
+        {
+            if (Busy || !Attached) return;
+            if (Lobby.Role != LobbyRole.None)
+            {
+                Status = "已在会话中，请先离开";
+                return;
+            }
+            Busy = true;
+            try
+            {
+                LeaveLocalSession();
+                Status = $"正在加入大厅 {lobbyId}…";
+                await Lobby.JoinAsync(lobbyId);
+                if (Lobby.Role == LobbyRole.Guest)
+                {
+                    StartClientTunnel();
+                    Status = "已进入大厅，正在与房主建立 P2P 隧道…";
+                }
+            }
+            catch (Exception ex)
+            {
+                Status = "加入失败：" + ex.Message;
+                InariOnlinePlugin.Log.LogWarning("[Online] JoinFromUi：" + ex.Message);
+                if (Lobby != null && Lobby.Role == LobbyRole.None) LeaveLocalSession();
+            }
+            finally { Busy = false; }
+        }
+
+        public static void InviteFromUi()
+        {
+            if (Lobby == null || Lobby.Role != LobbyRole.Host) return;
+            Lobby.OpenInviteDialog();
+            if (!SteamGateway.IsOverlayEnabled) Status = "Steam 覆盖层未启用：请用“复制大厅 ID”发给好友";
+        }
+
+        public static void SetReadyFromUi(bool ready)
+        {
+            Lobby?.SetMyReady(ready);
+        }
+
+        public static void LeaveFromUi(string statusOverride = null)
+        {
+            try
+            {
+                Lobby?.Leave();
+            }
+            catch (Exception ex)
+            {
+                InariOnlinePlugin.Log.LogWarning("[Online] Leave：" + ex.Message);
+            }
+            LeaveLocalSession();
+            Status = statusOverride ?? "已离开大厅";
+        }
+
+        // ------------------------------------------------------------------ 房主隧道
+
+        private static void StartHostTunnel()
+        {
+            DisposeHostTunnel();
+            var fp = InariOnlinePlugin.State.Fingerprint;
+            _snsListener = new SteamSnsListener(forceRelay: InariOnlinePlugin.Cfg.ForceRelay.Value);
+            if (!_snsListener.CreateListenSocket()) throw new InvalidOperationException("CreateListenSocketP2P failed");
+
+            _validator = new LobbyValidator(Lobby);
+            _hostPump = new HostPump(_snsListener, _validator, Math.Max(2, Math.Min(4, Lobby.MaxPlayers)));
+            _hostPump.PeerOpened += OnHostPeerOpened;
+            _hostPump.PeerClosed += OnHostPeerClosed;
+            _hostPump.HandshakeRejected += (steamId, reason) => InariOnlinePlugin.Log.LogWarning($"[Tunnel] 拒绝 {steamId} 的隧道握手：{reason}");
+
+            _hostTransport = new LiteNetTransport();
+            _hostTransport.StartHost(_hostPump);
+            _hostPump.AttachLiteNet(new IPEndPoint(IPAddress.Loopback, _hostTransport.LocalPort));
+            _hostTransport.PeerConnected += OnHostLiteNetConnected;
+            _hostTransport.PeerDisconnected += OnHostLiteNetDisconnected;
+            _hostTransport.PacketReceived += OnHostPacket;
+
+            CoopRuntime.ResetSession();
+            CoopRuntime.Role = CoopNetRole.Host;
+            TunnelReady = false;
+            TunnelInfo = $"HostPump 监听中 · LNL 回环端口 {_hostTransport.LocalPort}";
+            InariOnlinePlugin.Log.LogInfo($"[Tunnel] 房主隧道已启动：SNS 监听 socket={_snsListener.ListenSocket.m_HSteamListenSocket}，LNL 回环端口={_hostTransport.LocalPort}");
+        }
+
+        private static void OnHostPeerOpened(PlayerIdValue player, ulong steamId)
+        {
+            InariOnlinePlugin.Log.LogInfo($"[Tunnel] 客人 P{player.Value}（SteamID {steamId}）通过隧道握手，等待 LiteNetLib 连接…");
+            Status = $"玩家 P{player.Value} 正在接入…";
+        }
+
+        private static void OnHostPeerClosed(PlayerIdValue player, ulong steamId, string reason)
+        {
+            _validator?.Release(player);
+            InariOnlinePlugin.Log.LogInfo($"[Tunnel] 客人 P{player.Value} 隧道关闭：{reason}");
+            TunnelReady = _hostPeers.Count > 0;
+            Status = _hostPeers.Count > 0 ? $"大厅就绪：{_hostPeers.Count + 1} 人在线" : "大厅就绪，等待好友加入";
+        }
+
+        private static void OnHostLiteNetConnected(NetPeer peer)
+        {
+            _hostPeers.Add(peer);
+            bool mapped = _hostPump.TryGetPlayerId(new IPEndPoint(peer.Address, peer.Port), out var player);
+            InariOnlinePlugin.Log.LogInfo($"[Tunnel] LiteNetLib 客人已连接：peerPort={peer.Port} player={(mapped ? "P" + player.Value : "?")}");
+            TunnelReady = true;
+            Status = $"隧道已建立：{_hostPeers.Count + 1} 人在线";
+            TunnelInfo = $"在线玩家 {_hostPeers.Count + 1} · 房主 LNL 端口 {_hostTransport.LocalPort}";
+        }
+
+        private static void OnHostLiteNetDisconnected(NetPeer peer, DisconnectReason reason)
+        {
+            _hostPeers.Remove(peer);
+            InariOnlinePlugin.Log.LogInfo($"[Tunnel] 客人 LiteNetLib 断开：peerPort={peer.Port} reason={reason}");
+            TunnelReady = _hostPeers.Count > 0;
+            Status = _hostPeers.Count > 0 ? $"隧道在线：{_hostPeers.Count + 1} 人" : "大厅就绪，等待好友加入";
+        }
+
+        private static void OnHostPacket(NetPeer peer, TransportChannel channel, byte[] data)
+        {
+            InariOnlinePlugin.Log.LogInfo($"[Tunnel] 房主收到数据：peerPort={peer.Port} channel={channel} bytes={data.Length}");
+        }
+
+        // ------------------------------------------------------------------ 客人隧道
+
+        private static void StartClientTunnel()
+        {
+            DisposeClientTunnel();
+            var fp = InariOnlinePlugin.State.Fingerprint;
+            _snsListener = new SteamSnsListener(forceRelay: InariOnlinePlugin.Cfg.ForceRelay.Value);
+            _clientLink = _snsListener.ConnectClient(Lobby.HostSteamId);
+            var hello = new PumpHello
+            {
+                LobbyId = Lobby.CurrentLobbyId,
+                SessionNonce = Lobby.SessionNonce,
+                ClientNonce = NewNonce(),
+                GameFingerprintTag = PumpHello.TagFromHex(fp.ShortTag),
+                ModVersion = GameBuildCatalog.ModVersion
+            };
+            _clientPump = new ClientPump(_clientLink, hello);
+            _clientPump.Opened += OnClientPumpOpened;
+            _clientPump.Rejected += OnClientPumpRejected;
+            _clientPump.Closed += reason => InariOnlinePlugin.Log.LogWarning($"[Tunnel] 客人隧道关闭：{reason}");
+
+            _clientTransport = new LiteNetTransport();
+            _clientTransport.StartClient();
+            _clientTransport.PeerConnected += OnClientLiteNetConnected;
+            _clientTransport.PeerDisconnected += (peer, reason) =>
+            {
+                TunnelReady = false;
+                InariOnlinePlugin.Log.LogWarning($"[Tunnel] 与房主的 LiteNetLib 连接断开：{reason}");
+            };
+            _clientTransport.PacketReceived += (peer, channel, data) =>
+                InariOnlinePlugin.Log.LogInfo($"[Tunnel] 客人收到数据：channel={channel} bytes={data.Length}");
+
+            CoopRuntime.ResetSession();
+            CoopRuntime.Role = CoopNetRole.Guest;
+            TunnelReady = false;
+            TunnelInfo = $"ClientPump 本地端口 {_clientPump.ListenPort} · 正在连接房主 {Lobby.HostSteamId}";
+            InariOnlinePlugin.Log.LogInfo($"[Tunnel] 客人隧道已启动：host={Lobby.HostSteamId} lobby={Lobby.CurrentLobbyId} nonce={Lobby.SessionNonce:x16} pumpPort={_clientPump.ListenPort} forceRelay={InariOnlinePlugin.Cfg.ForceRelay.Value}");
+        }
+
+        private static void OnClientPumpOpened(PlayerIdValue playerId, string token)
+        {
+            InariOnlinePlugin.Log.LogInfo($"[Tunnel] 收到 PumpWelcome：playerId=P{playerId.Value}，开始 LiteNetLib 回环连接");
+            Lobby?.SetMySlot(playerId.Value);
+            _clientTransport.Connect("127.0.0.1", _clientPump.ListenPort, token);
+            Status = "隧道握手成功，正在连接 LiteNetLib…";
+        }
+
+        private static void OnClientPumpRejected(PumpRejectReason reason, string message)
+        {
+            InariOnlinePlugin.Log.LogWarning($"[Tunnel] 房主拒绝隧道握手：{reason} ({message})");
+            Status = $"无法加入：{reason}（{message}）";
+            TunnelReady = false;
+        }
+
+        private static void OnClientLiteNetConnected(NetPeer hostPeer)
+        {
+            _clientHostPeer = hostPeer;
+            TunnelReady = true;
+            var q = _clientLink != null ? _clientLink.GetQuality() : new SnsQuality();
+            TunnelInfo = $"已连接房主 · 隧道 P{_clientPump.PlayerId.Value} · LNL RTT {hostPeer.RoundTripTime}ms · SNS {q}";
+            Status = "P2P 隧道已建立";
+            Lobby?.SetMyReady(true);
+            InariOnlinePlugin.Log.LogInfo($"[Tunnel] 客人 LiteNetLib 已连接房主：playerId=P{_clientPump.PlayerId.Value} LNL_RTT={hostPeer.RoundTripTime}ms SNS[{q}]");
+        }
+
+        // ------------------------------------------------------------------ 清理
+
+        private static void DisposeHostTunnel()
+        {
+            _hostPeers.Clear();
+            if (_hostTransport != null) { try { _hostTransport.Dispose(); } catch { } _hostTransport = null; }
+            if (_hostPump != null) { try { _hostPump.Dispose(); } catch { } _hostPump = null; }
+            if (_snsListener != null) { try { _snsListener.Dispose(); } catch { } _snsListener = null; }
+            _validator = null;
+        }
+
+        private static void DisposeClientTunnel()
+        {
+            _clientHostPeer = null;
+            if (_clientTransport != null) { try { _clientTransport.Dispose(); } catch { } _clientTransport = null; }
+            if (_clientPump != null) { try { _clientPump.Dispose(); } catch { } _clientPump = null; }
+            _clientLink = null;
+            if (_snsListener != null) { try { _snsListener.Dispose(); } catch { } _snsListener = null; }
+        }
+
+        private static void LeaveLocalSession()
+        {
+            DisposeHostTunnel();
+            DisposeClientTunnel();
+            CoopRuntime.ResetSession();
+            TunnelReady = false;
+            TunnelInfo = string.Empty;
+        }
+
+        public static void Shutdown()
+        {
+            try { Lobby?.Leave(); } catch { }
+            LeaveLocalSession();
+            try { Lobby?.Dispose(); } catch { }
+            Lobby = null;
+            Attached = false;
+        }
+
+        private static ulong NewNonce()
+        {
+            var bytes = new byte[8];
+            using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(bytes);
+            ulong v = 0;
+            for (int i = 0; i < 8; i++) v = (v << 8) | bytes[i];
+            return v == 0 ? 1UL : v;
+        }
+    }
+}

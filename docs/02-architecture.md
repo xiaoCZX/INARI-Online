@@ -1,0 +1,848 @@
+# 02 · 总体架构与详细设计
+
+> 版本 0.1 · 2026-12-28 · 配套文档：[01-feasibility.md](01-feasibility.md)、[03-implementation-plan.md](03-implementation-plan.md)
+
+## 1. 目标与非目标
+
+### 1.1 目标
+
+- 为《INARI: The Seven Daughters》提供 1 房主 + 1–3 客人的**合作闯关**联机，v1 以 2 人验收、架构上限 4 人。
+- Steam 大厅负责会合、邀请、成员管理；Steam P2P（SNS）负责打洞与中继；LiteNetLib 端到端负责游戏数据报的可靠/不可靠传输。
+- 房主是唯一模拟权威；客人只发送输入；提供本地移动预测、实体插值、可靠事件、断线重连。
+- 玩家无需端口映射，无需额外服务器；支持 Steam 好友邀请与 Steam Voice 语音。
+
+### 1.2 非目标（v1）
+
+- PvP、专用服务器、房主迁移、观战系统、公开匹配评分、跨平台、反作弊、云存档同步。
+- 对游戏本体的任何永久修改（不写回游戏文件；仅运行时补丁）。
+
+### 1.3 设计原则
+
+1. **宿主机跑真逻辑，客人机跑表现**：最大化复用原生游戏代码，减少“重写一份游戏”的诱惑。
+2. **主机权威、输入单一来源**：客人不产生权威状态；所有伤害、死亡、生成、拾取由房主裁决。
+3. **传输可替换**：`ITransport` 之下可以是回环隧道或直连 SNS；`IDatagramLink` 之下可以是真实 SNS 或测试用模拟链路。
+4. **协议显式、带版本**：消息 ID、字段布局、版本号写入文档与黄金样例测试；不依赖反射序列化。
+5. **先门禁后投入**：每个批次有可量化的验收标准；高风险项（M0、M3、M5）先做最小实验。
+6. **故障可解释**：所有断线、拒绝、超时都有明确原因码并显示给玩家；日志结构化、可导出。
+
+---
+
+## 2. 系统拓扑与数据流
+
+```
+                         ┌───────────────────────────────┐
+                         │        Steam Backend          │
+                         │  Lobby / Matchmaking / SDR    │
+                         └───────▲───────────────▲───────┘
+              大厅 API / 邀请 / 会合信令 │               │ 大厅 API
+                         ┌───────┴───────┐   ┌───┴──────────────────┐
+                         │   房主进程     │   │      客人进程         │
+                         │               │   │                      │
+  ┌───────────────┐      │ ┌───────────┐ │   │ ┌──────────┐         │
+  │ 房主本地玩家   │◄────►│ │ 游戏权威层 │ │   │ │ 游戏表现层│◄──────┐ │
+  │ (原生角色)     │      │ │ HostSim   │ │   │ │ ClientView│      │ │
+  └───────────────┘      │ └─────┬─────┘ │   │ └────▲─────┘      │ │
+                         │       │快照/事件│   │      │快照/事件    │ │
+                         │ ┌─────▼─────┐ │   │ ┌────┴─────┐      │ │
+  客人克隆角色(权威) ◄────┼─┤ NetCore   │ │   │ │ NetCore  │      │ │
+                         │ └─────┬─────┘ │   │ └────┬─────┘      │ │
+                         │   LiteNetLib  │   │   LiteNetLib          │
+                         │       ↕回环UDP │   │       ↕回环UDP        │
+                         │  HostPump ◄───┼───┼──► ClientPump         │
+                         └───────┬───────┘   └───────┬──────────────┘
+                                 │  SNS 连接：泳道0=隧道路由数据报   │
+                                 │           泳道1=语音帧            │
+                                 └───────────────────────────────────┘
+```
+
+**关键数据流**
+
+| 方向 | 内容 | 承载 | 频率 |
+|---|---|---|---|
+| 客人 → 房主 | 输入帧（含最近 4 帧冗余） | LNL 通道 3，`Sequenced`（不可靠、旧包丢弃） | 每帧/60 Hz |
+| 房主 → 客人 | 快照（玩家、附近实体、Boss 状态） | LNL 通道 2，`Sequenced` | 20 Hz |
+| 房主 → 客人 | 事件（伤害、死亡、刷怪、机关、Boss 阶段） | LNL 通道 1，`ReliableOrdered` | 事件驱动 |
+| 房主 → 客人 | 基线（全量世界状态分片） | LNL 通道 4，`ReliableUnordered` | 加入/重连/纠偏 |
+| 任意 → 房主 → 其他客人 | 语音压缩帧 | SNS 泳道 1，`UnreliableNoDelay` | 20–50 帧/秒 |
+| 双向 | 大厅创建/搜索/加入/邀请/元数据 | Steam Lobby API | 低频，仅状态变化时 |
+
+---
+
+## 3. 模块划分与仓库结构
+
+```
+INARI-Online/
+├─ docs/                          # 本套文档
+├─ src/
+│  ├─ InariOnline.Core/           # 纯 C#（netstandard2.0）：协议、会话状态机、快照调度、输入缓冲、时间同步、日志抽象
+│  ├─ InariOnline.Transport/      # LiteNetLib 封装 + 回环泵（不依赖 UnityEngine）
+│  ├─ InariOnline.Steam/          # ISteamGateway 及 Facepunch/Steamworks.NET 适配器、大厅服务、语音服务
+│  ├─ InariOnline.Game/           # 游戏适配：Harmony 补丁、实体注册表、HostSim/ClientView、输入注入、UI
+│  └─ InariOnline.Mod/            # BepInEx 插件入口、配置、生命周期、诊断面板
+├─ tests/
+│  ├─ InariOnline.Core.Tests/     # 编解码黄金样例、状态机、调度器
+│  ├─ InariOnline.Transport.Tests/# 模拟链路、隧道、端口映射、丢包/延迟
+│  └─ InariOnline.Bots/           # 无头机器人客户端，用于 M4 压测
+├─ tools/                         # build.ps1 / deploy.ps1 / pack.ps1 / 网络模拟脚本
+└─ docs/recon/                    # M0 侦察产物（符号表、实验结论；不提交反编译源码）
+```
+
+**依赖方向（禁止反向引用）**
+
+```
+Mod ──► Game ──► Core
+ │        │
+ │        ├──► Transport ──► Core
+ │        └──► Steam ──────► Core
+ └──► Steam / Transport
+```
+
+- `Core` 不引用 UnityEngine、LiteNetLib、Steamworks，可用普通单元测试覆盖。
+- `Transport` 只暴露 `ITransport`、`IPeer`、`TransportStats`；不让上层看到 `NetPeer`。
+- `Steam` 通过 `ISteamGateway` 隔离封装差异；大厅回调在 `LobbyService` 中转为纯 C# 事件。
+- `Game` 是唯一允许写 Harmony 补丁的程序集；补丁只做转发，不写业务逻辑。
+
+### 3.1 核心接口（示意）
+
+```csharp
+// Core
+public interface ITransport {
+    event Action<PlayerId> OnPeerConnected;
+    event Action<PlayerId, DisconnectReason> OnPeerDisconnected;
+    void StartHost(int maxPeers);
+    void StartClient(PlayerId hostId);
+    void Poll();                                  // 主线程每帧调用
+    void Send(PlayerId peer, Channel channel, Delivery delivery, ReadOnlySpan<byte> payload);
+    TransportStats GetStats(PlayerId peer);
+}
+
+public enum Channel : byte { Control = 0, Events = 1, Snapshots = 2, Input = 3, Baseline = 4 }
+public enum Delivery : byte { Unreliable, Sequenced, ReliableOrdered, ReliableUnordered }
+```
+
+```csharp
+// Steam
+public interface ISteamGateway {
+    bool IsReady { get; }
+    SteamId LocalId { get; }
+    void Pump();                                  // 等价于 RunCallbacks
+    // 大厅
+    Task<LobbyId> CreateLobbyAsync(LobbyVisibility visibility, int maxMembers);
+    Task<JoinResult> JoinLobbyAsync(LobbyId id);
+    void LeaveLobby(LobbyId id);
+    Task<List<LobbyId>> SearchLobbiesAsync(LobbyFilter filter);
+    string GetLobbyData(LobbyId id, string key);
+    bool SetLobbyData(LobbyId id, string key, string value);
+    // 邀请/富状态
+    void OpenInviteDialog(LobbyId id);
+    void SetRichPresence(string key, string value);
+    event Action<LobbyId> InviteJoinRequested;    // GameLobbyJoinRequested_t
+    // SNS P2P
+    NetConn ConnectP2P(SteamId remote, int virtualPort);
+    NetListenSocket CreateListenSocketP2P(int virtualPort);
+    void AcceptConnection(NetConn conn);
+    void CloseConnection(NetConn conn, int reason, string debug);
+    SteamSendResult SendToConnection(NetConn conn, byte[] data, int length, SteamSendMode mode, int lane);
+    int ReceiveFromConnection(NetConn conn, byte[] buffer, out int lane); // 返回 0 表示无消息
+    event Action<NetConn, ConnectionStateInfo> ConnectionStateChanged;
+    ConnectionQuality GetQuality(NetConn conn);
+}
+```
+
+`ISteamGateway` 的具体实现由 M0/G0 决定（见 §15 D-06）；其余模块只依赖接口。
+
+---
+
+## 4. Steam 会合层
+
+### 4.1 初始化与回调
+
+1. 插件启动时检查 Steam 是否已由游戏初始化：
+   - 若游戏已初始化且封装可复用，只注册自己的回调并随游戏已有的回调泵工作；不重复调用初始化，不调用关停。
+   - 若游戏未初始化，插件以当前进程 AppID 初始化并负责每帧泵回调；退出时只关停自己初始化的情况。
+2. `InitRelayNetworkAccess()`：初始化 SNS 中继网络访问；在创建大厅前轮询中继网络状态直到可用或超时（通常数秒内）。状态未就绪时允许创建大厅但标记 `io_join=0`，就绪后再放开。
+3. AppID：默认 `SteamUtils.GetAppID()` 取运行时值；开发机脱离 Steam 启动时用 `steam_appid.txt`（`5573140` 或 `3910680`），**发行包不附带该文件**。
+4. 每帧在固定位置调用一次 `ISteamGateway.Pump()`（由 `NetRunner.Update` 统一驱动，避免重复泵）。
+
+### 4.2 大厅数据模式
+
+键名统一加 `io_` 前缀，避免与其他模组或游戏自身键冲突。所有值用 ASCII。
+
+| 键 | 设置者 | 示例 | 说明 |
+|---|---|---|---|
+| `io_proto` | 房主，创建时 | `1` | 网络协议主版本；不兼容的客户端直接过滤/拒绝 |
+| `io_mod` | 房主 | `0.1.0` | 模组版本（仅提示，兼容性以 `io_proto` 与 `io_game` 为准） |
+| `io_game` | 房主 | `a1b2c3d4` | 游戏程序集构建哈希（M0 定义，取主程序集 MVID 或文件哈希前 8 位） |
+| `io_mode` | 房主 | `coop` | 玩法模式；为未来扩展保留 |
+| `io_state` | 房主 | `lobby` / `loading` / `playing` | 会话阶段 |
+| `io_join` | 房主 | `1` / `0` | 是否接受新成员；0 时同时 `SetLobbyJoinable(false)` |
+| `io_max` | 房主 | `2` | 最大玩家数（含房主），1–4 |
+| `io_host` | 房主 | `7656119...` | 原始房主 SteamID；用于识别 Steam 自动转移所有权后的“僵尸大厅” |
+| `io_nonce` | 房主 | 16 位十六进制 | 本次会话随机数，隧道握手校验 |
+| `io_scene` | 房主 | `Forest_01` | 当前场景标识（仅展示/加载参考，不作同步依据） |
+
+成员数据：`io_slot`（0=房主，1–3=客人）、`io_ready`（`0/1`）、`io_load`（`0–100`）、`io_ver`（模组版本）。仅在值变化时写入，禁止每帧更新。
+
+**容量约束**（Valve 文档）：单个大厅最多 250 人；键长 ≤ 255 字节；值长 ≤ 8192 字节（`k_cubChatMetadataMax`）。我们的键值都只有几十字节，远低于上限。大厅聊天消息带宽有限，只用于闲聊/备用，不承载同步数据。
+
+### 4.3 创建、搜索、加入
+
+**创建（房主）**
+
+1. `CreateLobby(FriendsOnly 或 Public, maxMembers)` → 成功回调。
+2. 在监听 socket（SNS 虚拟端口 0）已创建、中继就绪后写入全部 `io_*` 键，`SetLobbyJoinable(true)`，进入 `LobbyHost` 状态。
+3. 设置富状态：`SetRichPresence("connect", "+connect_lobby <lobbyId>")`、`SetRichPresence("status", "INARI Online 大厅")`；打开 Steam 好友列表即可看到“加入游戏”。
+
+**搜索（客人）**
+
+1. `AddRequestLobbyListStringFilter("io_proto", ProtoVersion, EqualTo)`、`io_mode=coop`、`io_join=1`；**不按 `io_state` 过滤**，这样处于 `playing` 且安全态（允许迟到加入）的大厅也能出现，并在列表里标注“游戏中”；`AddRequestLobbyListFilterSlotsAvailable(1)`；`AddRequestLobbyListResultCountFilter(50)`；距离过滤先用 Worldwide，后续可加 Near。排序时 `lobby` 状态优先于 `playing`。
+2. 拿到列表后逐个读 `GetLobbyData`，按 `io_game` 分组展示；不兼容的条目标灰并说明原因（协议/游戏版本不一致）。
+
+**加入（客人）**
+
+1. 入口三种：大厅列表点击、好友邀请（`GameLobbyJoinRequested_t`）、启动参数 `+connect_lobby <id>`（游戏未运行时由 Steam 拉起）。
+2. 去重：同一 `lobbyId` 的并发加入只保留一个。
+3. `JoinLobby(id)` → `LobbyEnter_t` 成功 → 校验 `io_proto`/`io_game`/`io_mode` → 进入 `LobbyGuest`。
+4. 若进入后发现 `GetLobbyOwner() != io_host` 或 `io_nonce` 为空 → 判定为僵尸大厅，立即离开并提示“房主已离开”。
+
+### 4.4 邀请与“加入游戏”
+
+- 大厅内界面按钮“邀请好友”：`ActivateGameOverlayInviteDialog(lobbyId)`（需要 Steam 覆盖层；覆盖层被禁用时退化为“复制大厅 ID”，提示通过好友聊天发送）。
+- 处理 `GameLobbyJoinRequested_t`：若当前在大厅/游戏中，先离开当前会话再加入；若在加载中则排队到主菜单后处理。
+- 处理命令行 `+connect_lobby`：插件在游戏主菜单就绪后自动触发加入流程。
+- 离开/关闭：先 `SetLobbyJoinable(false)`、清富状态，再 `LeaveLobby`；房主正常退出必须执行此流程。
+
+### 4.5 会话状态机
+
+```
+房主： Idle → CreatingLobby → LobbyHost ──StartGame──► Loading ──AllLoaded──► InGame ──► PostGame
+                                  │                       │                      │
+                                  └──── Cancel/Error ◄────┴──── HostClosed ◄────┘
+客人： Idle → Searching → JoiningLobby → LobbyGuest ──Accepted──► Connecting ──► Loading ──► InGame
+                                   │            │                     │                       │
+                                   └── Error ◄──┴── Rejected/Timeout ─┴── Disconnected ──► Reconnecting（限时）
+```
+
+状态只由 `SessionController` 修改；UI 订阅状态变化事件。每个状态有超时（创建 15 s、加入 15 s、SNS 连接 20 s、LiteNetLib 握手 10 s、加载 60 s）。
+
+### 4.6 房主离开与僵尸大厅
+
+Steam 规定大厅始终有且仅有一名所有者；**原房主离开后，所有权会自动转移给另一名成员**（官方 `GetLobbyOwner` 文档）。我们不实现房主迁移，因此：
+
+- 大厅数据 `io_host` 写入后永不更改。
+- 任何客人发现 `GetLobbyOwner() != io_host`，或 `io_state` 不再更新且 SNS 连接断开超过 3 s → 判定房主丢失，离开大厅。
+- 意外成为所有者的客人：先 `SetLobbyJoinable(false)`，再 `LeaveLobby`（大厅在最后一人离开后消失）。
+- 房主崩溃时无法执行清理，客户端以“SNS 断开 + 心跳超时”为准，不依赖大厅状态。
+
+---
+
+## 5. 传输层：LiteNetLib over Steam 隧道
+
+### 5.1 组件
+
+| 组件 | 职责 |
+|---|---|
+| `IDatagramLink` | 抽象“把本端的一个回环 UDP 数据报送给远端”的链路；生产实现为 `SnsDatagramLink`，测试实现为 `LoopbackLink` / `LossyLink` |
+| `PumpHandshake` | SNS 连接建立后的可靠握手：`PumpHello` → `PumpWelcome/PumpReject`，校验大厅成员、nonce、版本，分配 `PlayerId` 与 `pumpToken` |
+| `HostPump` | 监听 SNS 连接；为每个通过握手的客人创建独立回环 UDP socket；双向转发 |
+| `ClientPump` | 连接房主 SNS；绑定一个回环 UDP socket 供本地 LiteNetLib 连接；双向转发 |
+| `LiteNetTransport` | 包装 `NetManager`，实现 `ITransport`；把 LNL 投递语义映射为 `Channel`/`Delivery` |
+
+### 5.2 端口与映射
+
+所有回环端口均为 `127.0.0.1` 上的临时端口，由系统分配，不写死。
+
+| 端 | 套接字 | 绑定 | 对端 | 用途 |
+|---|---|---|---|---|
+| 房主 | `lnlListen`（LiteNetLib 监听） | `127.0.0.1:0` → 实际端口 P | 各客人的 `perPeerSocket` | 接收 LNL 握手与数据 |
+| 房主 | `perPeerSocket[i]`（每客人一个） | `127.0.0.1:0` | `127.0.0.1:P` | 代表客人 i 与 LNL 通信；源端口唯一，LNL 据此区分 `NetPeer` |
+| 客人 | `pumpListen` | `127.0.0.1:0` → 实际端口 Q | 本地 LiteNetLib 客户端 | 接收 LNL 数据报并送往 SNS；把 SNS 收到的数据报发回 LNL 的源端点 |
+| 客人 | `lnlClient`（LiteNetLib 内部 socket） | `127.0.0.1:0` | `127.0.0.1:Q` | 普通 LNL 客户端 |
+
+**映射表**
+
+- 房主：`connId → PeerTunnel { SteamId, PlayerId, Socket perPeer, IPEndPoint lnlEndpoint, pumpToken, state }`；另维护 `lnlEndpoint → connId` 供 `OnConnectionRequest` 校验。
+- 客人：单条隧道 `conn → { localLnlEndpoint }`；`localLnlEndpoint` 由 `pumpListen` 收到第一个回环数据报时记录（仅接受来自本机、且 key 校验通过的 LNL 连接）。
+
+### 5.3 外层 SNS 连接
+
+- 房主在 `LobbyHost` 之前调用 `CreateListenSocketP2P(0, options)`；虚拟端口 0。
+- 客人拿到房主 SteamID 后调用 `ConnectP2P(hostIdentity, 0, options)`。
+- 连接状态回调：
+  - `Connecting`（监听 socket 上）→ 房主调用 `AcceptConnection`（可延迟到大厅成员校验后，但 v1 先接受再在应用层 `PumpHello` 校验）。
+  - `FindingRoute` / `Connecting` → UI 显示“正在与房主建立 P2P 连接…”，等待 ICE/中继协商。
+  - `Connected` → 客人发送 `PumpHello`（可靠，泳道 0）。
+  - `ClosedByPeer` / `ProblemDetectedLocally` / `Timeout` → 隧道关闭，触发上层断线流程。
+- 发送数据报统一用 `Unreliable | NoNagle | NoDelay`（`UnreliableNoDelay`），泳道 0；握手用 `Reliable | NoNagle`，泳道 0。
+- 连接质量：每秒取一次 `GetConnectionRealTimeStatus`，记录 RTT、丢包、是否中继（`relayed`）、远端 POP；显示在大厅 HUD 与诊断面板。
+
+### 5.4 隧道握手
+
+`PumpHello` 字段：`magic("IOP1") | type=0x01 | pumpVersion(u16) | lobbyId(u64) | sessionNonce(u64) | clientNonce(u64) | gameBuild(u32) | modVersionLen(u8)+utf8`。
+
+`PumpWelcome`：`magic | type=0x02 | playerId(u8) | pumpToken(16 bytes) | hostTick(u32)`。
+`PumpReject`：`magic | type=0x03 | reasonCode(u8) | messageLen(u16)+utf8`。
+
+房主校验顺序：
+
+1. 远端 SteamID 是当前大厅成员且不是房主本人；大厅 ID、`io_nonce` 与本地会话一致。
+2. `pumpVersion == PumpProtocolVersion`，`gameBuild` 与大厅 `io_game` 一致。
+3. 玩家数未达 `io_max`，且（v1）未处于禁止加入的状态；重连请求另行处理（M7）。
+4. 通过：分配或复用 `PlayerId`，生成 16 字节 `pumpToken`，创建 `perPeerSocket`，记录映射，进入 `TunnelOpen`。
+5. 拒绝：发送 `PumpReject` 后关闭 SNS 连接；原因码：`VersionMismatch`、`LobbyFull`、`NotMember`、`GameInProgress`、`StaleSession`、`InternalError`。
+
+客人收到 `PumpWelcome` 后才启动 LiteNetLib 客户端：
+
+```csharp
+// 示意：客人侧启动顺序
+var listenPort = clientPump.ListenPort;                   // 回环端口 Q
+netManager.Start();                                       // 绑定 127.0.0.1:0
+netManager.Connect("127.0.0.1", listenPort, pumpTokenHex); // key 用于房主 LNL 层校验
+```
+
+房主在 `OnConnectionRequest` 中通过请求来源端点找到 `PeerTunnel`，调用 `request.AcceptIfKey(pumpTokenHex)`；找不到映射或 key 不符则 `Reject`。
+
+### 5.5 数据报转发规则
+
+- 缓冲区 2048 字节；只转发 `1 ≤ length ≤ 1500` 的数据报，其他丢弃并计数（LNL 强制 MTU 1024，正常不会超限）。
+- 房主每个 SNS 连接的消息只允许通过其对应的 `perPeerSocket` 写入 LNL，绝不混用 socket。
+- 隧道未 `Open`（未握手）时，SNS 上收到的任何非握手消息一律丢弃。
+- SNS 发送返回非 `OK`（如 `LimitExceeded`、`Ignored`）时仅计数丢弃；LNL 会对可靠包重传。
+- SNS 连接关闭：立即销毁对应 `perPeerSocket`；对上层发出 `OnPeerDisconnected`（原因 `TunnelClosed`）。LNL 自己的超时作为兜底。
+
+### 5.6 LiteNetLib 配置
+
+| 配置 | 值 | 理由 |
+|---|---|---|
+| `IPv6Enabled` | `false` | 只走 IPv4 回环 |
+| `MtuOverride` | `1024` | 与 1.3.x 初始 MTU 一致，确保单数据报可装入 SNS 不可靠消息；禁止 MTU 发现 |
+| `MtuDiscovery` | `false` | 路径 MTU 由外层负责 |
+| `ChannelsCount` | `5` | 控制、事件、快照、输入、基线 |
+| `UpdateTime` / `PingInterval` / `DisconnectTimeout` | `15 ms` / `1000 ms` / `5000 ms` | 默认值；断线由外层 SNS 回调先行通知 |
+| `SimulatePacketLoss` / `SimulateLatency` | 仅测试构建开启 | 通过网络模拟配置注入 |
+| `AutoRecycle` | `false` | 手动管理读取器生命周期，避免误用 |
+| 连接 key | `pumpToken` 十六进制 | 防止本机其他进程向回环端口注入 LNL 握手 |
+| `NatPunchModule` | 不使用 | 外层已负责 NAT |
+
+`LiteNetTransport` 的 `Channel`→LNL 通道映射与 `Delivery`→`DeliveryMethod` 映射：
+
+| Channel | LNL 通道号 | Delivery | DeliveryMethod |
+|---|---|---|---|
+| Control | 0 | ReliableOrdered | `ReliableOrdered` |
+| Events | 1 | ReliableOrdered | `ReliableOrdered` |
+| Snapshots | 2 | Sequenced | `Sequenced` |
+| Input | 3 | Unreliable | `Sequenced`（见下方说明） |
+| Baseline | 4 | ReliableUnordered | `ReliableUnordered` |
+
+> 注意：`Sequenced` 在丢包时会丢弃旧快照、保证新快照不被旧快照覆盖，且不重传；这正是状态快照需要的语义。**实测补充**：LiteNetLib 1.3.5 的 `DeliveryMethod.Unreliable` 不携带通道号（总在通道 0 收到），因此输入与快照这类“需要独立通道的不可靠数据”统一使用 `DeliveryMethod.Sequenced`（代码中为 `TransportDelivery.UnreliableSequenced`）；输入帧自带冗余样本，旧输入被丢弃无影响。
+
+### 5.7 线程模型
+
+- **主线程**（Unity 更新循环）：`NetRunner.Update()` 依次执行 `gateway.Pump()`（Steam 回调）→ `LiteNetTransport.Poll()`（`netManager.PollEvents()`）→ 处理事件/快照 → 生成并发送本帧包。LiteNetLib 的事件在 `PollEvents()` 内同步回调，全部在主线程处理，游戏对象访问无需加锁。
+- **泵线程**：每个 `HostPump`/`ClientPump` 可有一个专用后台线程阻塞在回环 UDP 的 `Receive` 与 SNS `ReceiveMessagesOnConnection` 上；数据报的封包/转发不触碰 Unity 对象。SNS 的发送与接收接口按 Steamworks 文档允许跨线程调用；实现时仍以 G3 压测验证。
+- 共享状态（映射表）用 `ConcurrentDictionary` 或短临界区保护；关闭顺序：先停泵线程（关闭 socket 解除阻塞）→ 关闭 SNS 连接 → 停 LNL。
+- 回环泵不直接调用 `NetManager` 的方法；它只搬字节。对端连接/断开由主线程轮询泵状态后转成上层事件，避免线程竞争。
+
+### 5.8 性能与故障预期
+
+- 每数据报额外开销：回环 UDP 一跳 + SNS 消息头/加密 + SNS 调度。目标：隧道引入的额外 RTT 中位数 ≤ 5 ms（同机基准外推），CPU 每客户端 ≤ 1% 单核（100 包/秒场景）。
+- 丢包：SNS 不可靠消息可能丢失，LNL 重传可靠数据；快照丢失由下一帧覆盖。
+- 抖动：SNS 的 `UnreliableNoDelay` 在积压约 200 ms 时丢包，防止延迟膨胀；LNL 输入帧自带冗余。
+- Relay 模式：SNS 自动经 SDR 中继，上层无感知；`relayed=true` 时 UI 显示“中继”。
+
+### 5.9 G3 备选：直接使用 SNS 消息
+
+若隧道原型不达标，移除 `HostPump`/`ClientPump`/`LiteNetTransport`，实现 `SnsTransport : ITransport`：
+
+- `Channel 0/1` 可靠有序 → SNS 可靠消息 + 泳道（每条泳道内部有序）；`Channel 2/3` → `UnreliableNoDelay`，应用层带序号丢弃旧快照；`Channel 4` → 可靠消息分片。
+- `ITransport` 以上代码零改动；M4–M9 不受影响。代价：放弃 LiteNetLib 的成熟重传/分片/冗余输入实现，需要自行补齐（约 3–5 人日）。
+
+---
+
+## 6. 协议设计
+
+### 6.1 帧格式与编码规则
+
+- 所有多字节整数小端；浮点用 IEEE-754 `float32`（v1 不做量化，带宽足够；M9 再按剖析结果决定是否量化）。
+- 字符串：`u16 length + UTF-8`，长度上限 64；数组：`u16 count + 元素`，上限在各自消息中声明。
+- 消息首字节为 `MsgId`；协议版本在握手时协商，不放进每个包。
+- 每个消息有 `Serialize(NetDataWriter)` / `Deserialize(NetDataReader)`；读取时先检查剩余长度，任何越界都返回失败而不是抛异常到上层。
+- 不使用 `NetPacketProcessor` 的自动类型注册；消息 ID 显式维护在 `MsgId` 枚举中，保证跨版本稳定。
+- 黄金样例：`tests/InariOnline.Core.Tests/Golden/` 保存每条消息的十六进制字节与期望字段，任何字段布局改动必须同步更新并升级协议版本。
+
+### 6.2 消息一览
+
+**泵层（SNS 泳道 0，不经 LiteNetLib）**
+
+| ID | 名称 | 可靠性 | 方向 | 说明 |
+|---|---|---|---|---|
+| 0x01 | PumpHello | 可靠 | C→H | 握手请求 |
+| 0x02 | PumpWelcome | 可靠 | H→C | 分配 playerId、pumpToken |
+| 0x03 | PumpReject | 可靠 | H→C | 拒绝原因 |
+
+**LiteNetLib 通道 0 · Control（可靠有序）**
+
+| ID | 名称 | 方向 | 主要字段 |
+|---|---|---|---|
+| 0x10 | JoinRequest | C→H | `protoVersion, modVersion, gameBuild, clientNonce, preferredSlot, rejoinToken?` |
+| 0x11 | JoinAccepted | H→C | `playerId, slot, sessionConfig{tickRate, snapshotHz, maxPlayers, rules}, hostTick` |
+| 0x13 | JoinRejected | H→C | `reason, message` |
+| 0x14 | PlayerReady | C→H | `ready(bool)` |
+| 0x15 | LoadingState | C→H | `sceneId, progress(0–100), loaded(bool)` |
+| 0x16 | BeginLoad | H→C | `sceneId, mode, hostTick` |
+| 0x17 | LoadComplete | C→H | `sceneId, ok` |
+| 0x18 | StartSession | H→C | `startHostTick, rules` |
+| 0x19 | Kick | H→C | `playerId, reason` |
+| 0x1A | SessionEnd | H→C | `reason`（房主正常结束） |
+| 0x1B | StateSyncRequest | C→H | 请求全量基线（丢包严重或纠偏失败时） |
+
+**LiteNetLib 通道 1 · Events（可靠有序）**
+
+| ID | 名称 | 方向 | 主要字段 |
+|---|---|---|---|
+| 0x34 | EntitySpawn | H→C | `entityId, archetype, prefabKey, ownerPlayerId, sceneId, spawnTick, initialState` |
+| 0x35 | EntityDespawn | H→C | `entityId, reason` |
+| 0x36 | GameEvent | H→C | `eventType, entityId, sourcePlayerId, tick, payload(按类型)` |
+| 0x60 | ChatMessage | 双向 | `sender, text`（可选） |
+| 0x70 | DebugCommand | 双向 | 仅测试构建启用 |
+
+`GameEvent` 的 `eventType`（节选，M6 扩充并登记）：`PlayerDamaged`、`PlayerDied`、`PlayerRespawned`、`EnemyHit`、`EnemyDied`、`PlayerHitEnemy`、`ProjectileSpawned`、`CheckpointActivated`、`SoulSpawned`、`SoulRecovered`、`BossPhaseChanged`、`BossDefeated`、`DoorOpened`、`PickupCollected`、`SceneTransition`、`CutsceneStarted`、`CutsceneSkipped`、`PerfectDodge`。
+
+**LiteNetLib 通道 2 · Snapshots（Sequenced，不可靠）**
+
+| ID | 名称 | 方向 | 主要字段 |
+|---|---|---|---|
+| 0x30 | Snapshot | H→C | 见 §6.3 |
+
+**LiteNetLib 通道 3 · Input（Unreliable）**
+
+| ID | 名称 | 方向 | 主要字段 |
+|---|---|---|---|
+| 0x20 | InputFrame | C→H | 见 §6.4 |
+
+**LiteNetLib 通道 4 · Baseline（可靠无序）**
+
+| ID | 名称 | 方向 | 主要字段 |
+|---|---|---|---|
+| 0x31 | BaselineBegin | H→C | `baselineId, hostTick, uncompressedSize, crc32, chunkCount, compressed(bool)` |
+| 0x32 | BaselineChunk | H→C | `baselineId, index, data(≤1000 bytes)` |
+| 0x33 | BaselineEnd | H→C | `baselineId, hostTick` |
+
+**其他**
+
+| ID | 名称 | 通道 | 说明 |
+|---|---|---|---|
+| 0x40 | Ping | Control | `clientSendTimeMs` |
+| 0x41 | Pong | Control | 回显 + 房主时间（仅诊断，不替代 SNS 统计） |
+| 0x50 | RejoinRequest | Control | `rejoinToken(16), lastSnapshotSeq`（M7） |
+| 0x51 | RejoinAccepted | Control | 复用 JoinAccepted 结构 + `rejoined(bool)` + `graceRemainingSec`（M7） |
+| 0x52 | RejoinRejected | Control | `reason`（InvalidToken / Expired / SceneChanged / SessionEnded）（M7） |
+
+### 6.3 Snapshot 结构
+
+```
+Snapshot {
+  u32 tick;                 // 房主模拟 tick
+  u16 seq;                  // 快照序号，每发送一次 +1（用于纠正/重连定位）
+  u16 baselineTick;         // 本快照相对哪个已确认状态计算（v1 为全量，填 0）
+  u16 lastProcessedInputSeq;// 房主已处理的本客人最新输入序号（用于纠偏）
+  u64 hostTimeMs;           // 房主单调时钟，用于时钟同步
+  u8  playerCount;
+  PlayerState[playerCount];
+  u8  entityCount;          // 不超过本帧预算
+  EntityState[entityCount];
+}
+PlayerState {               // 15 字节
+  u8  playerId; u8 flags;   // flags: 存活/受击无敌/爬墙/冲刺/蓄力…
+  float posX, posY;         // 世界坐标
+  float velX, velY;
+  u8  facing;               // 0 左 / 1 右
+  u8  state;                // 移动状态机枚举（适配层映射到 Animator）
+  u16 animStateHash;        // 当前动画状态稳定哈希
+  u8  animPhase;            // 动画归一化时间 0–255
+  u8  hp; u8 stamina;       // 当前生命/体力（上限可由 archetype 表查到）
+  u16 actionSeq;            // 最近一次动作事件的本地序号（用于避免重复触发特效）
+}
+EntityState {               // 按 archetype 变化，头部 12 字节
+  u32 entityId;
+  u16 archetype;
+  u8  flags;                // 休眠/无敌/阶段等
+  u8  hp;
+  float posX, posY;
+  float velX, velY;         // 仅对运动实体发送
+  ...archetype 专属字段
+}
+```
+
+- 动态实体（玩家、敌人、Boss、投射物、移动平台）每帧发送；静态/低频实体只在 `EntitySpawn`、`GameEvent` 或基线中同步，不占每帧预算。
+- 单帧预算默认 1000 字节（见 §12）。超出时按优先级挑选：玩家 > 当前 Boss > 玩家附近 15 单位内的敌人/投射物 > 其他；未入选的实体顺延到后续快照，保证每个活跃实体至少每 3 帧更新一次。
+- 快照不保证到达；客户端忽略 `seq` 不大于已处理值的包。发现连续 10 个快照缺失或 500 ms 无快照时，可发 `StateSyncRequest` 请求基线（限频 1 次/5 s）。
+
+### 6.4 InputFrame 结构
+
+```
+InputFrame {
+  u16 seq;                  // 客人输入序号，单调递增
+  u16 clientTick;           // 客人本地 tick（诊断/估计用）
+  u8  samples;              // 冗余样本数，默认 4（含当前）
+  InputSample[samples];     // 最新的在前
+}
+InputSample {               // 6 字节
+  u16 seq;
+  s16 moveX;                // -32767..32767，映射到 -1..1
+  s16 moveY;
+  u16 buttons;              // 跳跃/攻击/投掷/冲刺/滑铲/苦无瞬移/特殊/交互…
+}
+```
+
+- 客人每帧（默认 60 Hz）发送一次；`moveX/moveY` 来自游戏输入层采样并做死区/量化。
+- 房主为每个客人维护按 `seq` 排序的环形缓冲（容量 32）。若收到更新的帧，把缺失的旧序号用最近已知样本补齐（持续丢包时最多重复 250 ms，之后视为中性输入）。
+- 房主每个模拟 tick 消费该客人的一帧；找最接近“当前 tick 应有输入”的序号，缺省重复上一帧；把消费到的最大序号写进快照的 `lastProcessedInputSeq`。
+- 客人收到快照后用 `lastProcessedInputSeq` 在本地历史缓冲中定位对应位置（见 §7.3）。
+
+### 6.5 事件 vs 快照的边界
+
+| 放快照（可丢失、可覆盖） | 放可靠事件（不可丢） |
+|---|---|
+| 连续变化的 Transform、速度、朝向、动画相位、HP 数值 | 受伤/死亡/复活动作，Boss 阶段切换，刷怪/消失，投射物生成，检查点激活，拾取，过场开始/跳过，场景切换 |
+| 晚到一帧无影响的状态 | 丢失会导致状态机错乱、软锁、重复/漏掉反馈的动作 |
+
+原则：**快照负责“现在是什么样”，事件负责“刚刚发生了什么”**。事件只触发表现和状态机的离散迁移，不携带需要持续插值的数值。
+
+---
+
+## 7. 主机权威模拟与同步模型
+
+### 7.1 角色与权威边界
+
+| 对象 | 房主进程 | 客人进程 |
+|---|---|---|
+| 房主自己的玩家 | 原生角色，本地输入，完全权威 | 傀儡（他人角色），只按快照驱动 |
+| 客人的玩家 | 原生角色克隆，输入来自网络，完全权威 | **本地玩家**：采集输入、移动预测；攻击/受击等待房主 |
+| 敌人 / Boss | 原生 AI 与物理，完全权威 | 傀儡：AI/物理/伤害判定全部关闭 |
+| 投射物 / 危险物 / 移动平台 | 原生逻辑，完全权威 | 傀儡或按房主参数的本地表现 |
+| 生成器 / 拾取 / 机关 / 检查点 | 原生逻辑，完全权威 | 屏蔽原生逻辑，只响应 `EntitySpawn` / `GameEvent` |
+| 场景加载 / 过场 | 发起者与裁决者 | 跟随 `BeginLoad` / `GameEvent` |
+| 存档写入 | 唯一写入者（v1 不把联机进度写入单机存档） | 禁止写入 |
+
+**客人本地玩家为什么保留原生控制器**：相机、动画、音效、UI 都绑在这个对象上；让它继续运行并只预测移动，是改动最小的方案。但它必须处于“请求态”：不能自己结算伤害、不能自己生成权威投射物、不能触发检查点/拾取。实现上由 `ClientAuthorityGate` 在对应 Harmony 补丁点直接短路（见 §8.4）。
+
+### 7.2 时间与 tick
+
+- **房主 tick**：房主 `NetRunner.Update()` 每帧递增 `hostTick`（默认上限 60，不掉帧就不丢 tick；用固定 60 Hz 累加器更稳，若游戏本身在 `FixedUpdate` 跑物理则优先用其步进）。一帧可以执行 0 或 1 次模拟 tick；不做追帧补算，避免卡顿雪崩。
+- **快照发送**：按 `hostTick` 每 3 个 tick（60→20 Hz）或按实际时间 50 ms 发送一次。
+- **客人时钟**：维护 `serverTimeOffset = hostTimeMs - localRecvTimeMs` 的滑动中位数，估算当前服务器时间；只用于超时判断、显示与输入前瞻，不参与移动预测的正确性。
+- **表现插值**：客人维护快照缓冲（默认保留 500 ms），以“最新收到的服务器时间 − 100 ms”作为渲染时刻，在两个快照之间插值他人及敌人；本地玩家不插值。缓冲不足时外推最多 100 ms，超出则冻结等待。
+
+### 7.3 客人本地移动预测与纠偏
+
+目标：客人按下移动/跳跃后本地立刻响应，同时最终位置收敛到房主的权威结果。
+
+1. 客人本地玩家照常运行原生移动代码（输入来自本地）。同时把每帧预测状态写入历史环：`(inputSeq, predictedPos, predictedVel, moveState, localTick)`。
+2. 收到快照时，取 `lastProcessedInputSeq`，在历史环中找到该序号对应的预测位置 `P_pred`，与权威位置 `P_auth` 求误差 `e = P_auth − P_pred`。
+3. 不直接瞬移。维护一个平滑偏移 `correctionOffset`（世界向量），先叠加到本地角色的渲染位置/物理位置上，再随帧指数衰减（半衰期约 80–120 ms），把误差“吃掉”：
+
+```
+if |e| < 0.05 单位: 忽略，仅累计偏移的残余
+else: correctionOffset += e；历史环中该序号之后的预测位置统一平移 e（可选）
+每帧: 实际应用位置 = 预测位置 + correctionOffset；correctionOffset *= exp(-dt / tau)
+if |e| > 2.0 单位（严重偏差/瞬移）: 硬纠正到权威位置并清空历史，播放短促的校正反馈
+```
+
+4. 阈值：位置误差 < 0.05 单位不处理；≥ 2.0 单位或连续 3 次误差同向增大 → 请求全量状态/基线。阈值以 M5 实测调整并写入配置。
+5. 受击/死亡/传送/场景切换：由房主事件强制接管，客人清空历史并以事件后的权威快照重建。
+6. 攻击、投掷、苦无瞬移等动作**不做预测**：本地可以立即播放输入反馈（抬手动画/音效），但位移、命中、伤害一律等房主事件/快照。若 M5 实测动作延迟影响手感，再评估把“瞬移”纳入预测（它本质是位移，收益最大）。
+
+**为什么不用完整回滚重放**：原生控制器依赖 `Time.deltaTime`、协程、`Rigidbody2D` 与可能的非固定步长，逐帧重放很难保证与主机一致，且改动面大。误差偏移法对合作游戏足够，且不会因一次误判把玩家弹回很远。
+
+### 7.4 实体模型与标识
+
+- `NetworkEntityId` 为 `uint`，由房主分配，从 1 递增；0 保留为“无”。`PlayerId` 为 `byte`：0 = 房主，1–3 = 客人。
+- **原型（Archetype）**：`ushort`，在 `ArchetypeCatalog` 中登记，描述该类实体的同步字段集、是否每帧发送、优先级、是否可由客人预测。示例：`1=Player`、`10=EnemyMelee`、`11=EnemyRanged`、`12=EnemyFlying`、`20=Boss`、`30=Projectile`、`31=Hazard`、`40=Pickup`、`41=Checkpoint`、`42=Door`、`43=MovingPlatform`、`50=Breakable`。M6 按实际游戏内容扩充。
+- **Prefab 映射**：`prefabKey` 是字符串（如 `Enemies/Guard_A`），由 `PrefabCatalog` 在双方启动时从“游戏实际加载过的预制体/场景对象”建立映射；握手时交换目录哈希，不一致则拒绝加入（避免版本/资源不一致）。
+- **场景内预置对象**：房主在场景加载完成后按 `sceneId + 路径/序号` 给场景内实体编号，随基线发送；客人按同一 `sceneId` 与路径定位本地对象并绑定 `NetworkEntityId`。找不到匹配对象时，客人向房主报告该 `entityId`，房主在后续快照中不再向其发送该实体（记录差异日志）。
+- **动态生成对象**：房主用原游戏的实例化代码生成后注册为实体，发 `EntitySpawn` + `prefabKey`；客人的生成器已被屏蔽，只在收到事件时实例化对应预制体（或从对象池取用）。
+
+### 7.5 基线、加入与迟到加入
+
+- 触发时机：首次加入、重连、客人主动 `StateSyncRequest`、场景切换完成、客人上报严重偏差。
+- 内容：`hostTick`、场景 ID、所有玩家完整状态、全部活跃实体（含静态实体与检查点/门/已拾取物状态）、进行中的 Boss 阶段/计时器、随机数状态（如需要本地表现）、房主规则配置。
+- 传输：序列化 → 可选 Deflate 压缩 → `BaselineBegin` → 多个 `BaselineChunk`（每片 ≤ 1000 字节，可靠无序，按 `chunkCount` 与位图重组，超时 10 s）→ `BaselineEnd`。发送方对分片限速（每 tick 最多 8 片），避免阻塞快照。
+- 客人收到完整基线后：清空实体表，按基线重建/校正所有对象，恢复快照处理；其间到达的快照暂存，基线应用后只处理 `tick` 更新的快照。
+- 加入时机策略（v1）：只允许在**大厅阶段**和**检查点/非战斗安全态**加入；Boss 战、过场、场景切换中不允许新加入（`io_join=0` 或返回 `GameInProgress`）。迟到加入从当前检查点出生。
+
+### 7.6 断线检测与重连（概要，细节见 M7 SOP）
+
+- 检测：外层 SNS 连接关闭回调（最快）→ LNL 对端超时（5 s 兜底）→ 应用层静默超时（快照/输入 3 s 无活动）。
+- 客人掉线：房主保留槽位 60 s（可配），把该玩家角色设为“无主/禁用输入、不参与死亡判定”，广播 `PlayerConnectionChanged` 状态（用 `GameEvent` 或扩展事件）；超时则移除角色、释放槽位。期间该角色如需被 Boss 锁定，按“空角色”处理，M6/M7 验证。
+- 客人重连：保留 `rejoinToken`（进入会话时由房主下发；落盘到本地会话文件以支持进程重启后重连），在 60 s 内携带令牌重新走 SNS + 泵 + LNL + `RejoinRequest`；房主校验后复用 `PlayerId`/槽位，发送完整基线，客人重建本地状态并继续。同进程闪断不需要重新 `JoinLobby`；进程重启后需重新 `JoinLobby`，仅当房主处于 `io_join=1` 的安全态（大厅可加入）时可行。场景未变且 `lastSnapshotSeq` 有效时可直接续接。
+- 房主掉线：会话终止，无迁移；客人显示“房主已离开”，清理大厅并回主菜单。
+
+---
+
+## 8. 游戏适配层
+
+> 本节所有类型名均为占位名。M0 侦察后，在 `docs/recon/symbols.md` 中登记真实完整类型名、方法签名与补丁点，并在这里回填。
+
+### 8.1 运行模式
+
+```csharp
+public enum NetRole { Offline, Host, Guest }
+```
+
+- `Offline`：默认单机，所有补丁直接放行（`return true`），保证模组不影响单机。
+- `Host`：开启权威模拟；额外客人的角色克隆由 `HostSim` 创建与驱动。
+- `Guest`：启用 `ClientAuthorityGate`；本地玩家进入“预测 + 请求态”；世界对象转为傀儡或屏蔽。
+
+`NetRole` 只在主菜单/会话建立/会话结束时切换，会话中不改变。
+
+### 8.2 房主侧：克隆与驱动
+
+1. 客人完成 `JoinRequest` 并被接受后，房主在进入场景/开局时为每个客人实例化一个原生玩家角色：
+   - 优先复用游戏的“生成玩家/重生玩家”方法（保证初始化完整），找不到时克隆当前主角对象并重置状态。
+   - 克隆体必须重绑/移除：重复相机、`AudioListener`、本地玩家标记、单例注册、输入读取、HUD 绑定。保留：物理体、动画器、移动与战斗组件、受击判定、与敌人交互所需的组件。
+2. 为克隆体挂 `RemoteInputProxy`，通过 §8.3 的输入注入把客人 `InputFrame` 喂给原生移动/动作代码。
+3. 克隆体的网络标识：`PlayerId=slot`，`NetworkEntityId` 由房主分配；它的 Transform/速度/状态/HP 由快照采集器读取。
+4. 克隆体死亡/复活/传送由房主原生逻辑处理，采集器只观察并广播事件。
+
+**典型坑位**：克隆体会触发“主角专属”逻辑（唯一摄像机跟随、唯一 UI 血条、过场镜头、存档点写入、暂停菜单、输入设备切换）。逐一在 M0/M5 列出并处理；处理方式优先“改引用/加标记”，其次才是 Harmony 补丁。
+
+### 8.3 输入采样与注入
+
+- **采样（客人）**：不直接读底层 `UnityEngine.Input` 全局状态（那会连同 UI 导航一起影响）。优先找游戏的输入抽象层（如 `PlayerInput`、`InputReader`、`PlayerControls` 或控制器里读取轴/按钮的方法）。若游戏直接在各处调用 `Input.GetAxisRaw`/`GetButtonDown`，用 Harmony 在这些调用点（或它们所在的控制器方法）上包裹，按当前 `NetRole` 决定返回本地值还是网络值。
+- **统一输入帧**：`InputSampler.Sample()` 每帧生成 `InputFrame`（移动向量、按键位掩码）。字段与游戏动作一一对应，新增动作必须同步升级协议并登记。
+- **注入（房主克隆体）**：`RemoteInputProxy` 实现与游戏输入层相同的读取接口；Harmony 前缀只对“绑定了 `RemoteInputProxy` 的玩家实例”短路。房主自己的角色仍走原生输入。
+- **注入（客人本地预测）**：本地玩家同样走原生输入，不需要注入；但 `ClientAuthorityGate` 需要知道“当前输入”来决定是否放行纯移动逻辑。
+
+```csharp
+// 示意：输入注入补丁骨架（占位类型名）
+[HarmonyPatch(typeof(PlayerInput), nameof(PlayerInput.GetMove))]
+internal static class Patch_GetMove {
+    private static bool Prefix(PlayerInput __instance, ref Vector2 __result) {
+        if (!NetRuntime.IsActive) return true;                 // 单机放行
+        var proxy = NetRegistry.GetInputProxy(__instance);     // 仅房主克隆体有
+        if (proxy == null) return true;
+        __result = proxy.Current.Move;                         // Vector2，来自 InputFrame
+        return false;
+    }
+}
+```
+
+> 如果输入层是属性/字段而非方法，改为在每个模拟 tick 开头由 `HostSim` 通过反射写入克隆体的对应字段，并在原 Update 读取前生效（用 `[HarmonyPriority(Priority.First)]` 的 Update 前缀）。具体方式由 M0 实验 E2 定。
+
+### 8.4 客人侧：屏蔽与傀儡
+
+客人进程里，原生游戏世界仍在运行；我们必须让它“只演不算”。采用**集中式权威门（`ClientAuthorityGate`）**：
+
+- 在 M0/M5 中列出所有会改变游戏状态或触发副作用的入口方法（敌人 AI `Update/FixedUpdate`、Boss 控制器、刷怪器、伤害/受击结算、拾取、检查点、门、机关、投射物生成、存档写入、暂停/时间缩放）。为每个入口加一个极薄的 Harmony 前缀：`if (ClientAuthorityGate.Blocks(context)) return false;`。
+- `Blocks` 的判定基于对象角色：世界对象（非本地玩家）默认全部屏蔽；本地玩家只放行“移动/动画/相机”相关，屏蔽“命中结算/生成权威投射物/触发世界交互”。
+- 傀儡的动画不再由其控制器驱动：`PuppetView` 根据快照里的 `state/animStateHash/animPhase` 直接设置 Animator 参数或播放对应状态；位移直接写 Transform，不再受力/碰撞推动（必要时临时禁用 `Rigidbody2D.simulated` 或碰撞体层）。
+- 视觉/音效事件（枪口火光、打击音、死亡特效）由 `GameEvent` 触发；生成与销毁统一走 `PuppetFactory`。
+- 如果某些系统难以逐点屏蔽（例如整张地图的脚本），退化为“场景加载后禁用这些对象上的逻辑组件，只留渲染/动画/音频”，由 `PuppetView` 接管。
+
+### 8.5 场景与加载
+
+- 场景标识：`sceneId = 场景资源名 + 玩法模式后缀`（若同一场景有多种入口）；写入 `BeginLoad`。
+- 流程：房主决定切场景 → 广播 `BeginLoad` 并设大厅 `io_state=loading`、`io_join=0` → 房主执行原生加载 → 客人收到后调用同一加载入口（必要时先隐藏加载 UI 的联机提示）→ 各自完成后发 `LoadComplete` → 房主等所有客人（超时 60 s，超时者踢出）→ 房主构建场景实体表并发送基线 → 广播 `StartSession`（带 `startHostTick`）→ 恢复输入/快照。
+- 过场动画：房主触发，广播 `CutsceneStarted`；客人本地播放对应过场。跳过规则见 §9.4。
+- 存档：联机会话不写单机存档；会话结束后回到主菜单，不改变玩家本地进度（v1）。如果产品上需要“通关解锁”，在 M7 作为独立设计项评审。
+
+---
+
+## 9. 游戏规则与流程（v1 默认值；与 `InariOnline.Core/Rules` 实现一致）
+
+> 规则以 `RespawnRuleEngine`、`MarkOwnershipTracker`、`KunaiRegistry`、`CoopBalanceOptions` 的纯逻辑实现为准，均有单元测试；游戏内执行（Hub 触发、死亡接管、传送、怪物数值应用）尚未接入，见 `docs/05-implementation-status.md`。
+
+### 9.1 规则总表
+
+| 规则 | 默认 | 配置 | 说明 |
+|---|---|---|---|
+| 人数 | 2 人合作验收，上限 4 | `Network.MaxPlayers` | 架构上限 4 |
+| 敌我伤害 | 无友伤 | — | 房主侧过滤队友 |
+| **死亡模式** | **模式 2：在上一（最新激活的）重生点复活** | `Rules.DeathMode` | 可选模式 1：死后观战，直到新重生点激活 |
+| **死亡惩罚（模式 2，可选）** | **开启**：第 1 次 3s，同一重生点周期每多死一次 +2s，上限 30s | `Rules.DeathPenalty.*` | 激活新重生点后重置；可关闭（立即复活） |
+| **追赶传送（可选）** | **开启**：与最新重生点相差 ≥ 2 个重生点的存活玩家可主动传送到最新重生点 | `Rules.CatchUp.*` | 默认每名玩家每小时（滚动 3600s）3 次；可选每存档/每轮流程 N 次或不限 |
+| **强制传送（可选加功能）** | **关闭**；开启后落后超过 N=3 个重生点启动 10s 倒计时，归零强制传送 | `Rules.CatchUp.ForceTeleport.*` | 不消耗主动次数；差距缩小、死亡、主动传送会取消倒计时 |
+| **联机平衡（可选）** | **关闭**；开启后由房主设置怪物血量、韧性条增幅 | `Rules.CoopBalance.*` | 模式：固定值 / 每多 1 名客人一份；单位：百分比 / 固定数值 |
+| 苦无 | 只有投掷者能瞬移到自己的苦无 | `KunaiRegistry` | 瞬移到扎在敌人身上的己方苦无 → 在该敌人上打归属自己的记号 |
+| 记号 | 每目标上限 3 个、全队共享；引爆者必须在该目标上拥有 ≥ 1 个记号；引爆清空该目标全部记号 | `MarkOwnershipTracker` | 例：A 打 2 个、B 打 1 个 → A、B 都能引爆全部 3 个，C 不能 |
+| 暂停 | 多人会话不暂停世界 | — | Esc 只开本地覆盖菜单；补丁阻止冻结逻辑 |
+| 退出 | 客人随时可退；房主退出结束会话 | — | 房主退出前发 `SessionEnd` |
+| 联机存档 | 不写单机存档 | — | 追赶传送的 `PerSave` 额度按“一次会话/一轮流程”计，新会话重置 |
+
+### 9.2 死亡、观战、复活与追赶传送
+
+- **重生点编号**：起点区域为 0；每激活一个新的 Hub（`InGameHubTriggerAction` / `hubData.HubId`）编号 +1（1..N）。重访旧 Hub 不产生任何重置或复活效果。每个玩家记录自己“所在的重生点编号”；最新激活的重生点编号即领先位置。
+- **模式 1（观战到新重生点激活）**：死亡 → 观战，`RespawnReadyAt = +∞`；队友激活新重生点时，所有死亡玩家在该点复活，死亡计数清零。
+- **模式 2（默认，上一重生点复活）**：
+  - 死亡 → `等待 = 惩罚.Enabled ? min(Max, Base + Increment × (本次重生点周期内第几次死亡 − 1)) : 0`，倒计时结束在**最新激活的重生点**复活；死亡计数只在激活新重生点时清零。
+  - 新重生点激活时：所有死亡玩家立即在新点复活；全员死亡计数与等待时间清零；重访旧点无效。
+  - Boss 战中不单独中途复活（规则与实现见 M7；全灭走 `OnTeamWipeRestart`）。
+  - 故事模式魂片机制照常：魂片在外的玩家不进入普通等待，由 `SoulRecovered` 复活；`RespawnRuleEngine` 之外由宿主事件协调。
+- **追赶传送**：
+  - 条件：功能开启、玩家存活、`差距 = 最新激活的重生点编号 − 玩家所在重生点编号 ≥ GapThreshold(2)`、剩余次数 > 0。
+  - 主动传送（`TryCatchUpTeleport`）：把玩家传送到最新激活的重生点，消耗 1 次额度（PerHour 记入滚动窗口；PerSave 累加，`ResetPerSaveUses` 重置）。
+  - 死亡复活后玩家即位于最新重生点，不消耗追赶次数；重连/迟到加入从最新重生点出生，同样不消耗。
+  - 强制传送（`ForceTeleportEnabled`）：`差距 > ForceGapThreshold(3)` 时由 `OnRespawnPointActivated` 启动 `ForceCountdownSeconds` 倒计时；`Update(now)` 归零后强制传送并返回 `ForcedTeleports`（不消耗额度）。差距回落到阈值内、玩家死亡/复活、主动传送、新点激活均会取消或重算倒计时。HUD 应显示倒计时。
+  - 游戏内执行：主动传送/强制传送通过 `PlayerStateMachine.OnTeleport`（或场景切换）落到最新 Hub 的重生坐标；UI 提示与快捷键待 M7/M5 接入。
+
+### 9.3 苦无与记号归属
+
+- 每把苦无属于投掷者（原生 `ShurikenObject.PlayerInGameEntity`，网络层再加 `ownerPlayerId`）。瞬移只在自己的苦无中选择；客人端他人的苦无是傀儡，不进入本地 `ActiveShurikens`，也不能被本地瞬移逻辑选中。
+- 客人瞬移到扎在敌人/Boss 身上的己方苦无时，原生逻辑给目标 +1 层 WeakPoint（上限 3，仍是原版数值）。房主补丁在 `EnemyShurikenComponent.RequestShuriken` / `BossShurikenComponent.RequestShuriken` 后记录“这次新增的记号属于哪个玩家”（归属表 `MarkOwnershipTracker`，按目标实体 ID）。
+- 引爆发生在 `DamageReactionModule.TriggerWeakPointExplosion`：若目标身上有记号归属记录，只有 `sender.Source` 对应的玩家在该目标上拥有 ≥ 1 个记号时才放行并清空全部归属；否则拦截（不触发爆炸、不消耗记号）。原生 `ResetWeakPoint`（超时/阶段结束）时清空归属。
+- 其他引爆来源（非玩家 `DamageSender`）在目标有记号时一律不放行；目标没有归属记录（单机/非玩家）时保持原版行为。
+
+### 9.4 联机平衡
+
+- 默认关闭。开启后房主配置：`Mode = Fixed | PerAdditionalPlayer`；血量与韧性各自可选 `Percent`（最终 = 基础 × (1 + 增幅/100)）或 `Flat`（最终 = 基础 + 增幅）。
+- `PerAdditionalPlayer`：增幅 × (玩家数 − 1)，只有房主 1 人时不增幅；`Fixed`：始终应用固定增幅，与人数无关。示例默认值：每人 +50% 血量、+25% 韧性。
+- 应用点（待接入）：敌人/Boss 初始化最大生命与韧性条时读取房主会话规则并计算；客户端不本地计算，以房主快照/事件为准。规则值写入 `JoinAccepted`/基线，保证 UI 显示一致。
+
+### 9.5 检查点、关卡与 Boss
+
+- 检查点（Hub）：房主原生激活后映射为下一个重生点编号，并驱动 9.2 的规则；激活状态进入后续基线（迟到/重连玩家从最新检查点出生）。
+- 关卡切换、Boss 房门、Boss 击败后的出口开启：均由房主原生流程触发对应事件；客人只播放表现。
+- Boss 阶段/计时器/场地机关：阶段切换和机关生成走可靠事件；连续状态（位置、HP、计时）进快照；Boss 战/过场/加载期间 `io_join=0`。
+
+### 9.6 过场与暂停
+
+- 过场开始/结束：`GameEvent: CutsceneStarted/CutsceneEnded`；期间屏蔽输入，快照可降频。v1 只有房主可发起跳过，广播 `CutsceneSkipped`。
+- 暂停：`ClientAuthorityGate` 阻止客人本地把 `Time.timeScale` 设为 0 或触发原生暂停冻结；会话中不暂停世界，菜单 UI 仍可打开。若游戏用自定义时间字段而非 `Time.timeScale`，同样处理。
+
+---
+
+## 10. 大厅与游戏内 UI
+
+v1 只需要一个可用的 IMGUI（OnGUI）或轻量 uGUI 面板，不追求美术；M8 再美化。
+
+| 界面 | 元素 |
+|---|---|
+| 主菜单入口 | “在线合作”按钮；Steam 未初始化/未登录时禁用并说明 |
+| 大厅页（房主） | 大厅 ID（可复制）、成员列表（头像/昵称/槽位/就绪状态/加载进度）、邀请好友、开始游戏、关闭大厅；难度与人数设置；连接质量提示 |
+| 大厅页（客人） | 成员列表、准备/取消准备、离开大厅；不兼容原因提示 |
+| 浏览页 | 公开大厅列表（若开放）、刷新、按版本过滤、加入 |
+| 游戏内覆盖层 | 队友状态条（名字/生命/状态/语音）、连接状态（直连/中继、RTT、丢包）、语音说话指示、房主/客人的菜单入口 |
+| 提示/错误 | 断线重连进度、房主离开、被踢、版本不一致、NAT/中继说明 |
+
+UI 只调用 `SessionController` 与 `LobbyService` 的接口，不直接操作 Steamworks 或传输层。
+
+---
+
+## 11. 语音（Steam Voice）
+
+### 11.1 采集与发送（客人 / 房主本地）
+
+1. 按住说话键（默认 `V`，可在配置修改）或可选“语音激活”（阈值检测）时调用 `StartVoiceRecording()`。
+2. 每帧 `GetAvailableVoice(out compressedBytes)`；> 0 时 `GetVoice(buffer)` 取压缩帧。
+3. 帧过大（> 900 字节）时在应用层按 900 字节分片，带 `voiceFrameId` 与分片序号/总数；通常每帧轮询只会得到几十到几百字节，不会触发分片。
+4. 松开按键调用 `StopVoiceRecording()`，并继续轮询 `GetVoice` 直到没有可用数据，避免丢掉尾音。
+5. 封装为 `VoicePacket { senderId, frameId, seq, flags, payload }`，以 `UnreliableNoDelay` 发到 SNS 泳道 1。
+
+### 11.2 转发拓扑
+
+- 客人 → 房主：直接发在客人与房主的 SNS 连接泳道 1。
+- 房主校验发送者是连接对应的 `PlayerId`、语音长度与频率（令牌桶限速），然后把包转发给除发送者外的所有客人（同泳道 1）；房主自己的语音同理直接发给所有客人。
+- 接收端按 `senderId` 维护独立抖动缓冲。v1 语音只做“房主星型转发”，不做客人之间的语音网状连接。
+
+### 11.3 接收与播放
+
+1. 每个远端玩家一个 `VoiceReceiver`：抖动缓冲默认目标 80 ms（可配 40–150 ms），按 `seq` 排序；迟到超过 200 ms 的帧丢弃；乱序窗口 16 帧。
+2. 从缓冲取出完整压缩帧 → `DecompressVoice(..., desiredSampleRate = GetVoiceOptimalSampleRate())` → 单声道 16-bit PCM。
+3. 播放：每个说话者一个 `AudioSource`（2D，音量由用户设置）挂 `VoicePlayback` 组件，用 `OnAudioFilterRead` 从 PCM 环形缓冲读取；缓冲欠载时补静音而不是停止播放，避免爆音。初始延迟等于抖动缓冲目标值。
+4. 丢帧：直接跳过，不做复杂 PLC（丢包隐藏）；缓冲深度动态调整（丢包高时目标上调到 120–150 ms）。
+5. 语音与游戏数据共享 SNS 连接，但走泳道 1，不与泳道 0 的可靠流互相阻塞；带宽：压缩语音通常几 KB/s 每说话者，M9 实测并设置上限（如 8 KB/s 每说话者，超出丢弃）。
+
+### 11.4 控制与反馈
+
+- 按键说话、静音自己、按玩家静音（本地过滤，不通知对方）、每玩家音量、说话指示。
+- 语音开关不依赖游戏原生麦克风设置；使用系统默认录音设备（Steam Voice 的限制）。
+- 隐私：语音只经 Steam P2P/SDR 传输，不经房主以外的第三方；房主在转发链路上理论可见密文但无法解密（SNS 端到端加密），实际信任模型与普通 P2P 语音相同。
+
+---
+
+## 12. 性能预算
+
+| 指标 | 目标 | 测量方式 |
+|---|---|---|
+| 游戏数据下行 / 客人 | ≤ 64 kbps（不含语音），快照均值 ≤ 600 字节/帧 @20 Hz | `TransportStats` 字节计数 |
+| 输入上行 / 客人 | ≤ 12 kbps（60 Hz × ~25 字节） | 同上 |
+| 语音 | ≤ 48 kbps / 说话者 | 同上 |
+| 单帧快照大小 | ≤ 1000 字节（单 MTU），最多 1200 字节 | 采集器统计 p95 |
+| 主机 CPU 开销（网络 + 序列化 + 克隆驱动） | ≤ 5% 单核（4 核 CPU，2 客户端） | Unity Profiler / 自测计时 |
+| 主线程分配 | 稳态每帧 ≤ 1 KB GC 分配（热路径复用缓冲） | Profiler GC Alloc |
+| 额外 RTT（隧道 vs 裸 SNS） | 中位数 ≤ 5 ms | 对照测试 |
+| 本地预测手感 | 同区域直连 p95 RTT ≤ 120 ms 时可正常躲避；纠偏频率 < 2 次/秒，幅度 < 0.25 单位 | 遥测与人工试玩 |
+| 加载耗时 | 联机加载不超过单机 + 10 s | 秒表/日志时间戳 |
+
+---
+
+## 13. 配置项（实际文件：`BepInEx/config/io.inari.online.cfg`，由插件 GUID 自动命名）
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `General.Enabled` | `true` | 模组总开关；关闭时等同单机 |
+| `Network.MaxPlayers` | `4` | 大厅/会话人数上限，v1 验收用 2 |
+| `Network.SnapshotHz` | `20` | 快照频率（15–30） |
+| `Network.InputHz` | `60` | 输入发送频率（30–60） |
+| `Network.InputRedundancy` | `4` | 每个输入包的样本数 |
+| `Network.InterpolationDelayMs` | `100` | 远端实体插值延迟 |
+| `Network.Prediction` | `true` | 客人本地移动预测 |
+| `Network.CorrectionHalfLifeMs` | `100` | 纠偏衰减半衰期 |
+| `Network.HardSnapDistance` | `2.0` | 超过则硬纠正 |
+| `Network.DisconnectGraceSeconds` | `60` | 重连保留槽位时间 |
+| `Transport.Mtu` | `1024` | LNL MTU，不随意外改 |
+| `Transport.PumpThreaded` | `true` | 泵使用后台线程；关闭则主线程轮询（排障用） |
+| `Lobby.Visibility` | `FriendsOnly` | `FriendsOnly` / `Public` |
+| `Lobby.AllowLateJoin` | `true` | 游戏中是否接受迟到加入（仅安全态） |
+| `Rules.DeathMode` | `RespawnAtLastRespawnPoint` | 死亡模式（2 默认 / 1 观战到新点） |
+| `Rules.DeathPenalty.*` | `Enabled=true, Base=3, Increment=2, Max=30` | 模式 2 死亡惩罚 |
+| `Rules.CatchUp.Enabled` | `true` | 追赶传送开关 |
+| `Rules.CatchUp.GapThreshold` | `2` | 落后多少个重生点可主动传送 |
+| `Rules.CatchUp.LimitMode` | `PerHour` | `PerHour` / `PerSave` / `None` |
+| `Rules.CatchUp.PerHourLimit` / `PerSaveLimit` | `3` / `3` | 次数上限 |
+| `Rules.CatchUp.ForceTeleport.Enabled` | `false` | 可选强制传送（默认关） |
+| `Rules.CatchUp.ForceTeleport.GapThreshold` / `CountdownSeconds` | `3` / `10` | 差距严格大于 N 时倒计时 |
+| `Rules.CoopBalance.*` | `Enabled=false, Mode=PerAdditionalPlayer, Unit=Percent, HealthPerAdditional=50, PoisePerAdditional=25` | 联机平衡（默认关） |
+| `Voice.Enabled` | `false`（当前构建未接入） | 语音总开关（M8） |
+| `Voice.PushToTalkKey` | `V` | 按键说话 |
+| `Voice.JitterBufferMs` | `80` | 抖动缓冲目标 |
+| `Voice.Volume` | `1.0` | 语音总音量 |
+| `Diagnostics.VerboseLog` | `false` | 详细网络日志 |
+| `Diagnostics.ShowOverlay` | `true` | 游戏内诊断覆盖层（F9 切换） |
+| `Diagnostics.ShowLobbyPanel` | `true` | 联机大厅面板（F8 切换） |
+| `Debug.AutoHostLobby` | `false` | 仅测试：自动创建大厅 |
+| `Debug.ForceRelay` | `false` | 仅测试：关闭 ICE，强制走中继（配置 `P2P_Transport_ICE_Enable=0`） |
+
+配置通过 BepInEx `ConfigFile` 绑定，运行时修改后即时生效的项在 `NetRunner` 中监听回调；需要重启的项在 UI 上标注。
+
+---
+
+## 14. 安全、隐私与健壮性
+
+- **身份与准入**：SNS 连接对端身份以 Steam 提供的 `SteamNetworkingIdentity` 为准；校验其为大厅成员且 `io_nonce` 匹配；再经 `pumpToken` 校验 LNL 连接。拒绝非成员、满员、版本不符、过期会话。
+- **输入校验**：所有读取做边界检查；`samples` 不超过 8；`moveX/Y` 钳制；未知 `MsgId` 忽略并计数；超大/空包丢弃。
+- **限频**：每对端消息速率上限（如控制 30/s、输入 120/s、语音 120 包/s、基线请求 1 次/5 s），超出丢弃；SNS 层与 LNL 层都记日志，防止一个异常客户端拖垮房主。
+- **主机权威**：客人无法直接修改敌人 HP、位置、生成物；客人本地预测位置只影响自己的显示。
+- **隐私**：中继模式下对端不可见 IP；直连时可见。大厅默认 FriendsOnly；日志默认不记录 SteamID 以外的个人信息，SteamID 在分享日志前可用“导出诊断包”工具做截断。
+- **健壮性**：任何异常不得把主线程打崩；消息处理外层统一 try/catch 并记录限频日志；Steam 回调在游戏关停阶段可能晚到，`SessionController` 需要在 `OnDestroy/OnApplicationQuit` 后忽略事件。
+- **合规**：不分发 Valve 原生 DLL 与游戏文件；公开仓库不包含反编译源码与游戏资源。
+
+---
+
+## 15. 技术决策记录（摘要，完整见 04）
+
+| 编号 | 决策 | 状态 |
+|---|---|---|
+| D-01 | 采用“Steam 大厅 + SNS 回环隧道承载 LiteNetLib + 主机权威”的总架构 | 已定 |
+| D-02 | 传输层用本地回环数据报泵而不是 fork LiteNetLib 或让 LiteNetLib 直连公网 | 已定，G3 复核 |
+| D-03 | 同步模型用状态复制，不用确定性锁步；客人只预测移动 | 已定，G5 复核 |
+| D-04 | v1 只做合作（2 人验收、上限 4 人），不做 PvP / 专用服务器 / 房主迁移 | 已定 |
+| D-05 | LiteNetLib 锁定 1.3.5；只有 M0 确认 Unity 2021+ 且统一 netstandard2.1 时才评估 2.1.6 | 已定 |
+| D-06 | Steam 封装优先复用游戏自带的；否则 Mono 用 Steamworks.NET、IL2CPP 用 Facepunch 2.5.2，由 `ISteamGateway` 隔离 | 待 M0 定稿 |
+| D-07 | 游戏适配采用“房主克隆原生角色 + 客人傀儡 + 集中式权威门” | 已定，G0/G5 复核 |
+| D-08 | 语音用 Steam Voice 采集/编解码，走 SNS 泳道 1，由房主星型转发 | 已定 |
+| D-09 | 外置 SNS 消息全部用 `UnreliableNoDelay` 承载 LNL 数据报；可靠控制用应用层握手 | 已定，G3 复核 |
+| D-10 | 大厅元数据只放会合必需的小字段；昵称/加载进度用成员数据，且只在变化时写 | 已定 |
+| D-11 | 不实现房主迁移；以 `io_host` + owner 检测清理僵尸大厅 | 已定 |
+| D-12 | 联机会话不写单机存档 | 待产品确认（M7） |

@@ -1,0 +1,56 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <LangVersion>9.0</LangVersion>
+    <Nullable>disable</Nullable>
+    <AssemblyName>InariOnline.Mod</AssemblyName>
+    <RootNamespace>InariOnline.Mod</RootNamespace>
+    <Deterministic>true</Deterministic>
+    <InariGameDir Condition="'$(InariGameDir)' == '' and '$(INARI_GAME_DIR)' != ''">$(INARI_GAME_DIR)</InariGameDir>
+    <InariGameDir Condition="'$(InariGameDir)' == ''">$(MSBuildThisFileDirectory)..\..\Game.bak</InariGameDir>
+    <BepInExCoreDir Condition="'$(BepInExCoreDir)' == ''">$(MSBuildThisFileDirectory)..\..\.tools\bepinex\BepInEx\core</BepInExCoreDir>
+    <GameManagedDir>$(InariGameDir)\Inari_Data\Managed</GameManagedDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\InariOnline.Core\InariOnline.Core.csproj" />
+    <ProjectReference Include="..\InariOnline.Transport\InariOnline.Transport.csproj" />
+    <ProjectReference Include="..\InariOnline.Steam\InariOnline.Steam.csproj" />
+    <ProjectReference Include="..\InariOnline.Game\InariOnline.Game.csproj" />
+    <Reference Include="BepInEx">
+      <HintPath>$(BepInExCoreDir)\BepInEx.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="0Harmony">
+      <HintPath>$(BepInExCoreDir)\0Harmony.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Inari.Runtime">
+      <HintPath>$(GameManagedDir)\Inari.Runtime.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="com.rlabrecque.steamworks.net">
+      <HintPath>$(GameManagedDir)\com.rlabrecque.steamworks.net.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine">
+      <HintPath>$(GameManagedDir)\UnityEngine.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.CoreModule">
+      <HintPath>$(GameManagedDir)\UnityEngine.CoreModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.IMGUIModule">
+      <HintPath>$(GameManagedDir)\UnityEngine.IMGUIModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.TextRenderingModule">
+      <HintPath>$(GameManagedDir)\UnityEngine.TextRenderingModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Unity.InputSystem">
+      <HintPath>$(GameManagedDir)\Unity.InputSystem.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+</Project>

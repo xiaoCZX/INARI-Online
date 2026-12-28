@@ -1,0 +1,86 @@
+using System;
+using System.Collections.Generic;
+using HarmonyLib;
+
+namespace InariOnline.Game.Patches
+{
+    public sealed class PatchStatus
+    {
+        public string Name { get; internal set; }
+        public Type PatchType { get; internal set; }
+        public bool Applied { get; internal set; }
+        public int PatchedMethodCount { get; internal set; }
+        public string Error { get; internal set; }
+        public bool Required { get; internal set; }
+    }
+
+    public sealed class PatchReport
+    {
+        public List<PatchStatus> Entries { get; } = new List<PatchStatus>();
+        public bool AllRequiredApplied
+        {
+            get
+            {
+                foreach (var e in Entries)
+                    if (e.Required && !e.Applied) return false;
+                return true;
+            }
+        }
+        public int AppliedCount
+        {
+            get
+            {
+                int n = 0;
+                foreach (var e in Entries) if (e.Applied) n++;
+                return n;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 所有游戏侧补丁的登记处。逐个应用并检查目标是否存在；游戏更新导致某个补丁点消失时，
+    /// 记录为失败而不是抛异常破坏游戏启动，由上层决定是否禁用联机入口（版本门禁/补丁健康检查）。
+    /// </summary>
+    public static class PatchRegistry
+    {
+        private sealed class Descriptor
+        {
+            public string Name;
+            public Type PatchType;
+            public bool Required;
+        }
+
+        private static readonly Descriptor[] Descriptors =
+        {
+            new Descriptor { Name = "EnemyShuriken.RequestShuriken (mark ownership)", PatchType = typeof(Patch_EnemyShuriken_RequestShuriken), Required = true },
+            new Descriptor { Name = "BossShuriken.RequestShuriken (mark ownership)", PatchType = typeof(Patch_BossShuriken_RequestShuriken), Required = true },
+            new Descriptor { Name = "EnemyWeakPoint.ResetWeakPoint (mark reset)", PatchType = typeof(Patch_EnemyWeakPoint_Reset), Required = true },
+            new Descriptor { Name = "DamageReactionModule.TriggerWeakPointExplosion (detonation eligibility)", PatchType = typeof(Patch_DamageReaction_TriggerWeakPointExplosion), Required = true },
+        };
+
+        public static PatchReport ApplyAll(Harmony harmony)
+        {
+            var report = new PatchReport();
+            foreach (var d in Descriptors)
+            {
+                var status = new PatchStatus { Name = d.Name, PatchType = d.PatchType, Required = d.Required };
+                try
+                {
+                    var processor = harmony.CreateClassProcessor(d.PatchType);
+                    var methods = processor.Patch();
+                    status.PatchedMethodCount = methods != null ? methods.Count : 0;
+                    status.Applied = status.PatchedMethodCount > 0;
+                    if (!status.Applied) status.Error = "no methods patched";
+                }
+                catch (Exception ex)
+                {
+                    status.Applied = false;
+                    status.Error = ex.GetType().Name + ": " + ex.Message;
+                }
+                report.Entries.Add(status);
+                CoopLog.I($"[Patch] {(status.Applied ? "OK" : "MISSING")} {d.Name}" + (status.Error != null ? " -> " + status.Error : string.Empty));
+            }
+            return report;
+        }
+    }
+}

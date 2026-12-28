@@ -1,0 +1,22 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <LangVersion>9.0</LangVersion>
+    <Nullable>disable</Nullable>
+    <AssemblyName>InariOnline.Steam</AssemblyName>
+    <RootNamespace>InariOnline.Steam</RootNamespace>
+    <Deterministic>true</Deterministic>
+    <InariGameDir Condition="'$(InariGameDir)' == '' and '$(INARI_GAME_DIR)' != ''">$(INARI_GAME_DIR)</InariGameDir>
+    <InariGameDir Condition="'$(InariGameDir)' == ''">$(MSBuildThisFileDirectory)..\..\Game.bak</InariGameDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\InariOnline.Core\InariOnline.Core.csproj" />
+    <ProjectReference Include="..\InariOnline.Transport\InariOnline.Transport.csproj" />
+    <!-- 复用游戏自带的 Steamworks.NET 2025.165.0（SDK 1.65），绝不复制进发布包 -->
+    <Reference Include="com.rlabrecque.steamworks.net">
+      <HintPath>$(InariGameDir)\Inari_Data\Managed\com.rlabrecque.steamworks.net.dll</HintPath>
+      <Private>false</Private>
+      <SpecificVersion>false</SpecificVersion>
+    </Reference>
+  </ItemGroup>
+</Project>

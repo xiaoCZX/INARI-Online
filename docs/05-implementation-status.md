@@ -1,0 +1,87 @@
+# 05 · 实现进度与验证记录（截至 2026-12-28）
+
+> 对应代码：`src/`、`tests/`；基线与决策更新见 [04-risk-register.md](04-risk-register.md)；侦察事实见 [recon/00-recon-report.md](recon/00-recon-report.md)。
+
+## 1. 一句话状态
+
+**平台层已经跑通，玩法层还没接完。** 已在真实游戏中验证：BepInEx 加载、版本门禁、4 个记号/引爆补丁、像素风 UI（Zpix 字体）、Steam 附着、创建 2 人大厅、创建 SNS 监听、启动“回环泵 + LiteNetLib”隧道、中继网络就绪。**尚未实现**：第二个玩家角色在游戏世界中的克隆与输入接管、世界同步、死亡/复活/追赶传送/联机平衡在游戏内的实际执行。所以现在还不能“两个人一起打怪”。
+
+## 2. 已实现并验证
+
+| 能力 | 位置 | 验证方式与结果 |
+|---|---|---|
+| 版本门禁（构建指纹 + 白名单） | `InariOnline.Core/GameBuild/*` | 单元测试 8 项；真实游戏启动日志：`242d918f09f6c2ed…` 命中白名单，`onlineEntryAvailable=True` |
+| 死亡/复活规则（两种模式 + 死亡惩罚） | `Core/Rules/RespawnRuleEngine.cs` | 单元测试；默认 `RespawnAtLastRespawnPoint` + 惩罚（3s 起，每次 +2s，上限 30s） |
+| 追赶传送（阈值 2、每小时 3 次、不强制；可选每存档次数/强制倒计时） | `Core/Rules/RespawnRuleEngine.cs`、`CatchUpTeleportOptions` | 单元测试 9 项（含 A 打 2 个记号/B 打 1 个的规格例） |
+| 记号归属与引爆资格 | `Core/Rules/MarkOwnershipTracker.cs` + `Game/Patches/MarkPatches.cs` | 单元测试 + 真实游戏补丁 4/4 应用；A 2 个、B 1 个 → A/B 可引爆全部，C 不可；超时重置/引爆后清空 |
+| 苦无归属（只能瞬移自己的苦无） | `Core/Rules/KunaiRegistry.cs` | 单元测试；游戏原生 `ShurikenObject.PlayerInGameEntity` 已有归属字段，克隆阶段接入 |
+| 联机平衡（怪物血量/韧性条增幅，可选固定值或每加入一人，默认关闭） | `Core/Rules/CoopBalanceOptions.cs` | 单元测试 4 项 |
+| 回环数据报泵 + LiteNetLib 隧道 | `Transport/HostPump.cs`、`ClientPump.cs`、`LiteNetTransport.cs` | 集成测试 8 项：1 房主 + 2 客人经真实回环 UDP + LiteNetLib，5 个通道、8KB 可靠分片、拒绝原因、超长包丢弃、断开释放、错误 key 拒绝 |
+| 大厅创建/搜索/加入/邀请/富状态 | `Steam/SteamLobbyService.cs` | 真实游戏内创建 2 人大厅成功；搜索/加入代码路径已编译但**未做双账号实测** |
+| SNS P2P 监听/连接 | `Steam/SteamSns.cs` | 真实游戏内 `CreateListenSocketP2P` 成功（句柄 131073）；中继状态变为 Current；客人 `ConnectP2P` 待双账号实测 |
+| 像素风 UI + Zpix | `Mod/PixelTheme.cs`、`NetRunner.cs`、`assets/fonts/zpix.ttf` | 字体加载成功（`fontNames=Zpix/…`）；截图确认 F9 面板可显示（新版像素主题界面已部署到 `.tools/game-run`，待再次截图确认视觉细节） |
+| 自动化测试 | `tests/InariOnline.Tests` | `dotnet test`：**50 通过 / 0 失败** |
+
+> **通道语义实测修正**：LiteNetLib 1.3.5 的 `DeliveryMethod.Unreliable` 不携带通道号（总在通道 0 收到）。因此快照与输入的不可靠数据改用 `DeliveryMethod.Sequenced`（不可靠、按通道去重保序、旧包丢弃），映射到 `TransportDelivery.UnreliableSequenced`。协议文档已同步。
+
+## 3. 规则默认值（已写入配置，游戏内执行待接入）
+
+| 规则 | 默认 | 配置键（`BepInEx/config/io.inari.online.cfg`） |
+|---|---|---|
+| 死亡模式 | **模式 2：在上一（最新激活的）重生点复活** | `Rules.DeathMode = RespawnAtLastRespawnPoint` |
+| 死亡惩罚 | **开启**：第 1 次 3s，同一重生点周期每多死一次 +2s，上限 30s；激活新重生点后重置 | `Rules.DeathPenalty.*` |
+| 模式 1 | 可选（观战到新重生点激活） | `Rules.DeathMode = SpectateUntilNextRespawnPoint` |
+| 追赶传送 | **开启**；落后（相对最新重生点）≥ 2 个重生点可主动传送；**每人每小时 3 次**（滚动 3600s 窗口） | `Rules.CatchUp.*` |
+| 追赶传送次数模式 | `PerHour`（可选 `PerSave` 每存档/每轮流程、`None` 不限） | `Rules.CatchUp.LimitMode`、`PerHourLimit=3`、`PerSaveLimit=3` |
+| 强制传送 | **默认关闭**；开启后落后**超过** `N=3` 个重生点触发 10s 倒计时，归零强制传送到最新重生点（不消耗主动次数；差距缩小/死亡/主动传送会取消） | `Rules.CatchUp.ForceTeleport.*` |
+| 联机平衡 | **默认关闭**；开启后模式 `PerAdditionalPlayer`（每多 1 名客人）或 `Fixed`（固定值），血量/韧性可分别用 `Percent` 或 `Flat`；示例默认值：每人 +50% 血量、+25% 韧性 | `Rules.CoopBalance.*` |
+| 记号 | 每个目标上限 3 个，全队可见；引爆者必须在该目标上拥有 ≥ 1 个记号；引爆清空全部 | 代码常量 `MarkOwnershipTracker.MaxMarksPerTarget = 3` |
+| 苦无 | 只有投掷者能瞬移到自己的苦无；瞬移到扎在敌人身上的己方苦无时给该敌人打上归属自己的记号 | `KunaiRegistry` |
+
+**追赶传送的语义约定**（实现与测试一致）：
+
+- 重生点编号：起点区域为 0，每次激活新的 Hub 递增 1..N；重访旧点不重置死亡计数、不触发追赶。
+- 玩家所在重生点：存活玩家在激活新点时更新（触发者 = 新点）；其余存活玩家保持原编号，直到自己到达新点、主动/强制传送，或死亡后在最新点复活（模式 2 死亡复活后也视为到达最新点）。
+- 新重生点激活时：所有死亡玩家立即在新点复活；全员死亡计数清零；强制倒计时取消。
+- “相差两个以上”→ 阈值 `GapThreshold=2`（≥2 可传）；“超过 N 个”→ 强制阈值严格大于 N。
+
+## 4. 尚未实现 / 下一步（按优先级）
+
+1. **E1/E2/E3：双人角色同场与输入接管（最大工作项）**
+   - 已定位的硬耦合：`ShurikenComponent<T>.player`、`EnemyWeakPointComponent.MaximumWeakPoint`、`DamageReactionModule` 内的音效/朝向等多处直接读 `GameManager.PlayerStateMachine`。需要引入“按实体解析的玩家上下文”（例如克隆体挂 `NetworkIdentityTag`，补丁在前缀中按 `shuriken.PlayerInGameEntity` / `damageSender.Source` 解析），不能只克隆 `PlayerStateMachine` 就结束。
+   - `PlayerInputController` 订阅全局 `InputManager`；克隆体需要禁用原生订阅并由 `RemoteInputProxy` 驱动（路径 A：替换订阅；路径 B：前缀短路 `Handle*` 方法；需实验确认）。
+   - 客人本地世界屏蔽清单（权威门）尚未建立；目前 `CoopRuntime.Role` 只有记号规则使用。
+2. **网络核心（M4）**：`HostSession`/`ClientSession`、`InputFrame`/`Snapshot`/`Baseline`/`GameEvent` 协议与机器人客户端；当前只有泵握手与 LiteNetLib 通道，应用层消息尚未定义代码。
+3. **规则接入游戏**：
+   - Hub 触发器 → `OnRespawnPointActivated`；`PlayerDeadState` 拦截 `GameRestartScenarioEvent` → 两种死亡模式/观战/惩罚倒计时/复活（可用 `SetDeathRestartOverride`、`RestartEnd(onRespawnPoint)`）。
+   - 追赶传送：HUD 提示与快捷键、`Update()` 强制倒计时、执行传送（`PlayerStateMachine.OnTeleport` / 场景传送入口）。
+   - 联机平衡：在敌人/Boss 初始化血量、韧性时按 `CoopBalanceOptions.ApplyHealth/ApplyPoise` 应用（先定位韧性条字段，可能在 `DefenceComponent` / Boss 相关组件）。
+   - 苦无网络实体：`KunaiRegistry` 接入同步；客人端他人苦无傀儡不进入本地 `ActiveShurikens`。
+4. **双账号实测**：本轮环境只有单个 Steam 账号，搜索/加入/客人侧 `ConnectP2P`/`ClientPump`/LiteNetLib 回环连接只完成了编译与内存模拟链路测试，需要在两台机器/两个账号上验证并记录日志。
+5. **像素 UI 打磨**：当前为代码生成 9-slice 像素边框 + Zpix 动态字体；大厅内直接编辑联机平衡/死亡规则的表单控件（文本框、下拉、开关）尚未制作（目前改配置文件），视觉细节待用户截图反馈后调整。
+
+## 5. 如何构建与验证
+
+工作区已放置本地 .NET 8 SDK（`.tools/dotnet`）与 BepInEx 参考/测试副本（`.tools/` 已被 git 忽略）：
+
+```powershell
+$env:DOTNET_ROOT = "D:\project\INARI-Online\.tools\dotnet"
+$env:PATH = "$env:DOTNET_ROOT;$env:PATH"
+
+# 运行全部测试（50 项）
+dotnet test tests\InariOnline.Tests\InariOnline.Tests.csproj -c Release
+
+# 构建插件（默认引用 Game.bak 与 .tools/bepinex 下的程序集，可用 INARI_GAME_DIR / BepInExCoreDir 覆盖）
+dotnet build src\InariOnline.Mod\InariOnline.Mod.csproj -c Release
+```
+
+产物：`src/InariOnline.Mod/bin/Release/netstandard2.1/` 下的 `InariOnline.Mod.dll`、`InariOnline.Core.dll`、`InariOnline.Transport.dll`、`InariOnline.Steam.dll`、`InariOnline.Game.dll` + `LiteNetLib.dll`（NuGet 1.3.5）+ `zpix.ttf`，放入 `<游戏>/BepInEx/plugins/InariOnline/`。
+
+测试副本 `.tools/game-run` 已装好 BepInEx 5.4.23.5 + 插件，可在 Steam 运行时用如下方式启动（不修改 Steam 安装目录）：
+
+```powershell
+$env:SteamAppId = "5573140"; $env:SteamGameId = "5573140"
+Start-Process "D:\project\INARI-Online\.tools\game-run\Inari.exe" -WorkingDirectory "D:\project\INARI-Online\.tools\game-run"
+```
+
+游戏内：`F9` 诊断面板，`F8` 联机大厅面板；`Debug.AutoHostLobby=true` 可自动创建大厅（仅测试）。日志：`.tools/game-run/BepInEx/LogOutput.log`。

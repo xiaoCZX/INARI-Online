@@ -1,0 +1,522 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Threading.Tasks;
+using InariOnline.Core.GameBuild;
+using Steamworks;
+
+namespace InariOnline.Steam
+{
+    public enum LobbyRole
+    {
+        None = 0,
+        Host = 1,
+        Guest = 2
+    }
+
+    public sealed class LobbyMemberInfo
+    {
+        public ulong SteamId;
+        public string Name;
+        public bool IsHost;
+        public string Slot;
+        public string Ready;
+        public string Load;
+        public string Version;
+    }
+
+    public sealed class LobbySummary
+    {
+        public ulong LobbyId;
+        public ulong HostSteamId;
+        public ulong OwnerSteamId;
+        public string HostName;
+        public string GameTag;
+        public string State;
+        public string Mode;
+        public int Members;
+        public int MaxPlayers;
+        public bool Compatible;
+        public string Incompatibility;
+    }
+
+    /// <summary>
+    /// Steam 大厅服务（M2）：创建/搜索/加入/离开、好友邀请、富状态 connect、元数据与成员数据。
+    /// 键名 io_* 与文档 02 §4.2 一致；游戏版本门禁通过 io_proto + io_game（指纹 ShortTag）双校验。
+    /// </summary>
+    public sealed class SteamLobbyService : IDisposable
+    {
+        public const string KeyProto = "io_proto";
+        public const string KeyMod = "io_mod";
+        public const string KeyGame = "io_game";
+        public const string KeyMode = "io_mode";
+        public const string KeyState = "io_state";
+        public const string KeyJoin = "io_join";
+        public const string KeyMax = "io_max";
+        public const string KeyHost = "io_host";
+        public const string KeyNonce = "io_nonce";
+        public const string KeyScene = "io_scene";
+        public const string KeySlot = "io_slot";
+        public const string KeyReady = "io_ready";
+        public const string KeyLoad = "io_load";
+        public const string KeyVer = "io_ver";
+
+        private readonly string _gameTag;
+        private readonly Callback<GameLobbyJoinRequested_t> _inviteCallback;
+        private readonly Callback<LobbyDataUpdate_t> _dataCallback;
+        private readonly Callback<LobbyChatUpdate_t> _chatCallback;
+        private readonly CallResult<LobbyCreated_t> _createResult;
+        private readonly CallResult<LobbyEnter_t> _joinResult;
+        private readonly CallResult<LobbyMatchList_t> _searchResult;
+        private TaskCompletionSource<ulong> _pendingCreate;
+        private TaskCompletionSource<bool> _pendingJoin;
+        private TaskCompletionSource<List<LobbySummary>> _pendingSearch;
+
+        public LobbyRole Role { get; private set; } = LobbyRole.None;
+        public ulong CurrentLobbyId { get; private set; }
+        public ulong HostSteamId { get; private set; }
+        public ulong SessionNonce { get; private set; }
+        public int MaxPlayers { get; private set; } = 2;
+        public bool IsJoinable { get; private set; }
+        public string LobbyState { get; private set; } = "lobby";
+        public string LastError { get; private set; } = string.Empty;
+
+        public event Action Changed;
+        public event Action<ulong> InviteJoinRequested;
+
+        public SteamLobbyService(string gameTag)
+        {
+            _gameTag = gameTag;
+            _inviteCallback = Callback<GameLobbyJoinRequested_t>.Create(OnGameLobbyJoinRequested);
+            _dataCallback = Callback<LobbyDataUpdate_t>.Create(OnLobbyDataUpdate);
+            _chatCallback = Callback<LobbyChatUpdate_t>.Create(OnLobbyChatUpdate);
+            _createResult = CallResult<LobbyCreated_t>.Create(OnLobbyCreated);
+            _joinResult = CallResult<LobbyEnter_t>.Create(OnLobbyEnter);
+            _searchResult = CallResult<LobbyMatchList_t>.Create(OnLobbyMatchList);
+        }
+
+        private void OnGameLobbyJoinRequested(GameLobbyJoinRequested_t data)
+        {
+            ulong lobbyId = data.m_steamIDLobby.m_SteamID;
+            SteamGateway.Log($"[Lobby] 收到好友邀请加入请求 lobby={lobbyId}");
+            InviteJoinRequested?.Invoke(lobbyId);
+        }
+
+        private void OnLobbyDataUpdate(LobbyDataUpdate_t data)
+        {
+            if (CurrentLobbyId != 0 && data.m_ulSteamIDLobby == CurrentLobbyId)
+            {
+                Changed?.Invoke();
+            }
+        }
+
+        private void OnLobbyChatUpdate(LobbyChatUpdate_t data)
+        {
+            if (CurrentLobbyId != 0 && data.m_ulSteamIDLobby == CurrentLobbyId)
+            {
+                Changed?.Invoke();
+            }
+        }
+
+        // ------------------------------------------------------------------ 房主：创建大厅
+
+        public async Task<ulong> HostAsync(int maxPlayers, bool publicLobby = false, bool allowLateJoin = true)
+        {
+            if (Role != LobbyRole.None) throw new InvalidOperationException("already in a lobby");
+            if (!SteamGateway.IsReady()) throw new InvalidOperationException("Steam 未就绪");
+            maxPlayers = Math.Max(2, Math.Min(4, maxPlayers));
+            LastError = string.Empty;
+            var tcs = new TaskCompletionSource<ulong>();
+            _pendingCreate = tcs;
+            var call = SteamMatchmaking.CreateLobby(publicLobby ? ELobbyType.k_ELobbyTypePublic : ELobbyType.k_ELobbyTypeFriendsOnly, maxPlayers);
+            _createResult.Set(call);
+            var finished = await Task.WhenAny(tcs.Task, Task.Delay(15000)).ConfigureAwait(true);
+            if (finished != tcs.Task || !tcs.Task.IsCompleted)
+            {
+                if (ReferenceEquals(_pendingCreate, tcs)) _pendingCreate = null;
+                throw new TimeoutException("创建大厅超时");
+            }
+            return await tcs.Task.ConfigureAwait(true);
+        }
+
+        private void OnLobbyCreated(LobbyCreated_t result, bool ioFailure)
+        {
+            var tcs = _pendingCreate;
+            _pendingCreate = null;
+            if (tcs == null) return;
+            if (ioFailure || result.m_eResult != EResult.k_EResultOK || result.m_ulSteamIDLobby == 0)
+            {
+                LastError = $"LobbyCreated failed: ioFailure={ioFailure} result={result.m_eResult}";
+                SteamGateway.Log("[Lobby] " + LastError);
+                tcs.TrySetException(new InvalidOperationException(LastError));
+                return;
+            }
+
+            ulong lobbyId = result.m_ulSteamIDLobby;
+            var lobby = new CSteamID(lobbyId);
+            Role = LobbyRole.Host;
+            CurrentLobbyId = lobbyId;
+            HostSteamId = SteamGateway.LocalSteamId;
+            SessionNonce = NewNonce();
+            MaxPlayers = GetMaxPlayersFromLobby(lobby);
+            LobbyState = "lobby";
+            IsJoinable = true;
+
+            // 写入会合元数据（键名与文档一致；失败时记录但继续）
+            bool ok = true;
+            ok &= SteamMatchmaking.SetLobbyData(lobby, KeyProto, GameBuildCatalog.ProtocolVersion.ToString(CultureInfo.InvariantCulture));
+            ok &= SteamMatchmaking.SetLobbyData(lobby, KeyMod, GameBuildCatalog.ModVersion);
+            ok &= SteamMatchmaking.SetLobbyData(lobby, KeyGame, _gameTag);
+            ok &= SteamMatchmaking.SetLobbyData(lobby, KeyMode, "coop");
+            ok &= SteamMatchmaking.SetLobbyData(lobby, KeyState, LobbyState);
+            ok &= SteamMatchmaking.SetLobbyData(lobby, KeyJoin, "1");
+            ok &= SteamMatchmaking.SetLobbyData(lobby, KeyMax, MaxPlayers.ToString(CultureInfo.InvariantCulture));
+            ok &= SteamMatchmaking.SetLobbyData(lobby, KeyHost, HostSteamId.ToString(CultureInfo.InvariantCulture));
+            ok &= SteamMatchmaking.SetLobbyData(lobby, KeyNonce, SessionNonce.ToString("x16", CultureInfo.InvariantCulture));
+            ok &= SteamMatchmaking.SetLobbyJoinable(lobby, true);
+            SteamMatchmaking.SetLobbyMemberData(lobby, KeySlot, "0");
+            SteamMatchmaking.SetLobbyMemberData(lobby, KeyReady, "1");
+            SteamMatchmaking.SetLobbyMemberData(lobby, KeyVer, GameBuildCatalog.ModVersion);
+            SteamFriends.SetRichPresence("connect", "+connect_lobby " + lobbyId.ToString(CultureInfo.InvariantCulture));
+            SteamFriends.SetRichPresence("status", "INARI Online 大厅（等待队友）");
+            SteamGateway.Log($"[Lobby] 大厅已创建 lobby={lobbyId} max={MaxPlayers} nonce={SessionNonce:x16} metadataOk={ok}");
+            tcs.TrySetResult(lobbyId);
+            Changed?.Invoke();
+        }
+
+        // ------------------------------------------------------------------ 搜索
+
+        public async Task<List<LobbySummary>> SearchAsync()
+        {
+            if (!SteamGateway.IsReady()) throw new InvalidOperationException("Steam 未就绪");
+            LastError = string.Empty;
+            var tcs = new TaskCompletionSource<List<LobbySummary>>();
+            _pendingSearch = tcs;
+            SteamMatchmaking.AddRequestLobbyListStringFilter(KeyProto, GameBuildCatalog.ProtocolVersion.ToString(CultureInfo.InvariantCulture), ELobbyComparison.k_ELobbyComparisonEqual);
+            SteamMatchmaking.AddRequestLobbyListStringFilter(KeyMode, "coop", ELobbyComparison.k_ELobbyComparisonEqual);
+            SteamMatchmaking.AddRequestLobbyListStringFilter(KeyJoin, "1", ELobbyComparison.k_ELobbyComparisonEqual);
+            SteamMatchmaking.AddRequestLobbyListFilterSlotsAvailable(1);
+            SteamMatchmaking.AddRequestLobbyListResultCountFilter(50);
+            SteamMatchmaking.AddRequestLobbyListDistanceFilter(ELobbyDistanceFilter.k_ELobbyDistanceFilterWorldwide);
+            var call = SteamMatchmaking.RequestLobbyList();
+            _searchResult.Set(call);
+            var finished = await Task.WhenAny(tcs.Task, Task.Delay(10000)).ConfigureAwait(true);
+            if (finished != tcs.Task || !tcs.Task.IsCompleted)
+            {
+                if (ReferenceEquals(_pendingSearch, tcs)) _pendingSearch = null;
+                throw new TimeoutException("搜索大厅超时");
+            }
+            return await tcs.Task.ConfigureAwait(true);
+        }
+
+        private void OnLobbyMatchList(LobbyMatchList_t result, bool ioFailure)
+        {
+            var tcs = _pendingSearch;
+            _pendingSearch = null;
+            if (tcs == null) return;
+            var list = new List<LobbySummary>();
+            if (ioFailure)
+            {
+                tcs.TrySetException(new InvalidOperationException("RequestLobbyList failed (ioFailure)"));
+                return;
+            }
+            int count = Math.Min((int)result.m_nLobbiesMatching, 50);
+            for (int i = 0; i < count; i++)
+            {
+                var lobby = SteamMatchmaking.GetLobbyByIndex(i);
+                if (!lobby.IsValid()) continue;
+                var s = ReadSummary(lobby);
+                if (s != null) list.Add(s);
+            }
+            list.Sort((a, b) =>
+            {
+                int c = b.Compatible.CompareTo(a.Compatible);
+                if (c != 0) return c;
+                c = (a.State == "lobby" ? 0 : 1).CompareTo(b.State == "lobby" ? 0 : 1);
+                if (c != 0) return c;
+                return b.Members.CompareTo(a.Members);
+            });
+            SteamGateway.Log($"[Lobby] 搜索完成，共 {list.Count} 个候选大厅");
+            tcs.TrySetResult(list);
+        }
+
+        private LobbySummary ReadSummary(CSteamID lobby)
+        {
+            ulong id = lobby.m_SteamID;
+            string hostStr = SteamMatchmaking.GetLobbyData(lobby, KeyHost);
+            if (!ulong.TryParse(hostStr, NumberStyles.None, CultureInfo.InvariantCulture, out var host) || host == 0)
+            {
+                host = SteamMatchmaking.GetLobbyOwner(lobby).m_SteamID;
+            }
+            ulong owner = SteamMatchmaking.GetLobbyOwner(lobby).m_SteamID;
+            string tag = SteamMatchmaking.GetLobbyData(lobby, KeyGame);
+            string protoStr = SteamMatchmaking.GetLobbyData(lobby, KeyProto);
+            string mode = SteamMatchmaking.GetLobbyData(lobby, KeyMode);
+            string state = SteamMatchmaking.GetLobbyData(lobby, KeyState);
+            int.TryParse(SteamMatchmaking.GetLobbyData(lobby, KeyMax), out var max);
+            var summary = new LobbySummary
+            {
+                LobbyId = id,
+                HostSteamId = host,
+                OwnerSteamId = owner,
+                HostName = SafePersona(host),
+                GameTag = tag,
+                State = state,
+                Mode = mode,
+                Members = SteamMatchmaking.GetNumLobbyMembers(lobby),
+                MaxPlayers = max <= 0 ? 2 : max,
+                Compatible = true,
+                Incompatibility = string.Empty
+            };
+            if (owner != host)
+            {
+                summary.Compatible = false;
+                summary.Incompatibility = "房主已离开（僵尸大厅）";
+                return summary; // 在 UI 层过滤
+            }
+            if (!int.TryParse(protoStr, out var proto) || proto != GameBuildCatalog.ProtocolVersion)
+            {
+                summary.Compatible = false;
+                summary.Incompatibility = $"协议版本不一致（{protoStr}）";
+            }
+            else if (!string.Equals(mode, "coop", StringComparison.Ordinal))
+            {
+                summary.Compatible = false;
+                summary.Incompatibility = $"不支持的模式（{mode}）";
+            }
+            else if (!string.Equals(tag, _gameTag, StringComparison.OrdinalIgnoreCase))
+            {
+                summary.Compatible = false;
+                summary.Incompatibility = $"游戏版本不一致（{tag} ≠ {_gameTag}）";
+            }
+            return summary;
+        }
+
+        // ------------------------------------------------------------------ 客人：加入
+
+        public async Task<bool> JoinAsync(ulong lobbyId)
+        {
+            if (Role != LobbyRole.None) throw new InvalidOperationException("already in a lobby");
+            if (!SteamGateway.IsReady()) throw new InvalidOperationException("Steam 未就绪");
+            LastError = string.Empty;
+            var tcs = new TaskCompletionSource<bool>();
+            _pendingJoin = tcs;
+            var call = SteamMatchmaking.JoinLobby(new CSteamID(lobbyId));
+            _joinResult.Set(call);
+            var finished = await Task.WhenAny(tcs.Task, Task.Delay(15000)).ConfigureAwait(true);
+            if (finished != tcs.Task || !tcs.Task.IsCompleted)
+            {
+                if (ReferenceEquals(_pendingJoin, tcs)) _pendingJoin = null;
+                throw new TimeoutException("加入大厅超时");
+            }
+            return await tcs.Task.ConfigureAwait(true);
+        }
+
+        private void OnLobbyEnter(LobbyEnter_t result, bool ioFailure)
+        {
+            var tcs = _pendingJoin;
+            _pendingJoin = null;
+            if (tcs == null) return; // 自己创建大厅触发的 LobbyEnter：忽略
+            var lobby = new CSteamID(result.m_ulSteamIDLobby);
+            if (ioFailure || result.m_EChatRoomEnterResponse != (uint)EChatRoomEnterResponse.k_EChatRoomEnterResponseSuccess)
+            {
+                LastError = $"加入大厅失败：response={(EChatRoomEnterResponse)result.m_EChatRoomEnterResponse}";
+                SteamGateway.Log("[Lobby] " + LastError);
+                tcs.TrySetException(new InvalidOperationException(LastError));
+                return;
+            }
+
+            string protoStr = SteamMatchmaking.GetLobbyData(lobby, KeyProto);
+            string tag = SteamMatchmaking.GetLobbyData(lobby, KeyGame);
+            string mode = SteamMatchmaking.GetLobbyData(lobby, KeyMode);
+            string hostStr = SteamMatchmaking.GetLobbyData(lobby, KeyHost);
+            string nonceStr = SteamMatchmaking.GetLobbyData(lobby, KeyNonce);
+            string ownerStr = SteamMatchmaking.GetLobbyOwner(lobby).m_SteamID.ToString(CultureInfo.InvariantCulture);
+
+            string reason = null;
+            ulong nonce = 0;
+            if (!int.TryParse(protoStr, out var proto) || proto != GameBuildCatalog.ProtocolVersion) reason = $"协议版本不一致（大厅 {protoStr}，本地 {GameBuildCatalog.ProtocolVersion}）";
+            else if (!string.Equals(mode, "coop", StringComparison.Ordinal)) reason = "大厅模式不是 coop";
+            else if (!string.Equals(tag, _gameTag, StringComparison.OrdinalIgnoreCase)) reason = $"游戏版本不一致（大厅 {tag}，本地 {_gameTag}）";
+            else if (hostStr != ownerStr) reason = "房主已离开（大厅所有权已转移）";
+            else if (!ulong.TryParse(nonceStr, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out nonce)) reason = "大厅缺少会话 nonce";
+
+            if (reason != null)
+            {
+                LastError = reason;
+                SteamGateway.Log($"[Lobby] 拒绝加入 lobby={lobby.m_SteamID}：{reason}");
+                SteamMatchmaking.LeaveLobby(lobby);
+                tcs.TrySetException(new InvalidOperationException(reason));
+                return;
+            }
+
+            if (!ulong.TryParse(hostStr, NumberStyles.None, CultureInfo.InvariantCulture, out var hostId)) hostId = new CSteamID(result.m_ulSteamIDLobby).m_SteamID;
+            SessionNonce = nonce;
+            HostSteamId = hostId;
+            CurrentLobbyId = lobby.m_SteamID;
+            Role = LobbyRole.Guest;
+            LobbyState = SteamMatchmaking.GetLobbyData(lobby, KeyState);
+            int.TryParse(SteamMatchmaking.GetLobbyData(lobby, KeyMax), out var max);
+            MaxPlayers = max <= 0 ? 2 : max;
+            SteamMatchmaking.SetLobbyMemberData(lobby, KeyVer, GameBuildCatalog.ModVersion);
+            SteamMatchmaking.SetLobbyMemberData(lobby, KeyReady, "0");
+            SteamMatchmaking.SetLobbyMemberData(lobby, KeyLoad, "0");
+            SteamGateway.Log($"[Lobby] 已加入大厅 lobby={lobby.m_SteamID} host={hostId} nonce={nonce:x16} state={LobbyState} max={MaxPlayers}");
+            tcs.TrySetResult(true);
+            Changed?.Invoke();
+        }
+
+        // ------------------------------------------------------------------ 离开 / 关闭
+
+        public void Leave()
+        {
+            if (CurrentLobbyId == 0) { ResetState(); return; }
+            var lobby = new CSteamID(CurrentLobbyId);
+            try
+            {
+                if (Role == LobbyRole.Host)
+                {
+                    SteamMatchmaking.SetLobbyData(lobby, KeyJoin, "0");
+                    SteamMatchmaking.SetLobbyData(lobby, KeyState, "closed");
+                    SteamMatchmaking.SetLobbyJoinable(lobby, false);
+                }
+                SteamFriends.ClearRichPresence();
+                SteamMatchmaking.LeaveLobby(lobby);
+            }
+            catch (Exception ex)
+            {
+                SteamGateway.Log($"[Lobby] Leave 异常：{ex.Message}");
+            }
+            SteamGateway.Log($"[Lobby] 已离开大厅 lobby={CurrentLobbyId} role={Role}");
+            ResetState();
+            Changed?.Invoke();
+        }
+
+        private void ResetState()
+        {
+            Role = LobbyRole.None;
+            CurrentLobbyId = 0;
+            HostSteamId = 0;
+            SessionNonce = 0;
+            IsJoinable = false;
+            LobbyState = "lobby";
+        }
+
+        public void OpenInviteDialog()
+        {
+            if (CurrentLobbyId == 0) return;
+            if (SteamGateway.IsOverlayEnabled) SteamFriends.ActivateGameOverlayInviteDialog(new CSteamID(CurrentLobbyId));
+            else SteamGateway.Log("[Lobby] Steam 覆盖层未启用，无法弹出邀请对话框");
+        }
+
+        public void SetLobbyState(string state, bool joinable)
+        {
+            if (Role != LobbyRole.Host || CurrentLobbyId == 0) return;
+            var lobby = new CSteamID(CurrentLobbyId);
+            if (LobbyState != state)
+            {
+                LobbyState = state;
+                SteamMatchmaking.SetLobbyData(lobby, KeyState, state);
+            }
+            if (IsJoinable != joinable)
+            {
+                IsJoinable = joinable;
+                SteamMatchmaking.SetLobbyData(lobby, KeyJoin, joinable ? "1" : "0");
+                SteamMatchmaking.SetLobbyJoinable(lobby, joinable);
+            }
+        }
+
+        public void SetMyReady(bool ready)
+        {
+            if (CurrentLobbyId == 0) return;
+            SteamMatchmaking.SetLobbyMemberData(new CSteamID(CurrentLobbyId), KeyReady, ready ? "1" : "0");
+        }
+
+        public void SetMySlot(byte slot)
+        {
+            if (CurrentLobbyId == 0) return;
+            SteamMatchmaking.SetLobbyMemberData(new CSteamID(CurrentLobbyId), KeySlot, slot.ToString(CultureInfo.InvariantCulture));
+        }
+
+        // ------------------------------------------------------------------ 成员
+
+        public List<LobbyMemberInfo> GetMembers()
+        {
+            var list = new List<LobbyMemberInfo>();
+            if (CurrentLobbyId == 0) return list;
+            try
+            {
+                var lobby = new CSteamID(CurrentLobbyId);
+                int n = SteamMatchmaking.GetNumLobbyMembers(lobby);
+                for (int i = 0; i < n; i++)
+                {
+                    var m = SteamMatchmaking.GetLobbyMemberByIndex(lobby, i);
+                    ulong id = m.m_SteamID;
+                    list.Add(new LobbyMemberInfo
+                    {
+                        SteamId = id,
+                        Name = SafePersona(id),
+                        IsHost = id == HostSteamId,
+                        Slot = SteamMatchmaking.GetLobbyMemberData(lobby, m, KeySlot),
+                        Ready = SteamMatchmaking.GetLobbyMemberData(lobby, m, KeyReady),
+                        Load = SteamMatchmaking.GetLobbyMemberData(lobby, m, KeyLoad),
+                        Version = SteamMatchmaking.GetLobbyMemberData(lobby, m, KeyVer)
+                    });
+                }
+            }
+            catch (Exception ex)
+            {
+                SteamGateway.LogThrottled("members", "[Lobby] GetMembers 异常：" + ex.Message);
+            }
+            return list;
+        }
+
+        public bool IsHostStillOwner()
+        {
+            if (CurrentLobbyId == 0) return false;
+            ulong owner = SteamMatchmaking.GetLobbyOwner(new CSteamID(CurrentLobbyId)).m_SteamID;
+            return owner == HostSteamId;
+        }
+
+        private static string SafePersona(ulong steamId)
+        {
+            try
+            {
+                var id = new CSteamID(steamId);
+                string name = SteamFriends.GetFriendPersonaName(id);
+                return string.IsNullOrEmpty(name) ? steamId.ToString(CultureInfo.InvariantCulture) : name;
+            }
+            catch
+            {
+                return steamId.ToString(CultureInfo.InvariantCulture);
+            }
+        }
+
+        private static int GetMaxPlayersFromLobby(CSteamID lobby)
+        {
+            int.TryParse(SteamMatchmaking.GetLobbyData(lobby, KeyMax), out var max);
+            return max <= 0 ? 2 : max;
+        }
+
+        private static ulong NewNonce()
+        {
+            var bytes = new byte[8];
+            using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(bytes);
+            ulong value = 0;
+            for (int i = 0; i < 8; i++) value = (value << 8) | bytes[i];
+            return value == 0 ? 1UL : value;
+        }
+
+        public void Dispose()
+        {
+            Leave();
+            _inviteCallback.Dispose();
+            _dataCallback.Dispose();
+            _chatCallback.Dispose();
+            _createResult.Dispose();
+            _joinResult.Dispose();
+            _searchResult.Dispose();
+        }
+    }
+}
