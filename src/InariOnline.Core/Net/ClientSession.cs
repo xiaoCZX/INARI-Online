@@ -60,6 +60,9 @@ namespace InariOnline.Core.Net
         public long SnapshotsReceived { get; private set; }
         public long SnapshotsDroppedStale { get; private set; }
         public long BaselinesApplied { get; private set; }
+        public long BaselineBeginsReceived { get; private set; }
+        public long BaselineChunksReceived { get; private set; }
+        public long BaselineEndsReceived { get; private set; }
         public string LastBaselineError { get; private set; } = string.Empty;
         public long StateSyncRequests { get; private set; }
         public long InvalidPackets { get; private set; }
@@ -267,31 +270,42 @@ namespace InariOnline.Core.Net
             {
                 case MsgId.BaselineBegin:
                     if (!BaselineBeginMsg.TryDecode(r, out var begin)) { InvalidPackets++; return; }
+                    BaselineBeginsReceived++;
                     if (!_reassembler.Begin(begin)) LastBaselineError = "begin rejected (size/count/compressed)";
                     break;
                 case MsgId.BaselineChunk:
                     if (!BaselineChunkMsg.TryDecode(r, out var chunk)) { InvalidPackets++; return; }
+                    BaselineChunksReceived++;
                     _reassembler.AddChunk(chunk);
+                    // 分片走可靠无序通道：End 可能先于最后一片到达，因此每次收到分片都要检查是否已收齐
+                    TryFinishBaseline();
                     break;
                 case MsgId.BaselineEnd:
                     if (!BaselineEndMsg.TryDecode(r, out var end)) { InvalidPackets++; return; }
+                    BaselineEndsReceived++;
                     if (!_reassembler.MarkEnd(end)) return;
-                    var bytes = _reassembler.TryAssemble(out var error);
-                    if (bytes == null)
-                    {
-                        LastBaselineError = error ?? "assemble failed";
-                        return;
-                    }
-                    LastBaselineError = string.Empty;
-                    BaselinesApplied++;
-                    _syncRequestOutstanding = false;
-                    _game.ApplyBaseline(bytes);
-                    BaselineApplied?.Invoke(bytes);
+                    TryFinishBaseline();
                     break;
                 default:
                     UnknownPackets++;
                     break;
             }
+        }
+
+        private void TryFinishBaseline()
+        {
+            if (!_reassembler.IsComplete) return;
+            var bytes = _reassembler.TryAssemble(out var error);
+            if (bytes == null)
+            {
+                LastBaselineError = error ?? "assemble failed";
+                return;
+            }
+            LastBaselineError = string.Empty;
+            BaselinesApplied++;
+            _syncRequestOutstanding = false;
+            _game.ApplyBaseline(bytes);
+            BaselineApplied?.Invoke(bytes);
         }
 
         public void Tick(float dtSeconds)

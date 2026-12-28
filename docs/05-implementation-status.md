@@ -52,7 +52,9 @@
 - `Core/Net`：`HostSession`（Join 校验与拒绝原因、Ready/Load 屏障、StartSession、输入消费、20Hz 快照与字节预算裁剪、事件/基线下发、Kick/EndSession、加载超时踢人）与 `ClientSession`（Join、Ready、BeginLoad 自动 LoadComplete、输入冗余帧、快照旧包丢弃、快照看门狗触发 StateSyncRequest、基线重组应用、RTT）。
 - `InputBuffer`（最新样本消费、250ms 重复/中性回退、序号回绕）、`BaselineReassembler`（乱序/重复/缺片超时/CRC 校验）、`Crc32`。
 - 测试：`NetworkCoreTests.cs`、`SessionFlowTests.cs`；总计 **78 通过 / 0 失败**。
-- 尚未接入：把真实 `LiteNetTransport`/`HostPump` 的 `NetPeer` 与 `PlayerId` 映射到 `IPacketTransport` 的适配器（下一步在 Mod/Game 层接）。
+- 真实链路适配（已完成）：`Transport/HostPacketAdapter`、`ClientPacketAdapter` 把回环泵 + LiteNetLib 的 `NetPeer` 映射为会话层 `IPacketTransport`；新增端到端测试 `EndToEndTunnelSessionTests`（会话→适配器→回环泵→真实回环 UDP→LiteNetLib→对端），完整走通 Join/Ready/BeginLoad/LoadComplete/StartSession/基线/输入/快照。
+- 端到端测试发现并修复两个真实问题：① 基线改为可靠有序（原先可靠无序会让 End 先于分片/Begin 到达导致重组不完成）；② 分片每次到达后都检查是否已收齐。总计 **79 通过 / 0 失败**。
+- 尚未接入：`OnlineRuntime` 把建立的隧道切换为 `HostSession`/`ClientSession` + 真实游戏适配器（当前隧道只做到握手与通道验证）。
 
 **M5 角色、输入与克隆（进行中）**
 - 已实现（编译通过，部分实机验证）：

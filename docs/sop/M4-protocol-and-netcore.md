@@ -59,7 +59,7 @@ public interface IGameAdapter {
 | Events | 1 | ReliableOrdered | `EntitySpawn(0x34)`、`EntityDespawn(0x35)`、`GameEvent(0x36)`、`ChatMessage(0x60)`、`DebugCommand(0x70)` |
 | Snapshots | 2 | Sequenced | `Snapshot(0x30)` |
 | Input | 3 | Unreliable | `InputFrame(0x20)` |
-| Baseline | 4 | ReliableUnordered | `BaselineBegin(0x31)`、`BaselineChunk(0x32)`、`BaselineEnd(0x33)` |
+| Baseline | 4 | ReliableOrdered（实测由 ReliableUnordered 调整） | `BaselineBegin(0x31)`、`BaselineChunk(0x32)`、`BaselineEnd(0x33)` |
 
 ### 2.2 编解码实现要求
 

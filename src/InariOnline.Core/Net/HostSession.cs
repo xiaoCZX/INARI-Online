@@ -479,13 +479,14 @@ namespace InariOnline.Core.Net
                 ChunkCount = count,
                 Compressed = false
             };
-            Send(peer.PlayerId, PacketChannel.Baseline, PacketDelivery.ReliableUnordered, begin.Encode());
+            // 基线统一走可靠有序：Begin 最先到达、End 最后到达；分片按顺序可靠送达（避免可靠无序下 End 先于 Begin/分片到达）。
+            Send(peer.PlayerId, PacketChannel.Baseline, PacketDelivery.ReliableOrdered, begin.Encode());
             for (int i = 0; i < chunks.Length; i++)
             {
                 var chunk = new BaselineChunkMsg { BaselineId = id, Index = (ushort)i, Data = chunks[i] };
-                Send(peer.PlayerId, PacketChannel.Baseline, PacketDelivery.ReliableUnordered, chunk.Encode());
+                Send(peer.PlayerId, PacketChannel.Baseline, PacketDelivery.ReliableOrdered, chunk.Encode());
             }
-            Send(peer.PlayerId, PacketChannel.Baseline, PacketDelivery.ReliableUnordered, new BaselineEndMsg { BaselineId = id, HostTick = _hostTick }.Encode());
+            Send(peer.PlayerId, PacketChannel.Baseline, PacketDelivery.ReliableOrdered, new BaselineEndMsg { BaselineId = id, HostTick = _hostTick }.Encode());
             peer.LastBaselineId = id;
             BaselineSent?.Invoke(peer.PlayerId, id.ToString());
         }

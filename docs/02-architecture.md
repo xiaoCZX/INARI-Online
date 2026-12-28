@@ -62,7 +62,7 @@
 | 客人 → 房主 | 输入帧（含最近 4 帧冗余） | LNL 通道 3，`Sequenced`（不可靠、旧包丢弃） | 每帧/60 Hz |
 | 房主 → 客人 | 快照（玩家、附近实体、Boss 状态） | LNL 通道 2，`Sequenced` | 20 Hz |
 | 房主 → 客人 | 事件（伤害、死亡、刷怪、机关、Boss 阶段） | LNL 通道 1，`ReliableOrdered` | 事件驱动 |
-| 房主 → 客人 | 基线（全量世界状态分片） | LNL 通道 4，`ReliableUnordered` | 加入/重连/纠偏 |
+| 房主 → 客人 | 基线（全量世界状态分片） | LNL 通道 4，`ReliableOrdered` | 加入/重连/纠偏 |
 | 任意 → 房主 → 其他客人 | 语音压缩帧 | SNS 泳道 1，`UnreliableNoDelay` | 20–50 帧/秒 |
 | 双向 | 大厅创建/搜索/加入/邀请/元数据 | Steam Lobby API | 低频，仅状态变化时 |
 
@@ -332,7 +332,7 @@ netManager.Connect("127.0.0.1", listenPort, pumpTokenHex); // key 用于房主 L
 | Events | 1 | ReliableOrdered | `ReliableOrdered` |
 | Snapshots | 2 | Sequenced | `Sequenced` |
 | Input | 3 | Unreliable | `Sequenced`（见下方说明） |
-| Baseline | 4 | ReliableUnordered | `ReliableUnordered` |
+| Baseline | 4 | ReliableOrdered | `ReliableOrdered` |
 
 > 注意：`Sequenced` 在丢包时会丢弃旧快照、保证新快照不被旧快照覆盖，且不重传；这正是状态快照需要的语义。**实测补充**：LiteNetLib 1.3.5 的 `DeliveryMethod.Unreliable` 不携带通道号（总在通道 0 收到），因此输入与快照这类“需要独立通道的不可靠数据”统一使用 `DeliveryMethod.Sequenced`（代码中为 `TransportDelivery.UnreliableSequenced`）；输入帧自带冗余样本，旧输入被丢弃无影响。
 
