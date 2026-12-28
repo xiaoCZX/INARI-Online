@@ -87,6 +87,13 @@
 - “复制加入码”增加醒目提示；Steam 加入失败原因（如房间不存在/已关闭、已满、未开放）映射为中文并显示。
 - 测试总数：**81 通过 / 0 失败**。
 
+## 3.8 会话层接入与“房主进游戏 → 客人自动进入”（2026-12-29）
+
+- 真实隧道之上接入 `HostSession`/`ClientSession`：`CoopHostGame` / `CoopClientGame` 实现 `IHostGame`/`IClientGame`，`HostPacketAdapter`/`ClientPacketAdapter` 驱动。
+- **房主进入游戏检测**：`OnlineRuntime.Poll` 检测房主 `PlayMode == GameMode` → `HostSession.BeginLoad(sceneName)`（若客人尚未完成会话加入则挂起，待 `PlayerJoined` 后触发）→ 客人 `ClientSession` 收到 `BeginLoad` → `CoopClientGame.AutoEnterGame`：有本地存档则 `GameManager.MainMenu2MoveScene(slot)` 续玩，无存档则发布 `GameStartScenarioEvent(0, Normal)` 开新档 → `LoadComplete` → `StartSession`。
+- **输入链路**：房主 `OnSessionStarted` 为已加入客人 `PlayerCloneService.Spawn` 克隆角色；客人 `CoopClientGame.SampleInput` 用 `InputSampler` 采样本地玩家输入 → `InputFrame` → 房主 `InputBuffer` → `RemoteInputApplier` 注入克隆体。即房主世界里会出现由客人真实操作驱动的角色。
+- **已知限制**：客人端仍运行自己的单机世界（权威门/傀儡表现/世界同步未做）；客人自动进入的是客人本地存档/新档，与房主进度不一定相同；敌人/投射物/机关未同步（M6）；客人端输入预测/纠偏未做。日志新增 `[Session]`、`[NetGame]` 前缀便于两端联调。
+
 ## 4. 尚未实现 / 下一步（按优先级）
 
 1. **E1/E2/E3：双人角色同场与输入接管（最大工作项）**

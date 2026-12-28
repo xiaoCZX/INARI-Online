@@ -141,6 +141,18 @@ namespace InariOnline.Game.Coop
             }
         }
 
+        public static void Despawn(byte playerId)
+        {
+            for (int i = _clones.Count - 1; i >= 0; i--)
+            {
+                if (_clones[i].PlayerId != playerId) continue;
+                var h = _clones[i];
+                _clones.RemoveAt(i);
+                try { if (h.Root != null) UnityEngine.Object.Destroy(h.Root); } catch (Exception) { }
+                CoopLog.I($"[Clone] 已移除客人克隆 P{playerId}");
+            }
+        }
+
         public static void DespawnAll()
         {
             for (int i = _clones.Count - 1; i >= 0; i--)

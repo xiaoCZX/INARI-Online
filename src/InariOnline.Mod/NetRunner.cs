@@ -299,10 +299,23 @@ namespace InariOnline.Mod
                 if (!string.IsNullOrEmpty(_joinCodeMessage)) Label(0f, ref y, W, Muted(_joinCodeMessage), BodyScale, null, 4f);
                 if (!string.IsNullOrEmpty(OnlineRuntime.LastInviteMessage)) Label(0f, ref y, W, Teal(OnlineRuntime.LastInviteMessage), BodyScale, null, 4f);
                 DrawMembers(lobby, ref y, W);
-                string status = OnlineRuntime.HostPeerCount > 0
-                    ? Success($"好友已连接（{OnlineRuntime.HostPeerCount + 1}/{lobby.MaxPlayers}）")
-                    : "等待好友加入……";
-                Box(0f, ref y, W, status, Muted("好友接受邀请或输入加入码后会自动连接。"));
+                string status;
+                string sub;
+                if (OnlineRuntime.HostInGame || (OnlineRuntime.HostInLoading && OnlineRuntime.HostPeerCount > 0))
+                {
+                    status = OnlineRuntime.HostInGame
+                        ? Success("游戏进行中：好友角色已进入你的世界（输入同步）")
+                        : Teal("游戏已开始，正在等待好友进入游戏……");
+                    sub = Muted("好友接受邀请或输入加入码后会自动连接并进入游戏。");
+                }
+                else
+                {
+                    status = OnlineRuntime.HostPeerCount > 0
+                        ? Success($"好友已连接（{OnlineRuntime.HostPeerCount + 1}/{lobby.MaxPlayers}）")
+                        : "等待好友加入……";
+                    sub = Muted(OnlineRuntime.HostPeerCount > 0 ? "现在可以进入游戏（开始游戏）了，好友会自动跟随进入。" : "好友接受邀请或输入加入码后会自动连接。");
+                }
+                Box(0f, ref y, W, status, sub);
             }
             else if (role == LobbyRole.Guest && lobby != null)
             {
@@ -310,8 +323,24 @@ namespace InariOnline.Mod
                 DrawMembers(lobby, ref y, W);
                 if (Button(new Rect(0f, y, (W - 12f) / 2f, 54f), "离开房间", true, true)) OnlineRuntime.LeaveFromUi();
                 y += 66f;
-                string status = OnlineRuntime.TunnelReady ? Success("已连接房主，等待房主开始游戏") : (OnlineRuntime.Busy ? "正在加入房间……" : OnlineRuntime.Status);
-                Box(0f, ref y, W, status, Muted(OnlineRuntime.TunnelReady ? "现在可以等待房主开始游戏了。" : "若超过 20 秒没有反应，会提示连接失败；请离开房间后重新加入。"));
+                string status;
+                string sub;
+                if (OnlineRuntime.ClientInGame)
+                {
+                    status = Success("已进入游戏：你的操作正在同步给房主");
+                    sub = Muted("好友操作会显示在房主世界中；客人端独立世界同步仍在开发中。");
+                }
+                else if (OnlineRuntime.TunnelReady)
+                {
+                    status = Success("已连接房主，等待房主开始游戏");
+                    sub = Muted("房主开始游戏后，你会自动进入游戏。");
+                }
+                else
+                {
+                    status = OnlineRuntime.Busy ? "正在加入房间……" : OnlineRuntime.Status;
+                    sub = Muted("若超过 20 秒没有反应，会提示连接失败；请离开房间后重新加入。");
+                }
+                Box(0f, ref y, W, status, sub);
             }
 
             FinishLobby(ref y);

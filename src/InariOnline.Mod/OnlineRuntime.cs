@@ -6,12 +6,16 @@ using System.Security.Cryptography;
 using System.Threading.Tasks;
 using BepInEx.Logging;
 using InariOnline.Core.GameBuild;
+using InariOnline.Core.Net;
+using InariOnline.Core.Protocol;
 using InariOnline.Game;
+using InariOnline.Game.Coop;
 using InariOnline.Steam;
 using InariOnline.Transport;
 using LiteNetLib;
 using Steamworks;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace InariOnline.Mod
 {
@@ -83,6 +87,10 @@ namespace InariOnline.Mod
         public static string TunnelInfo { get; private set; } = string.Empty;
         public static bool TunnelReady { get; private set; }
         public static bool HostListening => _snsListener != null && _snsListener.IsListening;
+        public static bool HostInGame => _hostSession != null && _hostSession.State == SessionState.InGame;
+        public static bool HostInLoading => _hostSession != null && _hostSession.State == SessionState.Loading;
+        public static bool ClientInGame => _clientSession != null && _clientSession.State == SessionState.InGame;
+        public static bool ClientInLobby => _clientSession != null && _clientSession.State == SessionState.Lobby;
         public static int HostPeerCount => _hostPeers.Count;
         public static bool Busy { get; private set; }
         public static List<LobbySummary> SearchResults { get; private set; } = new List<LobbySummary>();
@@ -99,6 +107,15 @@ namespace InariOnline.Mod
         private static ClientPump _clientPump;
         private static LiteNetTransport _clientTransport;
         private static NetPeer _clientHostPeer;
+
+        private static HostPacketAdapter _hostAdapter;
+        private static HostSession _hostSession;
+        private static CoopHostGame _hostGame;
+        private static bool _hostWasInGameMode;
+        private static bool _hostBeginLoadPending;
+        private static ClientPacketAdapter _clientAdapter;
+        private static ClientSession _clientSession;
+        private static CoopClientGame _clientGame;
 
         private static float _nextRelayPoll;
         private static float _clientTunnelStartedAt;
@@ -237,6 +254,51 @@ namespace InariOnline.Mod
             }
         }
 
+        private static uint BuildHashFromTag(string shortTag)
+        {
+            try { return uint.Parse(shortTag.Substring(0, 8), NumberStyles.HexNumber, CultureInfo.InvariantCulture); }
+            catch (Exception) { return 0; }
+        }
+
+        private static SessionRules BuildRules()
+        {
+            var cfg = InariOnlinePlugin.Cfg;
+            return SessionRules.FromOptions(cfg.MaxPlayers.Value, cfg.DeathMode.Value, cfg.BuildPenaltyOptions(), cfg.BuildCatchUpOptions(), cfg.BuildBalanceOptions());
+        }
+
+        private static bool IsGameMode(out string activeScene)
+        {
+            activeScene = string.Empty;
+            try
+            {
+                var gm = Singleton<GameManager>.Instance;
+                if (gm == null || gm.PlayMode != PlayMode.GameMode) return false;
+                activeScene = SceneManager.GetActiveScene().name;
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        private static void TryBeginHostLoad(string sceneName)
+        {
+            if (_hostSession == null || _hostSession.State != SessionState.Lobby) return;
+            if (_hostSession.JoinedPlayerCount == 0)
+            {
+                _hostBeginLoadPending = true;
+                Status = "游戏已开始，等待好友通过房间连接……";
+                return;
+            }
+            _hostBeginLoadPending = false;
+            if (_hostSession.BeginLoad(sceneName, 0))
+            {
+                Status = "游戏已开始，正在通知好友进入游戏……";
+                InariOnlinePlugin.Log.LogInfo($"[Session] 房主进入游戏场景 {sceneName}，广播 BeginLoad，等待客人 LoadComplete");
+            }
+        }
+
         public static void Poll()
         {
             var gate = InariOnlinePlugin.State.Gate;
@@ -273,9 +335,20 @@ namespace InariOnline.Mod
 
             if (Role == LobbyRole.Host)
             {
-                _hostPump?.Poll();
-                _hostTransport?.Poll();
+                _hostAdapter?.Poll();
+                _hostSession?.Tick(Time.deltaTime);
                 RegisterHostPlayerIfNeeded();
+                bool inGame = IsGameMode(out var sceneName);
+                if (inGame && !_hostWasInGameMode)
+                {
+                    InariOnlinePlugin.Log.LogInfo($"[Session] 检测到房主进入游戏模式（场景 {sceneName}），会话状态={(_hostSession != null ? _hostSession.State.ToString() : "null")}");
+                    if (_hostSession != null && _hostSession.State == SessionState.Lobby) TryBeginHostLoad(sceneName);
+                }
+                _hostWasInGameMode = inGame;
+                if (_hostBeginLoadPending && _hostSession != null && _hostSession.State == SessionState.Lobby && _hostSession.JoinedPlayerCount > 0 && inGame)
+                {
+                    TryBeginHostLoad(sceneName);
+                }
             }
             else if (Role == LobbyRole.Guest)
             {
@@ -289,6 +362,7 @@ namespace InariOnline.Mod
                 }
                 _clientPump?.Poll();
                 _clientTransport?.Poll();
+                _clientSession?.Tick(Time.deltaTime);
                 if (now >= _nextOwnerCheck && Lobby != null && Lobby.CurrentLobbyId != 0)
                 {
                     _nextOwnerCheck = now + 2f;
@@ -485,6 +559,40 @@ namespace InariOnline.Mod
 
             CoopRuntime.ResetSession();
             CoopRuntime.Role = CoopNetRole.Host;
+
+            // 会话层（M4）：隧道之上跑 Join/Ready/Load/StartSession + 输入/快照/事件/基线
+            _hostAdapter = new HostPacketAdapter(_hostTransport, _hostPump);
+            _hostGame = new CoopHostGame();
+            var options = new HostOptions
+            {
+                MaxPlayers = (byte)Math.Max(2, Math.Min(4, Lobby.MaxPlayers)),
+                TickRate = 60,
+                SnapshotHz = 20,
+                GameBuildHash = BuildHashFromTag(fp.ShortTag),
+                Rules = BuildRules()
+            };
+            _hostSession = new HostSession(_hostAdapter, _hostGame, options);
+            _hostWasInGameMode = false;
+            _hostBeginLoadPending = false;
+            _hostSession.PlayerJoined += pid =>
+            {
+                Status = $"好友已连接（{_hostSession.JoinedPlayerCount + 1}/{Lobby.MaxPlayers}）";
+                InariOnlinePlugin.Log.LogInfo($"[Session] 客人 P{pid} 已加入会话（状态 {_hostSession.State}）");
+                if (_hostBeginLoadPending && _hostSession.State == SessionState.Lobby && IsGameMode(out var sc)) TryBeginHostLoad(sc);
+            };
+            _hostSession.PlayerLeft += (pid, reason) =>
+            {
+                InariOnlinePlugin.Log.LogInfo($"[Session] 客人 P{pid} 离开会话：{reason}（状态 {_hostSession.State}）");
+                Status = _hostSession.JoinedPlayerCount > 0 ? $"房间内还有 {_hostSession.JoinedPlayerCount} 位好友" : "等待好友加入……";
+            };
+            _hostSession.StateChanged += st =>
+            {
+                InariOnlinePlugin.Log.LogInfo($"[Session] 房主会话状态 -> {st}");
+                if (st == SessionState.Loading) Status = "游戏已开始，等待好友进入游戏……";
+                else if (st == SessionState.InGame) Status = "游戏进行中：好友角色已进入你的世界（输入同步）";
+            };
+            _hostSession.BaselineSent += (pid, id) => InariOnlinePlugin.Log.LogInfo($"[Session] 已向 P{pid} 下发基线 #{id}");
+
             TunnelReady = false;
             TunnelInfo = $"HostPump 监听中 · LNL 回环端口 {_hostTransport.LocalPort}";
             InariOnlinePlugin.Log.LogInfo($"[Tunnel] 房主隧道已启动：SNS 监听 socket={_snsListener.ListenSocket.m_HSteamListenSocket}，LNL 回环端口={_hostTransport.LocalPort}");
@@ -569,6 +677,38 @@ namespace InariOnline.Mod
             _clientTransport.PacketReceived += (peer, channel, data) =>
                 InariOnlinePlugin.Log.LogInfo($"[Tunnel] 客人收到数据：channel={channel} bytes={data.Length}");
 
+            // 会话层（M4）
+            _clientAdapter = new ClientPacketAdapter(_clientTransport, _clientPump);
+            _clientGame = new CoopClientGame();
+            _clientGame.OnBeginLoadCallback = scene =>
+            {
+                Status = "房主已开始游戏，正在自动进入游戏……";
+                InariOnlinePlugin.Log.LogInfo($"[Session] 收到 BeginLoad（场景 {scene}），客人自动进入游戏");
+            };
+            _clientGame.OnSessionEndedCallback = msg =>
+            {
+                Status = "加入会话失败或已结束：" + msg;
+                InariOnlinePlugin.Log.LogWarning("[Session] 客人会话结束：" + msg);
+            };
+            _clientSession = new ClientSession(_clientAdapter, _clientGame, new ClientOptions
+            {
+                GameBuildHash = BuildHashFromTag(fp.ShortTag),
+                ClientNonce = NewNonce(),
+                InputRedundancy = 4
+            });
+            _clientSession.Joined += () =>
+            {
+                InariOnlinePlugin.Log.LogInfo($"[Session] 已加入会话，本地玩家 P{_clientSession.LocalPlayerId}，自动标记准备");
+                _clientSession.SetReady(true);
+                if (!TunnelReady) Status = "已加入房间，等待与房主建立连接……";
+            };
+            _clientSession.StateChanged += st =>
+            {
+                InariOnlinePlugin.Log.LogInfo($"[Session] 客人会话状态 -> {st}");
+                if (st == SessionState.InGame) Status = "已进入游戏：你的操作正在同步给房主";
+            };
+            _clientSession.BaselineApplied += bytes => InariOnlinePlugin.Log.LogInfo($"[Session] 客人收到基线 {bytes.Length} 字节");
+
             CoopRuntime.ResetSession();
             CoopRuntime.Role = CoopNetRole.Guest;
             TunnelReady = false;
@@ -597,7 +737,7 @@ namespace InariOnline.Mod
             TunnelReady = true;
             var q = _clientLink != null ? _clientLink.GetQuality() : new SnsQuality();
             TunnelInfo = $"已连接房主 · 隧道 P{_clientPump.PlayerId.Value} · LNL RTT {hostPeer.RoundTripTime}ms · SNS {q}";
-            Status = "P2P 隧道已建立";
+            Status = "已连接房主，正在加入房间……";
             Lobby?.SetMyReady(true);
             InariOnlinePlugin.Log.LogInfo($"[Tunnel] 客人 LiteNetLib 已连接房主：playerId=P{_clientPump.PlayerId.Value} LNL_RTT={hostPeer.RoundTripTime}ms SNS[{q}]");
         }
@@ -606,6 +746,12 @@ namespace InariOnline.Mod
 
         private static void DisposeHostTunnel()
         {
+            try { _hostSession?.Dispose(); } catch { }
+            _hostSession = null;
+            _hostAdapter = null;
+            _hostGame = null;
+            _hostBeginLoadPending = false;
+            _hostWasInGameMode = false;
             _hostPeers.Clear();
             if (_hostTransport != null) { try { _hostTransport.Dispose(); } catch { } _hostTransport = null; }
             if (_hostPump != null) { try { _hostPump.Dispose(); } catch { } _hostPump = null; }
@@ -615,6 +761,11 @@ namespace InariOnline.Mod
 
         private static void DisposeClientTunnel()
         {
+            try { _clientSession?.Dispose(); } catch { }
+            _clientSession = null;
+            try { _clientGame?.Dispose(); } catch { }
+            _clientGame = null;
+            _clientAdapter = null;
             _clientHostPeer = null;
             if (_clientTransport != null) { try { _clientTransport.Dispose(); } catch { } _clientTransport = null; }
             if (_clientPump != null) { try { _clientPump.Dispose(); } catch { } _clientPump = null; }

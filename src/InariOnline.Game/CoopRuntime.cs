@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using InariOnline.Core.Protocol;
 using InariOnline.Core.Rules;
 using UnityEngine;
 
@@ -21,6 +22,7 @@ namespace InariOnline.Game
         public static readonly KunaiRegistry Kunai = new KunaiRegistry();
         public static readonly PlayerRegistry Players = new PlayerRegistry();
         public static readonly EntityIdMap EntityIds = new EntityIdMap();
+        public static SessionRules Rules;
 
         /// <summary>房主会话中才执行“记号归属/引爆资格”等权威判定；客人不本地结算。</summary>
         public static bool AuthoritativeMarkRules => Role == CoopNetRole.Host;
