@@ -36,6 +36,8 @@ namespace InariOnline.Mod
         private PixelTheme _theme;
         private string _joinCodeText = string.Empty;
         private string _joinCodeMessage = string.Empty;
+        private string _toast = string.Empty;
+        private float _toastUntil;
         private List<OnlineRuntime.FriendEntry> _friends = new List<OnlineRuntime.FriendEntry>();
 
         private void Start()
@@ -180,6 +182,12 @@ namespace InariOnline.Mod
             return new string(chars.ToArray());
         }
 
+        private void ShowToast(string message, float seconds = 3.5f)
+        {
+            _toast = message ?? string.Empty;
+            _toastUntil = Time.unscaledTime + seconds;
+        }
+
         // ------------------------------------------------------------------ F8 联机大厅（面向玩家，不展示技术细节）
 
         private void DrawLobby(int id)
@@ -193,6 +201,10 @@ namespace InariOnline.Mod
 
             DrawHeader(ref y, W, "INARI ONLINE", "F8 关闭");
             Label(0f, ref y, W, Teal("双人合作 · 一起闯关"), BodyScale, null, 10f);
+            if (!string.IsNullOrEmpty(_toast) && Time.unscaledTime < _toastUntil)
+            {
+                Box(0f, ref y, W, Gold("【提示】" + _toast));
+            }
 
             if (plugin.Gate == null || !plugin.Gate.OnlineAllowed)
             {
@@ -236,9 +248,13 @@ namespace InariOnline.Mod
                     else _joinCodeMessage = "加入码格式不正确";
                 }
                 y += 60f;
-                Label(0f, ref y, W, Muted("让房主点“复制加入码”发给你，粘贴后点加入；或接受好友发来的 Steam 邀请。"), BodyScale, null, 8f);
+                Label(0f, ref y, W, Muted("加入码是约 17~19 位的一长串数字，请完整粘贴（Ctrl+V）后点“加入”；或接受好友发来的 Steam 邀请。"), BodyScale, null, 8f);
                 if (!string.IsNullOrEmpty(_joinCodeMessage)) Label(0f, ref y, W, Danger(_joinCodeMessage), BodyScale, null, 6f);
 
+                if (!string.IsNullOrEmpty(OnlineRuntime.Status) && OnlineRuntime.Status != "Steam 已就绪")
+                {
+                    Box(0f, ref y, W, OnlineRuntime.Busy ? Teal(OnlineRuntime.Status) : OnlineRuntime.Status);
+                }
                 Label(0f, ref y, W, $"{Gold("可加入的房间")}  <color=#{Hex(PixelTheme.ColMuted)}>（{OnlineRuntime.SearchResults.Count}）</color>", BodyScale, null, 6f);
                 int shown = 0;
                 foreach (var s in OnlineRuntime.SearchResults)
@@ -264,7 +280,8 @@ namespace InariOnline.Mod
                 if (Button(new Rect(0f, y, third, 54f), "复制加入码"))
                 {
                     GUIUtility.systemCopyBuffer = lobby.CurrentLobbyId.ToString(CultureInfo.InvariantCulture);
-                    _joinCodeMessage = "加入码已复制，发给好友即可。";
+                    _joinCodeMessage = string.Empty;
+                    ShowToast("加入码已复制，发给好友即可");
                 }
                 if (Button(new Rect(third + 12f, y, third, 54f), "邀请好友"))
                 {
@@ -306,7 +323,10 @@ namespace InariOnline.Mod
                 GUI.Box(new Rect(0f, y, W, 58f), GUIContent.none, t.Box);
                 t.Text.DrawSingle(12f, y + 6f, f.Name, BodyScale, PixelTheme.ColText, W - 150f);
                 t.Text.DrawSingle(12f, y + 28f, f.PlayingThisGame ? Success(f.Status) : Muted(f.Status), BodyScale, PixelTheme.ColText, W - 150f);
-                if (Button(new Rect(W - 126f, y + 5f, 116f, 46f), "邀请", f.Status != "离线")) OnlineRuntime.InviteFriend(f.SteamId);
+                if (Button(new Rect(W - 126f, y + 5f, 116f, 46f), "邀请", f.Status != "离线"))
+                {
+                    if (OnlineRuntime.InviteFriend(f.SteamId)) ShowToast("邀请已发送，等待对方在 Steam 中接受");
+                }
                 y += 66f;
             }
             if (_friends.Count == 0) Box(0f, ref y, W, Dim("好友列表为空（请先在 Steam 中添加好友）。"));

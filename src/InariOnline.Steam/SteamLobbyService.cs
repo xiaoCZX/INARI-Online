@@ -321,8 +321,9 @@ namespace InariOnline.Steam
             var lobby = new CSteamID(result.m_ulSteamIDLobby);
             if (ioFailure || result.m_EChatRoomEnterResponse != (uint)EChatRoomEnterResponse.k_EChatRoomEnterResponseSuccess)
             {
-                LastError = $"加入大厅失败：response={(EChatRoomEnterResponse)result.m_EChatRoomEnterResponse}";
-                SteamGateway.Log("[Lobby] " + LastError);
+                var resp = (EChatRoomEnterResponse)result.m_EChatRoomEnterResponse;
+                LastError = MapEnterError(resp, ioFailure);
+                SteamGateway.Log($"[Lobby] 加入大厅失败 lobby={result.m_ulSteamIDLobby} response={resp} -> {LastError}");
                 tcs.TrySetException(new InvalidOperationException(LastError));
                 return;
             }
@@ -365,6 +366,29 @@ namespace InariOnline.Steam
             SteamGateway.Log($"[Lobby] 已加入大厅 lobby={lobby.m_SteamID} host={hostId} nonce={nonce:x16} state={LobbyState} max={MaxPlayers}");
             tcs.TrySetResult(true);
             Changed?.Invoke();
+        }
+
+        private static string MapEnterError(EChatRoomEnterResponse resp, bool ioFailure)
+        {
+            if (ioFailure) return "Steam 网络异常，加入失败，请重试";
+            switch (resp)
+            {
+                case EChatRoomEnterResponse.k_EChatRoomEnterResponseDoesntExist:
+                    return "房间不存在或已关闭：请确认房主仍在房间中，并重新复制完整的加入码";
+                case EChatRoomEnterResponse.k_EChatRoomEnterResponseFull:
+                    return "房间已满";
+                case EChatRoomEnterResponse.k_EChatRoomEnterResponseNotAllowed:
+                    return "房主未开放加入";
+                case EChatRoomEnterResponse.k_EChatRoomEnterResponseBanned:
+                    return "你已被房主屏蔽，无法加入";
+                case EChatRoomEnterResponse.k_EChatRoomEnterResponseLimited:
+                    return "Steam 账号受限，无法加入";
+                case EChatRoomEnterResponse.k_EChatRoomEnterResponseMemberBlockedYou:
+                case EChatRoomEnterResponse.k_EChatRoomEnterResponseYouBlockedMember:
+                    return "存在屏蔽关系，无法加入";
+                default:
+                    return $"加入失败（Steam 返回 {resp}），请重试";
+            }
         }
 
         // ------------------------------------------------------------------ 离开 / 关闭
