@@ -77,6 +77,7 @@ namespace InariOnline.Mod
         {
             if (_theme == null) _theme = PixelTheme.Create();
             DrawLauncherButton();
+            DrawGatherHud();
             if (_showOverlay)
             {
                 _diagRect = GUI.Window(0x494E4152, _diagRect, DrawDiagnostics, GUIContent.none, _theme.Window);
@@ -114,6 +115,65 @@ namespace InariOnline.Mod
                 _showLobbyPanel = !_showLobbyPanel;
                 if (!_showLobbyPanel) _showFriendList = false;
             }
+        }
+
+        // ------------------------------------------------------------------ 游戏内召集 HUD（始终可用，不需要打开大厅）
+
+        private void DrawGatherHud()
+        {
+            if (OnlineRuntime.Role == LobbyRole.None) return;
+            if (!OnlineRuntime.SelfInBossFight && !OnlineRuntime.CanGoToBoss && OnlineRuntime.PendingInvite == null &&
+                string.IsNullOrEmpty(OnlineRuntime.GatherNotice)) return;
+            var t = _theme;
+            float x = 18f;
+            float y = 80f;
+            float w = 600f;
+
+            var inv = OnlineRuntime.PendingInvite;
+            if (inv != null && Time.unscaledTime < OnlineRuntime.PendingInviteDeadline)
+            {
+                float rem = Mathf.Max(0f, OnlineRuntime.PendingInviteDeadline - Time.unscaledTime);
+                float boxH = 172f;
+                GUI.Box(new Rect(x, y, w, boxH), GUIContent.none, t.Box);
+                t.Text.DrawWrapped(x + 12f, y + 8f,
+                    $"{Gold("【召集】")}{OnlineRuntime.GetPlayerDisplayName(inv.Summoner)} 邀请你传送到对方位置（{rem:0} 秒）",
+                    BodyScale, w - 24f, PixelTheme.ColText);
+                if (Button(new Rect(x + 12f, y + boxH - 62f, 220f, 52f), "同意前往")) OnlineRuntime.RespondInviteFromUi(true);
+                if (Button(new Rect(x + 244f, y + boxH - 62f, 140f, 52f), "拒绝", true, true)) OnlineRuntime.RespondInviteFromUi(false);
+                y += boxH + 8f;
+            }
+
+            float bx = x;
+            if (OnlineRuntime.SelfInBossFight)
+            {
+                float activeRem = OnlineRuntime.ActiveGatherRemaining;
+                string label = activeRem > 0f ? $"召集进行中 {activeRem:0}s" : "召集队友";
+                if (Button(new Rect(bx, y, 250f, 54f), label, activeRem <= 0f)) OnlineRuntime.RequestGatherFromUi();
+                bx += 262f;
+            }
+            if (OnlineRuntime.CanGoToBoss)
+            {
+                if (Button(new Rect(bx, y, 250f, 54f), "前往 BOSS 战")) OnlineRuntime.GoToBossFromUi();
+                bx += 262f;
+            }
+            if (bx > x) y += 62f;
+
+            if (!string.IsNullOrEmpty(OnlineRuntime.GatherNotice) && Time.unscaledTime < OnlineRuntime.GatherNoticeUntil)
+            {
+                float h = t.Text.MeasureHeight(OnlineRuntime.GatherNotice, BodyScale, w - 24f);
+                GUI.Box(new Rect(x, y, w, h + 16f), GUIContent.none, t.Box);
+                t.Text.DrawWrapped(x + 12f, y + 8f, OnlineRuntime.GatherNotice, BodyScale, w - 24f, PixelTheme.ColText);
+            }
+        }
+
+        private void ToggleStorySetting(BepInEx.Configuration.ConfigEntry<bool> entry, bool isRoomRule)
+        {
+            entry.Value = !entry.Value;
+            InariOnlinePlugin.Cfg.Save();
+            if (isRoomRule) OnlineRuntime.UpdateHostRulesFromUi();
+            ShowToast(isRoomRule
+                ? $"全员共同剧情：{(entry.Value ? "开启" : "关闭")}（只取房主设置）"
+                : $"剧情与房主同步：{(entry.Value ? "开启" : "关闭")}");
         }
 
         // ------------------------------------------------------------------ 绘制辅助（正文 2x，标题 3x）
@@ -299,6 +359,11 @@ namespace InariOnline.Mod
                 if (!string.IsNullOrEmpty(_joinCodeMessage)) Label(0f, ref y, W, Muted(_joinCodeMessage), BodyScale, null, 4f);
                 if (!string.IsNullOrEmpty(OnlineRuntime.LastInviteMessage)) Label(0f, ref y, W, Teal(OnlineRuntime.LastInviteMessage), BodyScale, null, 4f);
                 DrawMembers(lobby, ref y, W);
+                float sh = (W - 12f) / 2f;
+                if (Button(new Rect(0f, y, sh, 52f), $"全员共同剧情：{(InariOnlinePlugin.Cfg.CoopCutsceneAllPlayers.Value ? "开" : "关")}")) ToggleStorySetting(InariOnlinePlugin.Cfg.CoopCutsceneAllPlayers, true);
+                if (Button(new Rect(sh + 12f, y, sh, 52f), $"剧情与房主同步：{(InariOnlinePlugin.Cfg.SyncStoryWithHost.Value ? "开" : "关")}")) ToggleStorySetting(InariOnlinePlugin.Cfg.SyncStoryWithHost, false);
+                y += 60f;
+                Label(0f, ref y, W, Muted("全员共同剧情（只取房主设置，默认关）：开启后任意一人触发新剧情时所有人同时展示。剧情与房主同步为个人设置：自动跳过房主已看过的剧情。"), BodyScale, null, 6f);
                 string status;
                 string sub;
                 if (OnlineRuntime.HostInGame || (OnlineRuntime.HostInLoading && OnlineRuntime.HostPeerCount > 0))
@@ -321,7 +386,12 @@ namespace InariOnline.Mod
             {
                 Label(0f, ref y, W, Teal("已加入房间"), BodyScale, null, 6f);
                 DrawMembers(lobby, ref y, W);
-                if (Button(new Rect(0f, y, (W - 12f) / 2f, 54f), "离开房间", true, true)) OnlineRuntime.LeaveFromUi();
+                float gh = (W - 12f) / 2f;
+                if (Button(new Rect(0f, y, gh, 52f), $"剧情与房主同步：{(InariOnlinePlugin.Cfg.SyncStoryWithHost.Value ? "开" : "关")}")) ToggleStorySetting(InariOnlinePlugin.Cfg.SyncStoryWithHost, false);
+                GUI.Box(new Rect(gh + 12f, y, gh, 52f), GUIContent.none, t.Box);
+                t.Text.DrawSingle(gh + 24f, y + 17f, $"全员共同剧情：{(OnlineRuntime.RoomCoopCutscene ? "开" : "关")}（房主设置）", BodyScale, PixelTheme.ColMuted, gh - 20f);
+                y += 60f;
+                if (Button(new Rect(0f, y, gh, 54f), "离开房间", true, true)) OnlineRuntime.LeaveFromUi();
                 y += 66f;
                 string status;
                 string sub;
@@ -439,6 +509,7 @@ namespace InariOnline.Mod
                 $"{Gold("规则")} 死亡：模式 {(int)cfg.DeathMode.Value}（{penalty}）",
                 $"追赶传送：{(cfg.CatchUpEnabled.Value ? "开" : "关")}，相差 ≥ {cfg.CatchUpGapThreshold.Value} 点，限制 {limit}；强制 {(cfg.ForceTeleportEnabled.Value ? $"开（超过 {cfg.ForceTeleportGapThreshold.Value} 点，{cfg.ForceTeleportCountdownSeconds.Value:0.#}s）" : "关")}",
                 $"联机平衡：{cfg.BuildBalanceOptions().Describe(cfg.MaxPlayers.Value)}",
+                $"剧情：与房主同步={(cfg.SyncStoryWithHost.Value ? "开" : "关")}，全员共同剧情={(OnlineRuntime.RoomCoopCutscene ? "开" : "关")}（房主设置）",
                 $"记号归属：{(CoopRuntime.AuthoritativeMarkRules ? "已启用" : "未启用")} · 已登记 {CoopRuntime.Marks.GetAllOwners().Count} 个");
 
             Label(0f, ref y, W, Muted($"字体：{t.Text.Status}"), BodyScale, null, 2f);

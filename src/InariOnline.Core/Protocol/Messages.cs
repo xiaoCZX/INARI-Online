@@ -44,6 +44,13 @@ namespace InariOnline.Core.Protocol
         GameEvent = 0x36,
         Ping = 0x40,
         Pong = 0x41,
+        GatherRequest = 0x60,
+        GatherInvite = 0x61,
+        GatherResponse = 0x62,
+        GatherResolved = 0x63,
+        GatherState = 0x64,
+        BossGoRequest = 0x65,
+        CutsceneSync = 0x66,
         RejoinRequest = 0x50,
         RejoinAccepted = 0x51,
         RejoinRejected = 0x52
@@ -122,8 +129,10 @@ namespace InariOnline.Core.Protocol
         public float BalanceHealthPerAdditionalPlayer = 50f;
         public float BalancePoisePerAdditionalPlayer = 25f;
         public byte MaxPlayers = 2;
+        /// <summary>全员共同剧情（只取房主设置，默认关闭）：任一人触发新剧情时所有玩家同时展示。</summary>
+        public bool CoopCutsceneAllPlayers = false;
 
-        public static SessionRules FromOptions(int maxPlayers, DeathMode deathMode, DeathPenaltyOptions penalty, CatchUpTeleportOptions catchUp, CoopBalanceOptions balance)
+        public static SessionRules FromOptions(int maxPlayers, DeathMode deathMode, DeathPenaltyOptions penalty, CatchUpTeleportOptions catchUp, CoopBalanceOptions balance, bool coopCutsceneAllPlayers = false)
         {
             return new SessionRules
             {
@@ -148,7 +157,8 @@ namespace InariOnline.Core.Protocol
                 BalanceFixedHealth = balance.FixedHealthBonus,
                 BalanceFixedPoise = balance.FixedPoiseBonus,
                 BalanceHealthPerAdditionalPlayer = balance.HealthBonusPerAdditionalPlayer,
-                BalancePoisePerAdditionalPlayer = balance.PoiseBonusPerAdditionalPlayer
+                BalancePoisePerAdditionalPlayer = balance.PoiseBonusPerAdditionalPlayer,
+                CoopCutsceneAllPlayers = coopCutsceneAllPlayers
             };
         }
 
@@ -197,6 +207,7 @@ namespace InariOnline.Core.Protocol
             w.WriteFloat(BalanceHealthPerAdditionalPlayer);
             w.WriteFloat(BalancePoisePerAdditionalPlayer);
             w.WriteByte(MaxPlayers);
+            w.WriteBool(CoopCutsceneAllPlayers);
         }
 
         public static bool TryRead(ref PacketReader r, out SessionRules rules)
@@ -209,7 +220,7 @@ namespace InariOnline.Core.Protocol
                 !r.TryReadFloat(out var fCountdown) || !r.TryReadBool(out var balEnabled) || !r.TryReadByte(out var balMode) ||
                 !r.TryReadByte(out var hUnit) || !r.TryReadByte(out var pUnit) || !r.TryReadFloat(out var fixedHp) ||
                 !r.TryReadFloat(out var fixedPoise) || !r.TryReadFloat(out var hpPer) || !r.TryReadFloat(out var poisePer) ||
-                !r.TryReadByte(out var maxPlayers))
+                !r.TryReadByte(out var maxPlayers) || !r.TryReadBool(out var coopCutscene))
             {
                 return false;
             }
@@ -236,7 +247,8 @@ namespace InariOnline.Core.Protocol
                 BalanceFixedPoise = fixedPoise,
                 BalanceHealthPerAdditionalPlayer = hpPer,
                 BalancePoisePerAdditionalPlayer = poisePer,
-                MaxPlayers = maxPlayers
+                MaxPlayers = maxPlayers,
+                CoopCutsceneAllPlayers = coopCutscene
             };
             return true;
         }

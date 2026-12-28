@@ -8,6 +8,7 @@ using BepInEx.Logging;
 using InariOnline.Core.GameBuild;
 using InariOnline.Core.Net;
 using InariOnline.Core.Protocol;
+using InariOnline.Core.Rules;
 using InariOnline.Game;
 using InariOnline.Game.Coop;
 using InariOnline.Steam;
@@ -116,6 +117,26 @@ namespace InariOnline.Mod
         private static ClientPacketAdapter _clientAdapter;
         private static ClientSession _clientSession;
         private static CoopClientGame _clientGame;
+
+        // ---- BOSS 战召集 / 前往 BOSS 战 ----
+        private static readonly GatherRuleEngine _gather = new GatherRuleEngine();
+        private static readonly Dictionary<byte, byte> _lastGatherStateSent = new Dictionary<byte, byte>();
+        private static readonly List<byte> _joinedScratch = new List<byte>();
+        private static float _nextBossScan;
+        private static bool _hostSelfInBoss;
+        private static float _gatherNoticeUntil;
+        public static bool SelfInBossFight { get; private set; }
+        public static bool BossFightActive { get; private set; }
+        public static bool CanGoToBoss { get; private set; }
+        public static GatherInviteMsg PendingInvite { get; private set; }
+        public static float PendingInviteDeadline { get; private set; }
+        public static string GatherNotice { get; private set; } = string.Empty;
+        public static float GatherNoticeUntil => _gatherNoticeUntil;
+        public static float ActiveGatherRemaining => _gather.ActiveInvite != null ? _gather.ActiveInvite.Remaining(Time.unscaledTime) : 0f;
+        public static byte ActiveGatherSummoner => _gather.ActiveInvite != null ? _gather.ActiveInvite.Summoner.Value : (byte)255;
+        public static bool RoomCoopCutscene => Role == LobbyRole.Host
+            ? InariOnlinePlugin.Cfg.CoopCutsceneAllPlayers.Value
+            : (_clientSession != null && _clientSession.Rules != null && _clientSession.Rules.CoopCutsceneAllPlayers);
 
         private static float _nextRelayPoll;
         private static float _clientTunnelStartedAt;
@@ -263,7 +284,7 @@ namespace InariOnline.Mod
         private static SessionRules BuildRules()
         {
             var cfg = InariOnlinePlugin.Cfg;
-            return SessionRules.FromOptions(cfg.MaxPlayers.Value, cfg.DeathMode.Value, cfg.BuildPenaltyOptions(), cfg.BuildCatchUpOptions(), cfg.BuildBalanceOptions());
+            return SessionRules.FromOptions(cfg.MaxPlayers.Value, cfg.DeathMode.Value, cfg.BuildPenaltyOptions(), cfg.BuildCatchUpOptions(), cfg.BuildBalanceOptions(), cfg.CoopCutsceneAllPlayers.Value);
         }
 
         private static bool IsGameMode(out string activeScene)
@@ -279,6 +300,262 @@ namespace InariOnline.Mod
             catch (Exception)
             {
                 return false;
+            }
+        }
+
+        private static void SetGatherNotice(string message, float seconds = 6f)
+        {
+            GatherNotice = message ?? string.Empty;
+            _gatherNoticeUntil = Time.unscaledTime + seconds;
+            if (!string.IsNullOrEmpty(message)) InariOnlinePlugin.Log.LogInfo("[Gather] " + message);
+        }
+
+        public static string GetPlayerDisplayName(byte playerId)
+        {
+            try
+            {
+                if (playerId == 0) return Lobby != null ? SteamGateway.LocalPersonaName : "房主";
+                if (Lobby != null)
+                {
+                    var members = Lobby.GetMembers();
+                    string slot = playerId.ToString(CultureInfo.InvariantCulture);
+                    for (int i = 0; i < members.Count; i++)
+                        if (members[i].Slot == slot || (members[i].IsHost && playerId == 0)) return members[i].Name;
+                }
+            }
+            catch (Exception) { }
+            return playerId == 0 ? "房主" : "队友" + playerId;
+        }
+
+        private static void ResetGatherState()
+        {
+            _gather.Cancel();
+            _lastGatherStateSent.Clear();
+            _nextBossScan = 0f;
+            _hostSelfInBoss = false;
+            SelfInBossFight = false;
+            BossFightActive = false;
+            CanGoToBoss = false;
+            PendingInvite = null;
+            PendingInviteDeadline = 0f;
+            GatherNotice = string.Empty;
+            _gatherNoticeUntil = 0f;
+        }
+
+        private static byte[] MakeGatherInviteBytes(byte inviteId, byte summoner, float remainingSeconds)
+        {
+            ushort ms = (ushort)Mathf.Clamp(Mathf.RoundToInt(remainingSeconds * 1000f), 0, 65535);
+            return new GatherInviteMsg { InviteId = inviteId, Summoner = summoner, RemainingMs = ms }.Encode();
+        }
+
+        private static void BroadcastGatherResolved(byte inviteId, byte responder, bool accepted, bool teleported, float x, float y, byte reason)
+        {
+            if (_hostSession == null) return;
+            var bytes = new GatherResolvedMsg { InviteId = inviteId, Responder = responder, Accepted = accepted, Teleported = teleported, X = x, Y = y, Reason = reason }.Encode();
+            _hostSession.GetJoinedPlayerIds(_joinedScratch);
+            foreach (var id in _joinedScratch) _hostSession.SendControl(id, bytes);
+        }
+
+        // ---- 房主：BOSS 战状态扫描 + 召集处理 ----
+
+        private static void HostPollGather()
+        {
+            if (_hostSession == null || Lobby == null || Lobby.Role != LobbyRole.Host) return;
+            float now = Time.unscaledTime;
+
+            // 召集到期
+            if (_gather.Tick(now, out var expired))
+            {
+                BroadcastGatherResolved(expired.InviteId, 255, false, false, 0f, 0f, GatherResolveReason.Expired);
+                if (PendingInvite != null && PendingInvite.InviteId == expired.InviteId) PendingInvite = null;
+                SetGatherNotice("召集已过期（15 秒内无人响应）");
+            }
+
+            if (now < _nextBossScan) return;
+            _nextBossScan = now + 0.4f;
+
+            var inFight = new List<PlayerId>(4);
+            bool active = CoopWorldQuery.GetBossFightState(inFight);
+            BossFightActive = active;
+            _hostSelfInBoss = inFight.Contains(PlayerId.Host);
+            SelfInBossFight = _hostSelfInBoss;
+            var target = active ? GatherRuleEngine.PickBossTarget(inFight) : null;
+            CanGoToBoss = active && !_hostSelfInBoss && target.HasValue;
+            byte goTarget = (byte)(target.HasValue ? target.Value.Value : 255);
+
+            // 给每位客人发送其个性化状态（是否在 BOSS 战、能否“前往BOSS战”），仅在变化时发送
+            _hostSession.GetJoinedPlayerIds(_joinedScratch);
+            foreach (var pid in _joinedScratch)
+            {
+                bool guestInFight = inFight.Contains(new PlayerId(pid));
+                byte packet = (byte)((active ? 1 : 0) | (guestInFight ? 2 : 0) | (goTarget << 2));
+                if (_lastGatherStateSent.TryGetValue(pid, out var last) && last == packet) continue;
+                _lastGatherStateSent[pid] = packet;
+                var msg = new GatherStateMsg { SelfInBossFight = guestInFight, BossActive = active, GoTarget = goTarget };
+                _hostSession.SendControl(pid, msg.Encode());
+            }
+        }
+
+        private static bool HostStartGather(PlayerId summoner)
+        {
+            if (_hostSession == null || _hostSession.State != SessionState.InGame)
+            {
+                SetGatherNotice("进入游戏后才能使用召集");
+                return false;
+            }
+            var inFight = new List<PlayerId>(4);
+            bool active = CoopWorldQuery.GetBossFightState(inFight);
+            BossFightActive = active;
+            _hostSelfInBoss = inFight.Contains(PlayerId.Host);
+            SelfInBossFight = _hostSelfInBoss;
+            bool eligible = active && inFight.Contains(summoner);
+            var res = _gather.TryStartGather(summoner, Time.unscaledTime, eligible);
+            if (!res.Success)
+            {
+                switch (res.Error)
+                {
+                    case GatherError.AlreadyActive: SetGatherNotice("已有队友发出召集，请等待本次召集结束"); break;
+                    default: SetGatherNotice("只有触发或处于 BOSS 战中的玩家才能召集队友"); break;
+                }
+                return false;
+            }
+            if (summoner != PlayerId.Host && !_hostSelfInBoss)
+            {
+                PendingInvite = new GatherInviteMsg { InviteId = res.InviteId, Summoner = summoner.Value, RemainingMs = 15000 };
+                PendingInviteDeadline = Time.unscaledTime + GatherRuleEngine.GatherDurationSeconds;
+            }
+            else if (summoner == PlayerId.Host)
+            {
+                PendingInvite = null;
+            }
+            float remaining = _gather.ActiveInvite.Remaining(Time.unscaledTime);
+            var inviteBytes = MakeGatherInviteBytes(res.InviteId, summoner.Value, remaining);
+            _hostSession.GetJoinedPlayerIds(_joinedScratch);
+            int sent = 0;
+            foreach (var pid in _joinedScratch)
+            {
+                if (pid == summoner.Value) continue;
+                if (inFight.Contains(new PlayerId(pid))) continue; // 已在 BOSS 战中的玩家不接收召集
+                _hostSession.SendControl(pid, inviteBytes);
+                sent++;
+            }
+            SetGatherNotice(sent > 0 ? $"{GetPlayerDisplayName(summoner.Value)} 发起了召集，已通知 {sent} 位队友（15 秒内有效）" : "已发起召集，但没有可通知的队友（其他人都在 BOSS 战中或不在房间）", 6f);
+            return true;
+        }
+
+        private static void HostHandleGatherRequest(byte pid)
+        {
+            HostStartGather(new PlayerId(pid));
+        }
+
+        private static void HostHandleGatherResponse(byte pid, GatherResponseMsg msg)
+        {
+            var responder = new PlayerId(pid);
+            var inFight = new List<PlayerId>(4);
+            bool active = CoopWorldQuery.GetBossFightState(inFight);
+            bool inBoss = inFight.Contains(responder);
+            var res = _gather.TryRespond(responder, msg.InviteId, msg.Accept, Time.unscaledTime, inBoss);
+            if (!res.Success)
+            {
+                if (res.Error == GatherError.InviteExpired) BroadcastGatherResolved(msg.InviteId, 255, false, false, 0f, 0f, GatherResolveReason.Expired);
+                if (pid == 0) SetGatherNotice(res.Error == GatherError.InBossFight ? "你已在 BOSS 战中，无需响应召集" : "召集已失效");
+                return;
+            }
+            if (PendingInvite != null && PendingInvite.InviteId == msg.InviteId) PendingInvite = null;
+            if (!msg.Accept)
+            {
+                BroadcastGatherResolved(msg.InviteId, pid, false, false, 0f, 0f, GatherResolveReason.Declined);
+                SetGatherNotice($"{GetPlayerDisplayName(pid)} 拒绝了召集");
+                return;
+            }
+            if (!CoopWorldQuery.GetPlayerPosition(res.TargetPlayer, out var targetPos))
+            {
+                SetGatherNotice("找不到召集者的位置，传送失败");
+                return;
+            }
+            bool teleported = CoopWorldQuery.TeleportPlayer(responder, targetPos);
+            if (teleported && pid == 0)
+            {
+                // 房主本地角色已被传送；客人由 GatherResolved 通知本地传送
+            }
+            BroadcastGatherResolved(msg.InviteId, pid, true, teleported, targetPos.x, targetPos.y, GatherResolveReason.Accepted);
+            SetGatherNotice($"{GetPlayerDisplayName(pid)} 同意召集，已传送到 {GetPlayerDisplayName(res.TargetPlayer.Value)} 的位置");
+        }
+
+        private static void HostHandleBossGo(byte pid)
+        {
+            var player = new PlayerId(pid);
+            var inFight = new List<PlayerId>(4);
+            bool active = CoopWorldQuery.GetBossFightState(inFight);
+            var res = _gather.TryGoToBoss(player, inFight.Contains(player), active, inFight);
+            if (!res.Success)
+            {
+                if (pid == 0) SetGatherNotice(res.Error == GatherError.InBossFight ? "你已经在 BOSS 战中了" : (res.Error == GatherError.NoBossFight ? "当前没有进行中的 BOSS 战" : "BOSS 战中没有可传送的目标"));
+                return;
+            }
+            if (!CoopWorldQuery.GetPlayerPosition(res.TargetPlayer, out var pos))
+            {
+                SetGatherNotice("找不到 BOSS 战中的队友位置");
+                return;
+            }
+            bool tp = CoopWorldQuery.TeleportPlayer(player, pos);
+            if (pid == 0)
+            {
+                SetGatherNotice($"已前往 BOSS 战（传送到 {GetPlayerDisplayName(res.TargetPlayer.Value)} 的位置）");
+            }
+            else
+            {
+                _hostSession?.SendControl(pid, new GatherResolvedMsg
+                {
+                    InviteId = 0, Responder = pid, Accepted = true, Teleported = tp, X = pos.x, Y = pos.y, Reason = GatherResolveReason.GoToBoss
+                }.Encode());
+                SetGatherNotice($"{GetPlayerDisplayName(pid)} 正在前往 BOSS 战（目标 {GetPlayerDisplayName(res.TargetPlayer.Value)}）");
+            }
+        }
+
+        // ---- 界面按钮入口 ----
+
+        /// <summary>房主在大厅切换房间规则（如“全员共同剧情”）后调用，更新 HostSession 规则。</summary>
+        public static void UpdateHostRulesFromUi()
+        {
+            if (Role == LobbyRole.Host && _hostSession != null)
+            {
+                _hostSession.SetRules(BuildRules());
+                InariOnlinePlugin.Log.LogInfo("[Session] 房主更新房间规则（全员共同剧情=" + (InariOnlinePlugin.Cfg.CoopCutsceneAllPlayers.Value ? "开" : "关") + "）");
+            }
+        }
+
+        public static void RequestGatherFromUi()
+        {
+            if (Role == LobbyRole.Host) HostStartGather(PlayerId.Host);
+            else if (Role == LobbyRole.Guest && _clientSession != null)
+            {
+                _clientSession.SendControl(SimpleExtraMessages.GatherRequest());
+                SetGatherNotice("正在向房主发送召集请求……", 3f);
+            }
+        }
+
+        public static void GoToBossFromUi()
+        {
+            if (Role == LobbyRole.Host) HostHandleBossGo(0);
+            else if (Role == LobbyRole.Guest && _clientSession != null)
+            {
+                _clientSession.SendControl(SimpleExtraMessages.BossGoRequest());
+                SetGatherNotice("正在前往 BOSS 战……", 3f);
+            }
+        }
+
+        public static void RespondInviteFromUi(bool accept)
+        {
+            var inv = PendingInvite;
+            if (inv == null) return;
+            PendingInvite = null;
+            PendingInviteDeadline = 0f;
+            if (Role == LobbyRole.Host) HostHandleGatherResponse(0, new GatherResponseMsg { InviteId = inv.InviteId, Accept = accept });
+            else if (Role == LobbyRole.Guest && _clientSession != null)
+            {
+                _clientSession.SendControl(new GatherResponseMsg { InviteId = inv.InviteId, Accept = accept }.Encode());
+                SetGatherNotice(accept ? "已同意召集，正在传送到召集者位置……" : "已拒绝召集", 3f);
             }
         }
 
@@ -338,6 +615,7 @@ namespace InariOnline.Mod
                 _hostAdapter?.Poll();
                 _hostSession?.Tick(Time.deltaTime);
                 RegisterHostPlayerIfNeeded();
+                HostPollGather();
                 bool inGame = IsGameMode(out var sceneName);
                 if (inGame && !_hostWasInGameMode)
                 {
@@ -363,6 +641,7 @@ namespace InariOnline.Mod
                 _clientPump?.Poll();
                 _clientTransport?.Poll();
                 _clientSession?.Tick(Time.deltaTime);
+                if (PendingInvite != null && Time.unscaledTime > PendingInviteDeadline) { PendingInvite = null; PendingInviteDeadline = 0f; }
                 if (now >= _nextOwnerCheck && Lobby != null && Lobby.CurrentLobbyId != 0)
                 {
                     _nextOwnerCheck = now + 2f;
@@ -615,6 +894,10 @@ namespace InariOnline.Mod
                 else if (st == SessionState.InGame) Status = "游戏进行中：好友角色已进入你的世界（输入同步）";
             };
             _hostSession.BaselineSent += (pid, id) => InariOnlinePlugin.Log.LogInfo($"[Session] 已向 P{pid} 下发基线 #{id}");
+            _hostSession.GatherRequested += pid => HostHandleGatherRequest(pid);
+            _hostSession.GatherResponded += (pid, msg) => HostHandleGatherResponse(pid, msg);
+            _hostSession.BossGoRequested += pid => HostHandleBossGo(pid);
+            ResetGatherState();
 
             TunnelReady = false;
             TunnelInfo = $"HostPump 监听中 · LNL 回环端口 {_hostTransport.LocalPort}";
@@ -731,6 +1014,30 @@ namespace InariOnline.Mod
                 if (st == SessionState.InGame) Status = "已进入游戏：你的操作正在同步给房主";
             };
             _clientSession.BaselineApplied += bytes => InariOnlinePlugin.Log.LogInfo($"[Session] 客人收到基线 {bytes.Length} 字节");
+            _clientSession.GatherInviteReceived += msg =>
+            {
+                PendingInvite = msg;
+                PendingInviteDeadline = Time.unscaledTime + Mathf.Max(0f, msg.RemainingMs / 1000f);
+                SetGatherNotice($"{GetPlayerDisplayName(msg.Summoner)} 发起了召集，是否传送过去？", 15f);
+            };
+            _clientSession.GatherStateReceived += msg =>
+            {
+                SelfInBossFight = msg.SelfInBossFight;
+                BossFightActive = msg.BossActive;
+                CanGoToBoss = msg.BossActive && !msg.SelfInBossFight && msg.GoTarget != 255;
+            };
+            _clientSession.GatherResolvedReceived += msg =>
+            {
+                if (PendingInvite != null && PendingInvite.InviteId == msg.InviteId) { PendingInvite = null; PendingInviteDeadline = 0f; }
+                if (msg.Reason == GatherResolveReason.Expired) { SetGatherNotice("召集已过期"); return; }
+                if (msg.Reason == GatherResolveReason.Declined) { SetGatherNotice("有队友拒绝了召集"); return; }
+                if (msg.Teleported && _clientSession != null && msg.Responder == _clientSession.LocalPlayerId)
+                {
+                    if (_clientGame != null) _clientGame.TeleportLocalPlayerTo(msg.X, msg.Y);
+                    SetGatherNotice(msg.Reason == GatherResolveReason.GoToBoss ? "已前往 BOSS 战" : "已传送到召集者位置");
+                }
+            };
+            ResetGatherState();
 
             CoopRuntime.ResetSession();
             CoopRuntime.Role = CoopNetRole.Guest;
@@ -769,6 +1076,7 @@ namespace InariOnline.Mod
 
         private static void DisposeHostTunnel()
         {
+            ResetGatherState();
             try { _hostSession?.Dispose(); } catch { }
             _hostSession = null;
             _hostAdapter = null;
@@ -784,6 +1092,7 @@ namespace InariOnline.Mod
 
         private static void DisposeClientTunnel()
         {
+            ResetGatherState();
             try { _clientSession?.Dispose(); } catch { }
             _clientSession = null;
             try { _clientGame?.Dispose(); } catch { }

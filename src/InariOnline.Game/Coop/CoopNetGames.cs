@@ -112,7 +112,14 @@ namespace InariOnline.Game.Coop
 
         public byte[] BuildBaseline()
         {
-            try { _sceneName = SceneManager.GetActiveScene().name; } catch (Exception) { _sceneName = string.Empty; }
+            // 场景同步：优先使用游戏自己的当前关卡场景名（MoveSceneImmediate 写入 OutGameData.CurrentSceneName，可直接传给 SceneTranslationManager.SwitchScene）
+            try
+            {
+                var gm = Singleton<GameManager>.Instance;
+                _sceneName = gm != null && gm.DataManager != null && gm.DataManager.OutGameData != null ? gm.DataManager.OutGameData.CurrentSceneName : null;
+                if (string.IsNullOrEmpty(_sceneName)) _sceneName = SceneManager.GetActiveScene().name;
+            }
+            catch (Exception) { _sceneName = string.Empty; }
             return Encoding.UTF8.GetBytes(_sceneName ?? string.Empty);
         }
 
@@ -144,6 +151,15 @@ namespace InariOnline.Game.Coop
         private InputSampler _sampler;
         private PlayerInputController _samplerOwner;
         private InputSample _lastSample;
+        private byte _localPlayerId;
+        private string _hostSceneName = string.Empty;
+        private float _nextSceneSyncTry;
+        private float _nextTeleportAllowed;
+        private bool _sceneSynced;
+        private int _sceneSyncMoveCount;
+        private int _teleportCount;
+        public string HostSceneName => _hostSceneName;
+        public string SceneSyncInfo => $"hostScene={_hostSceneName} synced={_sceneSynced} moveCount={_sceneSyncMoveCount} teleports={_teleportCount}";
         public Snapshot LastSnapshot { get; private set; }
         public byte[] LastBaseline { get; private set; }
         public long SnapshotsReceived { get; private set; }
@@ -155,6 +171,7 @@ namespace InariOnline.Game.Coop
 
         public void OnSessionStarted(byte localPlayerId, SessionRules rules)
         {
+            _localPlayerId = localPlayerId;
             CoopRuntime.Rules = rules;
             CoopLog.I($"[NetGame] 客人会话开始：本地 P{localPlayerId}，规则 死亡模式={(rules != null ? rules.DeathMode.ToString() : "?")}");
         }
@@ -186,11 +203,114 @@ namespace InariOnline.Game.Coop
         {
             LastSnapshot = snap;
             SnapshotsReceived++;
+            SyncLocalPlayerFromSnapshot(snap);
         }
 
         public void ApplyBaseline(byte[] baseline)
         {
             LastBaseline = baseline;
+            try
+            {
+                string scene = baseline != null ? Encoding.UTF8.GetString(baseline) : string.Empty;
+                if (!string.IsNullOrEmpty(scene) && scene != _hostSceneName)
+                {
+                    _hostSceneName = scene;
+                    _sceneSynced = false;
+                    CoopLog.I($"[SceneSync] 收到房主当前场景：{_hostSceneName}");
+                    TrySyncScene();
+                }
+            }
+            catch (Exception ex)
+            {
+                CoopLog.W("[SceneSync] 解析基线场景名失败：" + ex.Message);
+            }
+        }
+
+        private static bool TryGetCurrentSceneName(GameManager gm, out string sceneName)
+        {
+            sceneName = string.Empty;
+            try
+            {
+                if (gm != null && gm.DataManager != null && gm.DataManager.OutGameData != null) sceneName = gm.DataManager.OutGameData.CurrentSceneName ?? string.Empty;
+            }
+            catch (Exception) { }
+            return !string.IsNullOrEmpty(sceneName);
+        }
+
+        /// <summary>客人端场景同步：本地场景与房主不一致时，调用游戏原生 MoveScene 切到房主的关卡场景。</summary>
+        public void TrySyncScene()
+        {
+            if (string.IsNullOrEmpty(_hostSceneName)) return;
+            try
+            {
+                var gm = Singleton<GameManager>.Instance;
+                if (gm == null || gm.PlayMode != PlayMode.GameMode) return; // 等客人进入游戏模式后再切场景
+                if (string.IsNullOrEmpty(gm.PlayerStateMachine != null ? gm.PlayerStateMachine.gameObject.name : null)) return;
+                if (Time.unscaledTime < _nextSceneSyncTry) return;
+
+                string localScene = string.Empty;
+                if (TryGetCurrentSceneName(gm, out localScene) && string.Equals(localScene, _hostSceneName, StringComparison.Ordinal))
+                {
+                    if (!_sceneSynced)
+                    {
+                        _sceneSynced = true;
+                        CoopLog.I($"[SceneSync] 客人本地场景已与房主一致：{localScene}");
+                    }
+                    return;
+                }
+
+                _nextSceneSyncTry = Time.unscaledTime + 5f;
+                _sceneSyncMoveCount++;
+                CoopLog.I($"[SceneSync] 客人本地场景 {localScene} 与房主 {_hostSceneName} 不一致，切换场景（第 {_sceneSyncMoveCount} 次）");
+                gm.MoveScene(_hostSceneName, skipTransition: false, isLoad: true);
+            }
+            catch (Exception ex)
+            {
+                CoopLog.W("[SceneSync] 切换场景异常：" + ex.GetType().Name + ": " + ex.Message);
+            }
+        }
+
+        /// <summary>客人本地玩家位置跟随房主世界里的自己（客人克隆体 P{localId} 的权威位置）对齐；偏差较大时传送过去。</summary>
+        private void SyncLocalPlayerFromSnapshot(Snapshot snap)
+        {
+            try
+            {
+                var gm = Singleton<GameManager>.Instance;
+                if (gm == null || gm.PlayMode != PlayMode.GameMode || gm.PlayerStateMachine == null) return;
+                if (string.IsNullOrEmpty(_hostSceneName)) return;
+                string localScene;
+                if (!TryGetCurrentSceneName(gm, out localScene) || !string.Equals(localScene, _hostSceneName, StringComparison.Ordinal))
+                {
+                    TrySyncScene(); // 场景还没对齐：先切场景，不传送
+                    return;
+                }
+                _sceneSynced = true;
+
+                bool found = false;
+                float x = 0f, y = 0f;
+                for (int i = 0; i < snap.Players.Length; i++)
+                {
+                    if (snap.Players[i].PlayerId == _localPlayerId) { x = snap.Players[i].PosX; y = snap.Players[i].PosY; found = true; break; }
+                }
+                if (!found) return;
+                if (Time.unscaledTime < _nextTeleportAllowed) return;
+
+                var machine = gm.PlayerStateMachine;
+                Vector3 cur = machine.transform.position;
+                Vector2 delta = new Vector2(cur.x - x, cur.y - y);
+                float dist = delta.magnitude;
+                float threshold = _teleportCount == 0 ? 0.5f : 3.0f; // 首次对齐立即传送；之后只纠偏大偏差
+                if (dist <= threshold) return;
+
+                _teleportCount++;
+                _nextTeleportAllowed = Time.unscaledTime + 1.5f;
+                CoopLog.I($"[SceneSync] 客人本地角色对齐到房主位置 ({x:0.0},{y:0.0})，原位置 ({cur.x:0.0},{cur.y:0.0})，偏差 {dist:0.00}（第 {_teleportCount} 次）");
+                machine.OnTeleport(new Vector3(x, y, cur.z), false);
+            }
+            catch (Exception ex)
+            {
+                CoopLog.W("[SceneSync] 对齐本地玩家位置异常：" + ex.Message);
+            }
         }
 
         public void OnEvent(GameEventMsg ev)
@@ -240,6 +360,27 @@ namespace InariOnline.Game.Coop
             {
                 LastAutoEnterInfo = "自动进入异常：" + ex.GetType().Name + ": " + ex.Message;
                 CoopLog.E("[NetGame] 客人自动进入游戏失败：" + ex);
+            }
+        }
+
+        /// <summary>召集/前往 BOSS 战：把客人本地角色传送到房主世界里的同一位置。</summary>
+        public bool TeleportLocalPlayerTo(float x, float y)
+        {
+            try
+            {
+                var gm = Singleton<GameManager>.Instance;
+                if (gm == null || gm.PlayerStateMachine == null) return false;
+                var cur = gm.PlayerStateMachine.transform.position;
+                _nextTeleportAllowed = Time.unscaledTime + 1.5f; // 避免随后的快照对齐立刻再次传送
+                gm.PlayerStateMachine.OnTeleport(new Vector3(x, y, cur.z), false);
+                _teleportCount++;
+                CoopLog.I($"[Gather] 客人本地角色传送到 ({x:0.0},{y:0.0})");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                CoopLog.W("[Gather] 客人本地角色传送异常：" + ex.Message);
+                return false;
             }
         }
 

@@ -79,6 +79,9 @@ namespace InariOnline.Core.Net
         public event Action<byte> PlayerReadyChanged;
         public event Action<SessionState> StateChanged;
         public event Action<byte, string> BaselineSent;
+        public event Action<byte> GatherRequested;
+        public event Action<byte, GatherResponseMsg> GatherResponded;
+        public event Action<byte> BossGoRequested;
 
         public HostSession(IPacketTransport transport, IHostGame game, HostOptions options)
         {
@@ -178,6 +181,19 @@ namespace InariOnline.Core.Net
                     {
                         Send(peerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, PingMsg.EncodePong(clientTime, NowMs()));
                     }
+                    break;
+                case MsgId.GatherRequest:
+                    if (_peers.TryGetValue(peerId, out var pg) && pg.Joined) GatherRequested?.Invoke(peerId);
+                    break;
+                case MsgId.GatherResponse:
+                    if (GatherResponseMsg.TryDecode(r, out var gr))
+                    {
+                        if (_peers.TryGetValue(peerId, out var pgr) && pgr.Joined) GatherResponded?.Invoke(peerId, gr);
+                    }
+                    else InvalidPackets++;
+                    break;
+                case MsgId.BossGoRequest:
+                    if (_peers.TryGetValue(peerId, out var pb) && pb.Joined) BossGoRequested?.Invoke(peerId);
                     break;
                 default:
                     UnknownPackets++;
@@ -305,6 +321,18 @@ namespace InariOnline.Core.Net
                 Send(p.PlayerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, startBytes);
                 SendBaseline(p);
             }
+        }
+
+        /// <summary>向指定客人发送一条可靠有序的控制消息（召集/剧情同步等扩展消息用）。</summary>
+        public void SendControl(byte playerId, byte[] data)
+        {
+            if (data != null) Send(playerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, data);
+        }
+
+        public void GetJoinedPlayerIds(List<byte> dst)
+        {
+            dst.Clear();
+            foreach (var p in _peers.Values) if (p.Joined) dst.Add(p.PlayerId);
         }
 
         public void BroadcastEvent(GameEventMsg ev)

@@ -94,6 +94,16 @@
 - **输入链路**：房主 `OnSessionStarted` 为已加入客人 `PlayerCloneService.Spawn` 克隆角色；客人 `CoopClientGame.SampleInput` 用 `InputSampler` 采样本地玩家输入 → `InputFrame` → 房主 `InputBuffer` → `RemoteInputApplier` 注入克隆体。即房主世界里会出现由客人真实操作驱动的角色。
 - **已知限制**：客人端仍运行自己的单机世界（权威门/傀儡表现/世界同步未做）；客人自动进入的是客人本地存档/新档，与房主进度不一定相同；敌人/投射物/机关未同步（M6）；客人端输入预测/纠偏未做。日志新增 `[Session]`、`[NetGame]` 前缀便于两端联调。
 
+## 3.9 场景同步、召集/前往BOSS战、剧情设置（2026-12-29，协议 v2）
+
+- **场景同步**：房主基线改为 `OutGameData.CurrentSceneName`（当前关卡场景名）；客人收到基线后若本地场景不同，在游戏模式下调用 `GameManager.MoveScene(hostScene, false, true)` 切换场景；每次快照用客人在房主世界的克隆体位置对齐客人本地角色（首次偏差 >0.5 单位立即 `OnTeleport`，之后 >3 单位且 1.5 秒冷却才纠偏）。
+- **召集 / 前往BOSS战（房主权威）**：`Core/Rules/GatherRuleEngine`（单元测试覆盖：单召集、15 秒过期、BOSS 战中的玩家不接收/不能接受、目标顺序 0>1>2>3）＋协议消息 `GatherRequest/Invite/Response/Resolved/State`、`BossGoRequest`；`CoopWorldQuery` 通过 `BossBlackboard.IsBossStarted + BossArena.Contains` 计算谁在 BOSS 战中；游戏内 HUD 显示“召集队友 / 召集进行中 Ns / 前往 BOSS 战 / 同意前往 / 拒绝”与提示。
+- **剧情设置（UI/规则/协议已加，游戏过场钩子待接）**：
+  - 个人开关 `Story.SyncStoryWithHost`（默认开）：大厅内可切换；用于“自动跳过房主已看过的剧情，共同推进的新剧情仍展示”。
+  - 房间规则 `Story.CoopCutsceneAllPlayers`（默认关，只取房主设置，写入 `SessionRules` 并随 JoinAccepted/StartSession 下发；协议 v2）：大厅内房主可切换；`CutsceneSyncMsg` 协议已预留。
+  - 本轮只完成了设置/规则/协议与 UI；实际跳过/全员同时播放过场需要接入游戏的 `ScenarioManager/TimelineModulePlayer.Skip()` 流程，尚未接入。
+- 协议版本升级为 **2**（`GameBuildCatalog.ProtocolVersion = 2`、`PluginInfo.ProtocolVersion = 2`）；旧包与新包不能互通。测试总数 **90 通过 / 0 失败**。
+
 ## 4. 尚未实现 / 下一步（按优先级）
 
 1. **E1/E2/E3：双人角色同场与输入接管（最大工作项）**

@@ -74,6 +74,10 @@ namespace InariOnline.Core.Net
         public event Action Joined;
         public event Action<string> JoinRejected;
         public event Action<byte[]> BaselineApplied;
+        public event Action<GatherInviteMsg> GatherInviteReceived;
+        public event Action<GatherResolvedMsg> GatherResolvedReceived;
+        public event Action<GatherStateMsg> GatherStateReceived;
+        public event Action<CutsceneSyncMsg> CutsceneSyncReceived;
 
         public ClientSession(IPacketTransport transport, IClientGame game, ClientOptions options)
         {
@@ -119,6 +123,12 @@ namespace InariOnline.Core.Net
         public void Join()
         {
             if (State == SessionState.Idle || State == SessionState.Joining) SendJoin();
+        }
+
+        /// <summary>向房主发送一条可靠有序的控制消息（召集响应/请求、前往 BOSS 战等）。</summary>
+        public void SendControl(byte[] data)
+        {
+            if (data != null && State != SessionState.Closed) _transport.Send(HostPeerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, data);
         }
 
         public void SetReady(bool ready)
@@ -215,6 +225,18 @@ namespace InariOnline.Core.Net
                     uint nowMs = (uint)(_clock * 1000f);
                     int rtt = unchecked((int)(nowMs - clientTime));
                     if (rtt >= 0 && rtt < 60000) RttMs = rtt;
+                    break;
+                case MsgId.GatherInvite:
+                    if (GatherInviteMsg.TryDecode(r, out var gi)) GatherInviteReceived?.Invoke(gi); else InvalidPackets++;
+                    break;
+                case MsgId.GatherResolved:
+                    if (GatherResolvedMsg.TryDecode(r, out var gr)) GatherResolvedReceived?.Invoke(gr); else InvalidPackets++;
+                    break;
+                case MsgId.GatherState:
+                    if (GatherStateMsg.TryDecode(r, out var gs)) GatherStateReceived?.Invoke(gs); else InvalidPackets++;
+                    break;
+                case MsgId.CutsceneSync:
+                    if (CutsceneSyncMsg.TryDecode(r, out var cs)) CutsceneSyncReceived?.Invoke(cs); else InvalidPackets++;
                     break;
                 default:
                     UnknownPackets++;
