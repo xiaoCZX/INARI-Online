@@ -41,6 +41,13 @@ namespace InariOnline.Steam
             }
         }
 
+        /// <summary>是否已登录并连接到 Steam 服务器（离线模式下为 false；创建/加入大厅前检查）。</summary>
+        public static bool IsLoggedOn()
+        {
+            try { return SteamAPI.IsSteamRunning() && SteamUser.BLoggedOn(); }
+            catch (Exception) { return false; }
+        }
+
         public static ulong LocalSteamId => SteamUser.GetSteamID().m_SteamID;
 
         public static string LocalPersonaName

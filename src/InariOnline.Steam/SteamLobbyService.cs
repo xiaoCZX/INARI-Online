@@ -125,6 +125,8 @@ namespace InariOnline.Steam
         {
             if (Role != LobbyRole.None) throw new InvalidOperationException("already in a lobby");
             if (!SteamGateway.IsReady()) throw new InvalidOperationException("Steam 未就绪");
+            if (!await WaitForSteamLoggedOnAsync(5000).ConfigureAwait(true))
+                throw new InvalidOperationException("无法连接 Steam 服务器：请确认 Steam 已在线（不是离线模式）、网络正常，然后稍后重试");
             maxPlayers = Math.Max(2, Math.Min(4, maxPlayers));
             LastError = string.Empty;
             var tcs = new TaskCompletionSource<ulong>();
@@ -147,8 +149,8 @@ namespace InariOnline.Steam
             if (tcs == null) return;
             if (ioFailure || result.m_eResult != EResult.k_EResultOK || result.m_ulSteamIDLobby == 0)
             {
-                LastError = $"LobbyCreated failed: ioFailure={ioFailure} result={result.m_eResult}";
-                SteamGateway.Log("[Lobby] " + LastError);
+                LastError = MapCreateError(result.m_eResult, ioFailure);
+                SteamGateway.Log($"[Lobby] 创建大厅失败 ioFailure={ioFailure} result={result.m_eResult} -> {LastError}");
                 tcs.TrySetException(new InvalidOperationException(LastError));
                 return;
             }
@@ -190,6 +192,8 @@ namespace InariOnline.Steam
         public async Task<List<LobbySummary>> SearchAsync()
         {
             if (!SteamGateway.IsReady()) throw new InvalidOperationException("Steam 未就绪");
+            if (!await WaitForSteamLoggedOnAsync(3000).ConfigureAwait(true))
+                throw new InvalidOperationException("无法连接 Steam 服务器：请确认 Steam 已在线（不是离线模式），然后稍后重试");
             LastError = string.Empty;
             var tcs = new TaskCompletionSource<List<LobbySummary>>();
             _pendingSearch = tcs;
@@ -366,6 +370,42 @@ namespace InariOnline.Steam
             SteamGateway.Log($"[Lobby] 已加入大厅 lobby={lobby.m_SteamID} host={hostId} nonce={nonce:x16} state={LobbyState} max={MaxPlayers}");
             tcs.TrySetResult(true);
             Changed?.Invoke();
+        }
+
+        private static async Task<bool> WaitForSteamLoggedOnAsync(int timeoutMs)
+        {
+            int waited = 0;
+            while (waited <= timeoutMs)
+            {
+                if (SteamGateway.IsLoggedOn()) return true;
+                await Task.Delay(250).ConfigureAwait(true);
+                waited += 250;
+            }
+            return SteamGateway.IsLoggedOn();
+        }
+
+        private static string MapCreateError(EResult result, bool ioFailure)
+        {
+            if (ioFailure) return "Steam 网络异常，创建房间失败，请稍后重试";
+            switch (result)
+            {
+                case EResult.k_EResultNoConnection:
+                    return "无法连接 Steam 服务器：请确认 Steam 已在线（不是离线模式）且网络正常，然后稍后重试";
+                case EResult.k_EResultTimeout:
+                    return "Steam 服务器响应超时，请稍后重试";
+                case EResult.k_EResultLimitExceeded:
+                case EResult.k_EResultRateLimitExceeded:
+                    return "操作太频繁，请等待几秒后重试";
+                case EResult.k_EResultLoggedInElsewhere:
+                    return "Steam 账号在其他地方登录，请检查 Steam 登录状态";
+                case EResult.k_EResultServiceUnavailable:
+                case EResult.k_EResultBusy:
+                    return "Steam 服务暂时不可用，请稍后重试";
+                case EResult.k_EResultAccessDenied:
+                    return "Steam 拒绝创建房间（请确认账号状态正常、游戏是通过 Steam 启动的）";
+                default:
+                    return $"创建房间失败（Steam 返回 {result}），请稍后重试";
+            }
         }
 
         private static string MapEnterError(EChatRoomEnterResponse resp, bool ioFailure)

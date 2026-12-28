@@ -440,7 +440,30 @@ namespace InariOnline.Mod
                 LeaveLocalSession();
                 LastInviteMessage = string.Empty;
                 Status = "正在创建大厅…";
-                var id = await Lobby.HostAsync(InariOnlinePlugin.Cfg.MaxPlayers.Value, publicLobby: false, allowLateJoin: true);
+                ulong id = 0;
+                Exception lastError = null;
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    try
+                    {
+                        id = await Lobby.HostAsync(InariOnlinePlugin.Cfg.MaxPlayers.Value, publicLobby: false, allowLateJoin: true);
+                        lastError = null;
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        lastError = ex;
+                        if (attempt == 0 && ex.Message != null && ex.Message.Contains("无法连接 Steam 服务器"))
+                        {
+                            Status = "Steam 连接不稳定，2 秒后自动重试……";
+                            InariOnlinePlugin.Log.LogWarning("[Online] 创建大厅 NoConnection，2 秒后自动重试一次");
+                            await Task.Delay(2000);
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                if (lastError != null) throw lastError;
                 try
                 {
                     StartHostTunnel();
