@@ -25,8 +25,11 @@ namespace InariOnline.Mod
         private const float ContentWidth = 852f; // 窗口宽 924 - 边框/内边距
 
         private bool _showOverlay;
-        private bool _showLobbyPanel;
+        private int _f8Mode; // 0=隐藏 1=房间面板 2=留言板
         private bool _showFriendList;
+        private bool _chatInputActive;
+        private string _chatInputText = string.Empty;
+        private bool _chatDisabledGameInput;
         private bool _autoHostTried;
         private bool _autoCloneTried;
         private bool _cloneExperimentActive;
@@ -44,7 +47,7 @@ namespace InariOnline.Mod
         private void Start()
         {
             _showOverlay = false;      // 默认隐藏；F9 打开
-            _showLobbyPanel = false;   // 默认隐藏；F8 或左上角按钮打开
+            _f8Mode = 0;               // F8 循环：隐藏 → 房间面板 → 留言板 → 隐藏
             _theme = PixelTheme.Create();
             InariOnlinePlugin.Log.LogInfo("[UI] " + _theme.Text.Status);
         }
@@ -55,10 +58,11 @@ namespace InariOnline.Mod
             if (kb != null)
             {
                 if (kb.f9Key.wasPressedThisFrame) _showOverlay = !_showOverlay;
-                if (kb.f8Key.wasPressedThisFrame)
+                if (_chatInputActive) HandleChatInputUpdate(kb);
+                else
                 {
-                    _showLobbyPanel = !_showLobbyPanel;
-                    if (!_showLobbyPanel) _showFriendList = false;
+                    if (kb.f8Key.wasPressedThisFrame) CycleF8();
+                    if (kb.tKey.wasPressedThisFrame) OpenChatInput();
                 }
             }
 
@@ -76,6 +80,8 @@ namespace InariOnline.Mod
         private void OnGUI()
         {
             if (_theme == null) _theme = PixelTheme.Create();
+            DrawNameplates();
+            DrawChatBoard();
             DrawLauncherButton();
             DrawGatherHud();
             if (_showOverlay)
@@ -83,7 +89,7 @@ namespace InariOnline.Mod
                 _diagRect = GUI.Window(0x494E4152, _diagRect, DrawDiagnostics, GUIContent.none, _theme.Window);
                 _diagRect.height = Mathf.Clamp(_diagContentHeight + 34f, 200f, Mathf.Max(240f, Screen.height - _diagRect.y - 8f));
             }
-            if (_showLobbyPanel)
+            if (_f8Mode == 1)
             {
                 _lobbyRect = GUI.Window(0x494E4153, _lobbyRect, DrawLobby, GUIContent.none, _theme.Window);
                 _lobbyRect.height = Mathf.Clamp(_lobbyContentHeight + 34f, 200f, Mathf.Max(240f, Screen.height - _lobbyRect.y - 8f));
@@ -101,7 +107,7 @@ namespace InariOnline.Mod
             GUI.color = new Color(1f, 1f, 1f, hover ? 0.82f : 0.52f);
             bool clicked = GUI.Button(rect, GUIContent.none, hover ? t.ButtonHover : t.Button);
             GUI.color = prev;
-            var textCol = _showLobbyPanel ? PixelTheme.ColGold : new Color(PixelTheme.ColText.r, PixelTheme.ColText.g, PixelTheme.ColText.b, 0.92f);
+            var textCol = _f8Mode != 0 ? PixelTheme.ColGold : new Color(PixelTheme.ColText.r, PixelTheme.ColText.g, PixelTheme.ColText.b, 0.92f);
             float w = t.Text.MeasureWidth("联机 F8", BodyScale);
             t.Text.DrawSingle(rect.x + (rect.width - w) * 0.5f, rect.y + (rect.height - t.Text.LineHeight(BodyScale)) * 0.5f + 5f, "联机 F8", BodyScale, textCol, rect.width - 12f);
             if (OnlineRuntime.Role != LobbyRole.None)
@@ -110,10 +116,253 @@ namespace InariOnline.Mod
                 GUI.DrawTexture(new Rect(rect.x + 8f, rect.y + 8f, 8f, 8f), Texture2D.whiteTexture);
                 GUI.color = prev;
             }
-            if (clicked)
+            if (clicked) CycleF8();
+        }
+
+        private void CycleF8()
+        {
+            _f8Mode = (_f8Mode + 1) % 3;
+            if (_f8Mode != 1) _showFriendList = false;
+        }
+
+        private void OnDisable()
+        {
+            if (_chatDisabledGameInput) { _chatDisabledGameInput = false; SetGameInputable(true); }
+        }
+
+        private void SetGameInputable(bool value)
+        {
+            try
             {
-                _showLobbyPanel = !_showLobbyPanel;
-                if (!_showLobbyPanel) _showFriendList = false;
+                var gm = Singleton<GameManager>.Instance;
+                if (gm != null && gm.PlayerStateMachine != null && gm.PlayerStateMachine.InputController != null)
+                    gm.PlayerStateMachine.InputController.SetInputable(value);
+            }
+            catch (Exception) { }
+        }
+
+        private void OpenChatInput()
+        {
+            _chatInputActive = true;
+            _chatInputText = string.Empty;
+            _f8Mode = 2;
+            if (!_chatDisabledGameInput) { _chatDisabledGameInput = true; SetGameInputable(false); }
+            if (Keyboard.current != null) Keyboard.current.onTextInput += OnChatTextInput;
+        }
+
+        private void CloseChatInput(bool restoreInput = true)
+        {
+            _chatInputActive = false;
+            if (Keyboard.current != null) Keyboard.current.onTextInput -= OnChatTextInput;
+            if (_chatDisabledGameInput && restoreInput) { _chatDisabledGameInput = false; SetGameInputable(true); }
+        }
+
+        // 通过 Unity Input System 的文本输入事件接收字符（比 IMGUI KeyDown 更可靠，中文输入法提交的字符也能收到）
+        private void OnChatTextInput(char c)
+        {
+            if (!_chatInputActive) return;
+            if (c < 32 || c == 127) return;
+            if (_chatInputText.Length >= 60) return;
+            _chatInputText += c;
+        }
+
+        private void HandleChatInputUpdate(Keyboard kb)
+        {
+            if (kb == null) return;
+            if (kb.backspaceKey.wasPressedThisFrame && _chatInputText.Length > 0)
+                _chatInputText = _chatInputText.Substring(0, _chatInputText.Length - 1);
+            if (kb.enterKey.wasPressedThisFrame || kb.numpadEnterKey.wasPressedThisFrame)
+            {
+                SendChatInput();
+                return;
+            }
+            if (kb.escapeKey.wasPressedThisFrame)
+            {
+                _chatInputText = string.Empty;
+                CloseChatInput();
+            }
+        }
+
+        private void SendChatInput()
+        {
+            string text = _chatInputText;
+            _chatInputText = string.Empty;
+            CloseChatInput();
+            if (!string.IsNullOrWhiteSpace(text)) OnlineRuntime.SendChatFromUi(text);
+            _f8Mode = 2; // 发送后停留在留言板查看历史
+        }
+
+        private static Color PlayerColor(byte id)
+        {
+            switch (id)
+            {
+                case 0: return new Color32(0xF2, 0xC1, 0x4E, 0xFF); // 房主：琥珀金
+                case 1: return new Color32(0x5F, 0xD3, 0xC4, 0xFF); // 1 号客人：青绿
+                case 2: return new Color32(0xFF, 0x7A, 0xA2, 0xFF); // 2 号客人：樱粉
+                case 3: return new Color32(0x9B, 0xE5, 0x64, 0xFF); // 3 号客人：嫩绿
+                default: return PixelTheme.ColMuted;
+            }
+        }
+
+        private static string PlayerHex(byte id) => ColorUtility.ToHtmlStringRGB(PlayerColor(id));
+
+        // ------------------------------------------------------------------ 留言板（无边框/无背景；T 输入）
+
+        private void HandleChatKeyEvents()
+        {
+            var e = Event.current;
+            if (e == null || e.type != EventType.KeyDown) return;
+            if (e.keyCode == KeyCode.Backspace)
+            {
+                if (_chatInputText.Length > 0) _chatInputText = _chatInputText.Substring(0, _chatInputText.Length - 1);
+                e.Use();
+                return;
+            }
+            if (e.keyCode == KeyCode.Return || e.keyCode == KeyCode.KeypadEnter)
+            {
+                SendChatInput();
+                e.Use();
+                return;
+            }
+            if (e.keyCode == KeyCode.Escape)
+            {
+                _chatInputText = string.Empty;
+                CloseChatInput();
+                e.Use();
+                return;
+            }
+            char c = e.character;
+            if (c >= 32 && c != 127 && c != '\n' && c != '\r' && c != '\t' && !e.control && !e.alt && !e.command)
+            {
+                if (_chatInputText.Length < 60) _chatInputText += c;
+                e.Use();
+            }
+        }
+
+        private void DrawChatBoard()
+        {
+            if (_f8Mode != 2 && !_chatInputActive) return;
+            var t = _theme;
+            float x = 18f;
+            float width = Mathf.Min(820f, Screen.width * 0.55f);
+            float top = 86f;
+            float bottom = Screen.height - 190f;
+            float availH = Mathf.Max(80f, bottom - top);
+            var entries = OnlineRuntime.GetChatEntries(); // 60 秒留存、最多 20 条，旧→新
+
+            var blocks = new List<KeyValuePair<string, float>>();
+            float total = 0f;
+            for (int i = entries.Count - 1; i >= 0; i--)
+            {
+                var e = entries[i];
+                string name = e.IsSystem ? "系统" : e.SenderName;
+                string hex = e.IsSystem ? Hex(PixelTheme.ColMuted) : PlayerHex(e.Sender.Value);
+                string formatted = $"<color=#{hex}>{name}</color> {e.Text}";
+                float h = t.Text.MeasureHeight(formatted, BodyScale, width - 20f) + 4f;
+                if (blocks.Count > 0 && total + h > availH) break; // 放不下时保留最新消息
+                blocks.Add(new KeyValuePair<string, float>(formatted, h));
+                total += h;
+            }
+            Color prev = GUI.color;
+            float cy = bottom - total;
+            for (int i = blocks.Count - 1; i >= 0; i--)
+            {
+                var b = blocks[i];
+                // 白色竖杠放在整条消息前面
+                GUI.color = new Color(1f, 1f, 1f, 0.95f);
+                GUI.DrawTexture(new Rect(x, cy + 3f, 4f, Mathf.Max(8f, b.Value - 8f)), Texture2D.whiteTexture);
+                GUI.color = prev;
+                t.Text.DrawWrapped(x + 14f, cy, b.Key, BodyScale, width - 20f, PixelTheme.ColText);
+                cy += b.Value;
+            }
+
+            if (_chatInputActive)
+            {
+                float iy = bottom + 8f;
+                GUI.Box(new Rect(x, iy, width, 58f), GUIContent.none, t.Box);
+                string caret = ((int)(Time.unscaledTime * 2f) % 2 == 0) ? "|" : " ";
+                t.Text.DrawSingle(x + 14f, iy + 13f, "说：" + _chatInputText + caret, BodyScale, PixelTheme.ColText, width - 28f);
+                t.Text.DrawSingle(x + 14f, iy + 66f, "Enter 发送 · Esc 取消 · 输入中已暂停角色操作", BodyScale, PixelTheme.ColMuted, width - 28f);
+            }
+        }
+
+        // ------------------------------------------------------------------ 角色头顶名牌 / 信号 / 10 秒消息气泡
+
+        private void DrawNameplates()
+        {
+            var role = OnlineRuntime.Role;
+            if (role == LobbyRole.None) return;
+            try
+            {
+                var gm = Singleton<GameManager>.Instance;
+                if (gm == null) return;
+                Camera cam = gm.MainCamera != null ? gm.MainCamera : Camera.main;
+                if (cam == null) return;
+                if (role == LobbyRole.Host)
+                {
+                    if (gm.PlayerStateMachine != null) DrawNameplateFor(cam, 0, gm.PlayerStateMachine.transform);
+                    for (byte id = 1; id < 4; id++)
+                    {
+                        var h = PlayerCloneService.Find(id);
+                        if (h != null && h.Machine != null) DrawNameplateFor(cam, id, h.Machine.transform);
+                    }
+                }
+                else if (role == LobbyRole.Guest)
+                {
+                    byte self = OnlineRuntime.LocalPlayerIdValue;
+                    if (self < 4 && gm.PlayerStateMachine != null) DrawNameplateFor(cam, self, gm.PlayerStateMachine.transform);
+                }
+            }
+            catch (Exception) { }
+        }
+
+        private void DrawNameplateFor(Camera cam, byte playerId, Transform target)
+        {
+            if (target == null) return;
+            var t = _theme;
+            Vector3 world = target.position + Vector3.up * 1.55f;
+            Vector3 sp = cam.WorldToScreenPoint(world);
+            if (sp.z <= 0f) return;
+            float sx = sp.x;
+            float sy = Screen.height - sp.y;
+            string name = OnlineRuntime.GetPlayerDisplayName(playerId);
+            Color col = PlayerColor(playerId);
+            float nameW = t.Text.MeasureWidth(name, BodyScale);
+            const float gap = 8f, barsW = 26f, panelH = 38f;
+            float totalW = nameW + gap + barsW;
+            float bx = sx - totalW * 0.5f;
+            float by = sy - panelH;
+
+            var prev = GUI.color;
+            GUI.color = new Color(0.08f, 0.07f, 0.11f, 0.45f); // 半透明灰色底纹
+            GUI.DrawTexture(new Rect(bx - 6f, by - 2f, totalW + 12f, panelH + 4f), Texture2D.whiteTexture);
+            GUI.color = prev;
+            t.Text.DrawSingle(bx, by, name, BodyScale, col, nameW + 4f);
+
+            int bars = Mathf.Clamp(OnlineRuntime.GetSignalBars(playerId), 0, 4);
+            float barsX = bx + nameW + gap;
+            float baseY = by + panelH + 1f;
+            for (int i = 0; i < 4; i++)
+            {
+                float bh = 6f + i * 4f;
+                GUI.color = i < bars ? new Color(0.95f, 0.92f, 0.86f, 1f) : new Color(0.55f, 0.53f, 0.62f, 0.40f);
+                GUI.DrawTexture(new Rect(barsX + i * 7f, baseY - bh, 5f, bh), Texture2D.whiteTexture);
+            }
+            GUI.color = prev;
+
+            if (OnlineRuntime.TryGetPlayerBubble(playerId, out var text, out _))
+            {
+                float maxW = 340f;
+                float th = t.Text.MeasureHeight(text, BodyScale, maxW);
+                float textW = Mathf.Min(maxW, t.Text.MeasureWidth(text, BodyScale));
+                float bw = textW + 16f;
+                float bh = th + 12f;
+                float bxx = sx - bw * 0.5f;
+                float byy = by - 8f - bh;
+                GUI.color = new Color(0.08f, 0.07f, 0.11f, 0.55f);
+                GUI.DrawTexture(new Rect(bxx, byy, bw, bh), Texture2D.whiteTexture);
+                GUI.color = prev;
+                t.Text.DrawWrapped(bxx + 8f, byy + 6f, text, BodyScale, maxW, col); // 消息文字用该玩家颜色
             }
         }
 

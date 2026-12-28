@@ -82,6 +82,7 @@ namespace InariOnline.Core.Net
         public event Action<byte> GatherRequested;
         public event Action<byte, GatherResponseMsg> GatherResponded;
         public event Action<byte> BossGoRequested;
+        public event Action<byte, ChatSendMsg> ChatSendRequested;
 
         public HostSession(IPacketTransport transport, IHostGame game, HostOptions options)
         {
@@ -194,6 +195,13 @@ namespace InariOnline.Core.Net
                     break;
                 case MsgId.BossGoRequest:
                     if (_peers.TryGetValue(peerId, out var pb) && pb.Joined) BossGoRequested?.Invoke(peerId);
+                    break;
+                case MsgId.ChatSend:
+                    if (ChatSendMsg.TryDecode(r, out var chat))
+                    {
+                        if (_peers.TryGetValue(peerId, out var pc) && pc.Joined) ChatSendRequested?.Invoke(peerId, chat);
+                    }
+                    else InvalidPackets++;
                     break;
                 default:
                     UnknownPackets++;

@@ -158,6 +158,7 @@ namespace InariOnline.Game.Coop
         private bool _sceneSynced;
         private int _sceneSyncMoveCount;
         private int _teleportCount;
+        private string _lastRequestedHostScene = string.Empty;
         public string HostSceneName => _hostSceneName;
         public string SceneSyncInfo => $"hostScene={_hostSceneName} synced={_sceneSynced} moveCount={_sceneSyncMoveCount} teleports={_teleportCount}";
         public Snapshot LastSnapshot { get; private set; }
@@ -214,6 +215,7 @@ namespace InariOnline.Game.Coop
                 string scene = baseline != null ? Encoding.UTF8.GetString(baseline) : string.Empty;
                 if (!string.IsNullOrEmpty(scene) && scene != _hostSceneName)
                 {
+                    if (_hostSceneName != scene) { _lastRequestedHostScene = string.Empty; _sceneSyncMoveCount = 0; }
                     _hostSceneName = scene;
                     _sceneSynced = false;
                     CoopLog.I($"[SceneSync] 收到房主当前场景：{_hostSceneName}");
@@ -237,6 +239,16 @@ namespace InariOnline.Game.Coop
             return !string.IsNullOrEmpty(sceneName);
         }
 
+        private bool IsHostSceneLoaded()
+        {
+            try
+            {
+                var sc = SceneManager.GetSceneByName(_hostSceneName);
+                return sc.IsValid() && sc.isLoaded;
+            }
+            catch (Exception) { return false; }
+        }
+
         /// <summary>客人端场景同步：本地场景与房主不一致时，调用游戏原生 MoveScene 切到房主的关卡场景。</summary>
         public void TrySyncScene()
         {
@@ -248,20 +260,29 @@ namespace InariOnline.Game.Coop
                 if (string.IsNullOrEmpty(gm.PlayerStateMachine != null ? gm.PlayerStateMachine.gameObject.name : null)) return;
                 if (Time.unscaledTime < _nextSceneSyncTry) return;
 
-                string localScene = string.Empty;
-                if (TryGetCurrentSceneName(gm, out localScene) && string.Equals(localScene, _hostSceneName, StringComparison.Ordinal))
+                if (IsHostSceneLoaded())
                 {
-                    if (!_sceneSynced)
+                    _sceneSyncMoveCount = 0;
+                    if (_lastRequestedHostScene != _hostSceneName)
                     {
-                        _sceneSynced = true;
-                        CoopLog.I($"[SceneSync] 客人本地场景已与房主一致：{localScene}");
+                        _lastRequestedHostScene = _hostSceneName;
+                        CoopLog.I($"[SceneSync] 客人本地已处于房主场景 {_hostSceneName}");
                     }
+                    if (!_sceneSynced) _sceneSynced = true;
                     return;
                 }
 
-                _nextSceneSyncTry = Time.unscaledTime + 5f;
+                // 同一个房主场景只主动切换一次：旧实现用 OutGameData.CurrentSceneName 比较，客人该字段为空导致每 5 秒重复 MoveScene，
+                // 每切一次就会重播一次进入场景的剧情动画。这里改为“每个房主场景只发一次 MoveScene，等场景加载完成”。
+                if (string.Equals(_lastRequestedHostScene, _hostSceneName, StringComparison.Ordinal))
+                {
+                    return; // 已请求切换，等待场景加载完成
+                }
+
+                _lastRequestedHostScene = _hostSceneName;
                 _sceneSyncMoveCount++;
-                CoopLog.I($"[SceneSync] 客人本地场景 {localScene} 与房主 {_hostSceneName} 不一致，切换场景（第 {_sceneSyncMoveCount} 次）");
+                _nextSceneSyncTry = Time.unscaledTime + 5f;
+                CoopLog.I($"[SceneSync] 客人本地场景与房主 {_hostSceneName} 不一致，切换场景（仅切换一次，等待加载）");
                 gm.MoveScene(_hostSceneName, skipTransition: false, isLoad: true);
             }
             catch (Exception ex)
@@ -279,7 +300,8 @@ namespace InariOnline.Game.Coop
                 if (gm == null || gm.PlayMode != PlayMode.GameMode || gm.PlayerStateMachine == null) return;
                 if (string.IsNullOrEmpty(_hostSceneName)) return;
                 string localScene;
-                if (!TryGetCurrentSceneName(gm, out localScene) || !string.Equals(localScene, _hostSceneName, StringComparison.Ordinal))
+                bool sceneReady = IsHostSceneLoaded() || (TryGetCurrentSceneName(gm, out localScene) && string.Equals(localScene, _hostSceneName, StringComparison.Ordinal));
+                if (!sceneReady)
                 {
                     TrySyncScene(); // 场景还没对齐：先切场景，不传送
                     return;

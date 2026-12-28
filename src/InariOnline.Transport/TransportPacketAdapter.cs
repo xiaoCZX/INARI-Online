@@ -87,6 +87,13 @@ namespace InariOnline.Transport
             }
         }
 
+        public bool TryGetRoundTripTime(byte peerId, out int rttMs)
+        {
+            if (_peerByPlayer.TryGetValue(peerId, out var peer)) { rttMs = peer.RoundTripTime; return true; }
+            rttMs = 0;
+            return false;
+        }
+
         public void Send(byte peerId, PacketChannel channel, PacketDelivery delivery, byte[] data)
         {
             if (data == null) return;

@@ -182,3 +182,42 @@ namespace InariOnline.Tests
         }
     }
 }
+
+namespace InariOnline.Tests
+{
+    public class ChatLogTests
+    {
+        [Fact]
+        public void Messages_Expire_After_60_Seconds_And_Keep_Latest_20()
+        {
+            var log = new InariOnline.Core.Rules.ChatLog();
+            log.AddSystem("系统消息", 0f);
+            log.AddPlayer(new InariOnline.Core.Rules.PlayerId(1), "好友A", "你好", 10f);
+            Assert.Equal(2, log.GetVisible(10f).Count);
+            Assert.Equal(2, log.GetVisible(60f).Count);     // 恰好 60s 时两条都还在
+            Assert.Empty(log.GetVisible(70.001f));          // 超过 60s 的消息被清理
+
+            for (int i = 1; i <= 30; i++) log.AddPlayer(new InariOnline.Core.Rules.PlayerId(2), "好友B", "msg" + i, 100f + i * 0.1f);
+            var visible = log.GetVisible(104f);
+            Assert.Equal(20, visible.Count);
+            Assert.Equal("msg11", visible[0].Text);        // 只保留最新 20 条
+            Assert.Equal("msg30", visible[19].Text);
+        }
+
+        [Fact]
+        public void Chat_Messages_RoundTrip_And_Reject_Overlong_Or_Truncated()
+        {
+            var send = new InariOnline.Core.Protocol.ChatSendMsg { Text = "大家好，这是留言" }.Encode();
+            Assert.True(InariOnline.Core.Protocol.ChatSendMsg.TryDecode(new InariOnline.Core.Protocol.PacketReader(send, 1, send.Length - 1), out var s));
+            Assert.Equal("大家好，这是留言", s.Text);
+            var b = new InariOnline.Core.Protocol.ChatBroadcastMsg { Sender = InariOnline.Core.Protocol.ChatLimits.SystemSender, Text = "好友A 加入了房间" }.Encode();
+            Assert.True(InariOnline.Core.Protocol.ChatBroadcastMsg.TryDecode(new InariOnline.Core.Protocol.PacketReader(b, 1, b.Length - 1), out var bc));
+            Assert.Equal((byte)255, bc.Sender);
+            Assert.Equal("好友A 加入了房间", bc.Text);
+            for (int len = 0; len < b.Length - 1; len++)
+                Assert.False(InariOnline.Core.Protocol.ChatBroadcastMsg.TryDecode(new InariOnline.Core.Protocol.PacketReader(b, 1, len), out _));
+            // 超长（>180 字节）编码被拒绝
+            Assert.Throws<System.ArgumentException>(() => new InariOnline.Core.Protocol.ChatSendMsg { Text = new string('字', 100) }.Encode());
+        }
+    }
+}

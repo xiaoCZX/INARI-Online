@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Text;
 using System.Net;
 using System.Security.Cryptography;
 using System.Threading.Tasks;
@@ -134,6 +135,12 @@ namespace InariOnline.Mod
         public static float GatherNoticeUntil => _gatherNoticeUntil;
         public static float ActiveGatherRemaining => _gather.ActiveInvite != null ? _gather.ActiveInvite.Remaining(Time.unscaledTime) : 0f;
         public static byte ActiveGatherSummoner => _gather.ActiveInvite != null ? _gather.ActiveInvite.Summoner.Value : (byte)255;
+        // ---- 留言板 / 头顶气泡 / 信号 ----
+        private static readonly ChatLog _chat = new ChatLog();
+        private static readonly string[] _bubbleText = new string[4];
+        private static readonly float[] _bubbleUntil = new float[4];
+        public static byte LocalPlayerIdValue => Role == LobbyRole.Host ? (byte)0 : (_clientSession != null ? _clientSession.LocalPlayerId : (byte)255);
+
         public static bool RoomCoopCutscene => Role == LobbyRole.Host
             ? InariOnlinePlugin.Cfg.CoopCutsceneAllPlayers.Value
             : (_clientSession != null && _clientSession.Rules != null && _clientSession.Rules.CoopCutsceneAllPlayers);
@@ -301,6 +308,119 @@ namespace InariOnline.Mod
             {
                 return false;
             }
+        }
+
+        private static void ResetChatState()
+        {
+            _chat.Clear();
+            for (int i = 0; i < 4; i++) { _bubbleText[i] = null; _bubbleUntil[i] = 0f; }
+        }
+
+        public static List<ChatEntry> GetChatEntries()
+        {
+            return _chat.GetVisible(Time.unscaledTime);
+        }
+
+        public static void AddLocalSystemChat(string text)
+        {
+            if (!string.IsNullOrEmpty(text)) _chat.AddSystem(text, Time.unscaledTime);
+        }
+
+        private static void AddPlayerChatToLog(byte sender, string text)
+        {
+            if (sender > 3 || string.IsNullOrEmpty(text)) return;
+            _chat.AddPlayer(new PlayerId(sender), GetPlayerDisplayName(sender), text, Time.unscaledTime);
+            _bubbleText[sender] = text;
+            _bubbleUntil[sender] = Time.unscaledTime + 10f; // 玩家消息在头顶显示 10 秒
+        }
+
+        /// <summary>房主把一条玩家留言写入本地记录并广播给所有客人（包括发送者自己，客人以广播为准，避免重复）。</summary>
+        private static void HostAcceptChat(byte sender, string rawText)
+        {
+            if (_hostSession == null || _hostSession.State == SessionState.Closed) return;
+            string text = TruncateUtf8((rawText ?? string.Empty).Trim(), ChatLimits.MaxTextBytes);
+            if (text.Length == 0) return;
+            AddPlayerChatToLog(sender, text);
+            var bytes = new ChatBroadcastMsg { Sender = sender, Text = text }.Encode();
+            _hostSession.GetJoinedPlayerIds(_joinedScratch);
+            foreach (var id in _joinedScratch) _hostSession.SendControl(id, bytes);
+        }
+
+        private static void HostBroadcastSystemChat(string text)
+        {
+            AddLocalSystemChat(text);
+            if (_hostSession == null) return;
+            var bytes = new ChatBroadcastMsg { Sender = ChatLimits.SystemSender, Text = text }.Encode();
+            _hostSession.GetJoinedPlayerIds(_joinedScratch);
+            foreach (var id in _joinedScratch) _hostSession.SendControl(id, bytes);
+        }
+
+        private static string TruncateUtf8(string text, int maxBytes)
+        {
+            if (string.IsNullOrEmpty(text)) return string.Empty;
+            if (Encoding.UTF8.GetByteCount(text) <= maxBytes) return text;
+            var sb = new StringBuilder();
+            int used = 0;
+            for (int i = 0; i < text.Length; i++)
+            {
+                string ch = char.IsHighSurrogate(text[i]) && i + 1 < text.Length ? text.Substring(i, 2) : text[i].ToString();
+                int b = Encoding.UTF8.GetByteCount(ch);
+                if (used + b > maxBytes) break;
+                sb.Append(ch);
+                used += b;
+                if (ch.Length == 2) i++;
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>界面发送留言：房主直接广播；客人发给房主，由房主统一写记录并广播回来。</summary>
+        public static void SendChatFromUi(string rawText)
+        {
+            string text = TruncateUtf8((rawText ?? string.Empty).Trim(), ChatLimits.MaxTextBytes);
+            if (text.Length == 0) return;
+            if (Role == LobbyRole.Host) HostAcceptChat(0, text);
+            else if (Role == LobbyRole.Guest && _clientSession != null)
+            {
+                if (_clientSession.State == SessionState.Closed) return;
+                _clientSession.SendControl(new ChatSendMsg { Text = text }.Encode());
+            }
+        }
+
+        public static bool TryGetPlayerBubble(byte playerId, out string text, out float remainingSeconds)
+        {
+            text = null;
+            remainingSeconds = 0f;
+            if (playerId > 3) return false;
+            float rem = _bubbleUntil[playerId] - Time.unscaledTime;
+            if (rem <= 0f || string.IsNullOrEmpty(_bubbleText[playerId])) return false;
+            text = _bubbleText[playerId];
+            remainingSeconds = rem;
+            return true;
+        }
+
+        /// <summary>四格信号：房主本机 4 格；客人克隆体按 LNL RTT；客人本机按 ClientSession RTT。60ms 内 4 格，120ms 3 格，220ms 2 格，更高 1 格。</summary>
+        public static int GetSignalBars(byte playerId)
+        {
+            if (Role == LobbyRole.Host)
+            {
+                if (playerId == 0) return 4;
+                if (_hostAdapter != null && _hostAdapter.TryGetRoundTripTime(playerId, out var rtt)) return BarsForRtt(rtt);
+                return 3;
+            }
+            if (Role == LobbyRole.Guest && _clientSession != null)
+            {
+                int rtt = _clientSession.RttMs;
+                return BarsForRtt(rtt <= 0 ? 90 : rtt);
+            }
+            return 4;
+        }
+
+        private static int BarsForRtt(int rttMs)
+        {
+            if (rttMs <= 60) return 4;
+            if (rttMs <= 120) return 3;
+            if (rttMs <= 220) return 2;
+            return 1;
         }
 
         private static void SetGatherNotice(string message, float seconds = 6f)
@@ -880,24 +1000,29 @@ namespace InariOnline.Mod
             {
                 Status = $"好友已连接（{_hostSession.JoinedPlayerCount + 1}/{Lobby.MaxPlayers}）";
                 InariOnlinePlugin.Log.LogInfo($"[Session] 客人 P{pid} 已加入会话（状态 {_hostSession.State}）");
+                HostBroadcastSystemChat($"{GetPlayerDisplayName(pid)} 加入了房间");
                 if (_hostBeginLoadPending && _hostSession.State == SessionState.Lobby && IsGameMode(out var sc)) TryBeginHostLoad(sc);
             };
             _hostSession.PlayerLeft += (pid, reason) =>
             {
                 InariOnlinePlugin.Log.LogInfo($"[Session] 客人 P{pid} 离开会话：{reason}（状态 {_hostSession.State}）");
+                HostBroadcastSystemChat($"{GetPlayerDisplayName(pid)} 离开了房间");
                 Status = _hostSession.JoinedPlayerCount > 0 ? $"房间内还有 {_hostSession.JoinedPlayerCount} 位好友" : "等待好友加入……";
             };
             _hostSession.StateChanged += st =>
             {
                 InariOnlinePlugin.Log.LogInfo($"[Session] 房主会话状态 -> {st}");
-                if (st == SessionState.Loading) Status = "游戏已开始，等待好友进入游戏……";
-                else if (st == SessionState.InGame) Status = "游戏进行中：好友角色已进入你的世界（输入同步）";
+                if (st == SessionState.Loading) { Status = "游戏已开始，等待好友进入游戏……"; HostBroadcastSystemChat("房主开始了游戏"); }
+                else if (st == SessionState.InGame) { Status = "游戏进行中：好友角色已进入你的世界（输入同步）"; HostBroadcastSystemChat("全员已进入游戏，合作开始！"); }
             };
             _hostSession.BaselineSent += (pid, id) => InariOnlinePlugin.Log.LogInfo($"[Session] 已向 P{pid} 下发基线 #{id}");
             _hostSession.GatherRequested += pid => HostHandleGatherRequest(pid);
             _hostSession.GatherResponded += (pid, msg) => HostHandleGatherResponse(pid, msg);
             _hostSession.BossGoRequested += pid => HostHandleBossGo(pid);
+            _hostSession.ChatSendRequested += (pid, msg) => HostAcceptChat(pid, msg != null ? msg.Text : string.Empty);
             ResetGatherState();
+            ResetChatState();
+            AddLocalSystemChat("房间已创建，等待好友加入");
 
             TunnelReady = false;
             TunnelInfo = $"HostPump 监听中 · LNL 回环端口 {_hostTransport.LocalPort}";
@@ -923,6 +1048,7 @@ namespace InariOnline.Mod
             _hostPeers.Add(peer);
             bool mapped = _hostPump.TryGetPlayerId(new IPEndPoint(peer.Address, peer.Port), out var player);
             InariOnlinePlugin.Log.LogInfo($"[Tunnel] LiteNetLib 客人已连接：peerPort={peer.Port} player={(mapped ? "P" + player.Value : "?")}");
+            if (mapped) HostBroadcastSystemChat($"{GetPlayerDisplayName(player.Value)} 已连接");
             TunnelReady = true;
             Status = $"隧道已建立：{_hostPeers.Count + 1} 人在线";
             TunnelInfo = $"在线玩家 {_hostPeers.Count + 1} · 房主 LNL 端口 {_hostTransport.LocalPort}";
@@ -989,6 +1115,7 @@ namespace InariOnline.Mod
             _clientGame.OnBeginLoadCallback = scene =>
             {
                 Status = "房主已开始游戏，正在自动进入游戏……";
+                AddLocalSystemChat("房主开始了游戏，正在自动进入游戏……");
                 InariOnlinePlugin.Log.LogInfo($"[Session] 收到 BeginLoad（场景 {scene}），客人自动进入游戏");
             };
             _clientGame.OnSessionEndedCallback = msg =>
@@ -1005,15 +1132,22 @@ namespace InariOnline.Mod
             _clientSession.Joined += () =>
             {
                 InariOnlinePlugin.Log.LogInfo($"[Session] 已加入会话，本地玩家 P{_clientSession.LocalPlayerId}，自动标记准备");
+                AddLocalSystemChat("已加入房间");
                 _clientSession.SetReady(true);
                 if (!TunnelReady) Status = "已加入房间，等待与房主建立连接……";
             };
             _clientSession.StateChanged += st =>
             {
                 InariOnlinePlugin.Log.LogInfo($"[Session] 客人会话状态 -> {st}");
-                if (st == SessionState.InGame) Status = "已进入游戏：你的操作正在同步给房主";
+                if (st == SessionState.InGame) { Status = "已进入游戏：你的操作正在同步给房主"; AddLocalSystemChat("已进入游戏，你的操作正在同步给房主"); }
             };
             _clientSession.BaselineApplied += bytes => InariOnlinePlugin.Log.LogInfo($"[Session] 客人收到基线 {bytes.Length} 字节");
+            _clientSession.ChatBroadcastReceived += msg =>
+            {
+                if (msg == null) return;
+                if (msg.Sender == ChatLimits.SystemSender) AddLocalSystemChat(msg.Text);
+                else AddPlayerChatToLog(msg.Sender, msg.Text);
+            };
             _clientSession.GatherInviteReceived += msg =>
             {
                 PendingInvite = msg;
@@ -1038,6 +1172,7 @@ namespace InariOnline.Mod
                 }
             };
             ResetGatherState();
+            ResetChatState();
 
             CoopRuntime.ResetSession();
             CoopRuntime.Role = CoopNetRole.Guest;
@@ -1107,6 +1242,7 @@ namespace InariOnline.Mod
 
         private static void LeaveLocalSession()
         {
+            ResetChatState();
             DisposeHostTunnel();
             DisposeClientTunnel();
             CoopRuntime.ResetSession();

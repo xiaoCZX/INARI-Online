@@ -51,6 +51,8 @@ namespace InariOnline.Core.Protocol
         GatherState = 0x64,
         BossGoRequest = 0x65,
         CutsceneSync = 0x66,
+        ChatSend = 0x67,
+        ChatBroadcast = 0x68,
         RejoinRequest = 0x50,
         RejoinAccepted = 0x51,
         RejoinRejected = 0x52
