@@ -110,12 +110,25 @@ namespace InariOnline.Mod
             public string Name;
             public string Status;
             public bool PlayingThisGame;
+            public bool OnlineLike;
         }
 
         public static string LastInviteMessage { get; private set; } = string.Empty;
         private static ulong? _pendingLaunchLobbyId;
 
-        /// <summary>Steam 好友列表（供无覆盖层时的 UI 内邀请）；正在玩本游戏/在线的好友排前面。</summary>
+        private static Callback<PersonaStateChange_t> _personaCallback;
+        private static int _personaChanges;
+
+        private static void OnPersonaStateChanged(PersonaStateChange_t data)
+        {
+            _personaChanges++;
+        }
+
+        /// <summary>
+        /// Steam 好友列表（供无覆盖层时的 UI 内邀请；正在玩本游戏/在线的好友排前面）。
+        /// 注意：Steam 的本地好友状态缓存可能是空的（游戏本身不请求好友信息），直接读 GetFriendPersonaState 会把在线好友误报为离线；
+        /// 这里先对每个好友调用 RequestUserInformation/RequestFriendRichPresence，状态未返回前显示“获取状态中…”，并由 PersonaStateChange 回调刷新。
+        /// </summary>
         public static List<FriendEntry> GetFriendsForInvite()
         {
             var list = new List<FriendEntry>();
@@ -127,6 +140,9 @@ namespace InariOnline.Mod
                 {
                     var id = SteamFriends.GetFriendByIndex(i, EFriendFlags.k_EFriendFlagImmediate);
                     if (!id.IsValid()) continue;
+                    bool infoAvailable = true;
+                    try { infoAvailable = SteamFriends.RequestUserInformation(id, false); } catch (Exception) { }
+                    try { SteamFriends.RequestFriendRichPresence(id); } catch (Exception) { }
                     string name = SteamFriends.GetFriendPersonaName(id);
                     var state = SteamFriends.GetFriendPersonaState(id);
                     bool playing = false;
@@ -135,16 +151,33 @@ namespace InariOnline.Mod
                         uint app = info.m_gameID.AppID().m_AppId;
                         playing = app == 5573140u || app == 3910680u;
                     }
-                    string status = playing ? "正在玩 INARI" : (state == EPersonaState.k_EPersonaStateOffline || state == EPersonaState.k_EPersonaStateInvisible ? "离线"
-                        : state == EPersonaState.k_EPersonaStateOnline ? "在线" : state == EPersonaState.k_EPersonaStateBusy ? "忙碌" : state == EPersonaState.k_EPersonaStateAway ? "离开" : state == EPersonaState.k_EPersonaStateSnooze ? "打盹" : "在线");
-                    list.Add(new FriendEntry { SteamId = id.m_SteamID, Name = string.IsNullOrEmpty(name) ? id.m_SteamID.ToString() : name, Status = status, PlayingThisGame = playing });
+                    string status;
+                    bool onlineLike;
+                    if (playing) { status = "正在玩 INARI"; onlineLike = true; }
+                    else if (!infoAvailable && (state == EPersonaState.k_EPersonaStateOffline || state == EPersonaState.k_EPersonaStateInvisible))
+                    {
+                        status = "获取状态中…"; onlineLike = true; // 状态尚未从 Steam 返回，不误报离线
+                    }
+                    else
+                    {
+                        switch (state)
+                        {
+                            case EPersonaState.k_EPersonaStateOnline: status = "在线"; onlineLike = true; break;
+                            case EPersonaState.k_EPersonaStateLookingToPlay: status = "在线（想玩游戏）"; onlineLike = true; break;
+                            case EPersonaState.k_EPersonaStateLookingToTrade: status = "在线（交易中）"; onlineLike = true; break;
+                            case EPersonaState.k_EPersonaStateBusy: status = "忙碌"; onlineLike = true; break;
+                            case EPersonaState.k_EPersonaStateAway: status = "离开"; onlineLike = true; break;
+                            case EPersonaState.k_EPersonaStateSnooze: status = "打盹"; onlineLike = true; break;
+                            default: status = "离线"; onlineLike = false; break;
+                        }
+                    }
+                    list.Add(new FriendEntry { SteamId = id.m_SteamID, Name = string.IsNullOrEmpty(name) ? id.m_SteamID.ToString() : name, Status = status, PlayingThisGame = playing, OnlineLike = onlineLike });
                 }
                 list.Sort((a, b) =>
                 {
                     int c = b.PlayingThisGame.CompareTo(a.PlayingThisGame);
                     if (c != 0) return c;
-                    bool ao = a.Status != "离线", bo = b.Status != "离线";
-                    c = bo.CompareTo(ao);
+                    c = b.OnlineLike.CompareTo(a.OnlineLike);
                     if (c != 0) return c;
                     return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
                 });
@@ -269,6 +302,7 @@ namespace InariOnline.Mod
                 Lobby = new SteamLobbyService(state.Fingerprint.ShortTag);
                 Lobby.InviteJoinRequested += OnInviteJoinRequested;
                 Attached = true;
+                _personaCallback = Callback<PersonaStateChange_t>.Create(OnPersonaStateChanged);
                 ParseLaunchArgsOnce();
                 SteamGateway.RequestRelayAccess(out var relayText);
                 RelayStatus = relayText;

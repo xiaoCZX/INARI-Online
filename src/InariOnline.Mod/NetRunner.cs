@@ -39,6 +39,7 @@ namespace InariOnline.Mod
         private string _toast = string.Empty;
         private float _toastUntil;
         private List<OnlineRuntime.FriendEntry> _friends = new List<OnlineRuntime.FriendEntry>();
+        private float _nextFriendsRefresh;
 
         private void Start()
         {
@@ -222,6 +223,11 @@ namespace InariOnline.Mod
             var role = OnlineRuntime.Role;
             if (_showFriendList && role == LobbyRole.Host)
             {
+                if (Time.unscaledTime >= _nextFriendsRefresh)
+                {
+                    _nextFriendsRefresh = Time.unscaledTime + 1f;
+                    _friends = OnlineRuntime.GetFriendsForInvite();
+                }
                 DrawFriendList(ref y, W);
                 FinishLobby(ref y);
                 return;
@@ -315,7 +321,7 @@ namespace InariOnline.Mod
         {
             var t = _theme;
             Label(0f, ref y, W, Gold("邀请好友"), BodyScale, null, 4f);
-            Label(0f, ref y, W, Muted("点好友右侧的“邀请”，对方在 Steam 中接受后会自动加入。"), BodyScale, null, 8f);
+            Label(0f, ref y, W, Muted("点好友右侧的“邀请”，对方在 Steam 中接受后会自动加入。状态可能有延迟，显示离线的好友也可尝试邀请。"), BodyScale, null, 8f);
             int shown = 0;
             foreach (var f in _friends)
             {
@@ -323,7 +329,7 @@ namespace InariOnline.Mod
                 GUI.Box(new Rect(0f, y, W, 58f), GUIContent.none, t.Box);
                 t.Text.DrawSingle(12f, y + 6f, f.Name, BodyScale, PixelTheme.ColText, W - 150f);
                 t.Text.DrawSingle(12f, y + 28f, f.PlayingThisGame ? Success(f.Status) : Muted(f.Status), BodyScale, PixelTheme.ColText, W - 150f);
-                if (Button(new Rect(W - 126f, y + 5f, 116f, 46f), "邀请", f.Status != "离线"))
+                if (Button(new Rect(W - 126f, y + 5f, 116f, 46f), "邀请", true))
                 {
                     if (OnlineRuntime.InviteFriend(f.SteamId)) ShowToast("邀请已发送，等待对方在 Steam 中接受");
                 }
