@@ -1,0 +1,847 @@
+using System;
+using System.Collections.Generic;
+using InariOnline.Core.Rules;
+
+namespace InariOnline.Core.Protocol
+{
+    public static class ProtocolConstants
+    {
+        public const byte Version = 1;
+        public const int MaxPlayers = 4;
+        public const int MaxStringBytes = 64;
+        public const int MaxEntityCount = 128;
+        public const int MaxPlayersInSnapshot = 4;
+        public const int MaxInputSamples = 8;
+        public const int MaxBaselineChunkBytes = 1000;
+        public const int MaxBaselineChunks = 256;
+        public const int MaxBaselineBytes = 256 * 1024;
+        public const int MaxEventPayload = 512;
+        public const int MaxSpawnStateBytes = 256;
+        public const int MaxEntityExtraBytes = 128;
+        public const int MaxSnapshotBytes = 1000;
+    }
+
+    public enum MsgId : byte
+    {
+        JoinRequest = 0x10,
+        JoinAccepted = 0x11,
+        JoinRejected = 0x13,
+        PlayerReady = 0x14,
+        LoadingState = 0x15,
+        BeginLoad = 0x16,
+        LoadComplete = 0x17,
+        StartSession = 0x18,
+        Kick = 0x19,
+        SessionEnd = 0x1A,
+        StateSyncRequest = 0x1B,
+        InputFrame = 0x20,
+        Snapshot = 0x30,
+        BaselineBegin = 0x31,
+        BaselineChunk = 0x32,
+        BaselineEnd = 0x33,
+        EntitySpawn = 0x34,
+        EntityDespawn = 0x35,
+        GameEvent = 0x36,
+        Ping = 0x40,
+        Pong = 0x41,
+        RejoinRequest = 0x50,
+        RejoinAccepted = 0x51,
+        RejoinRejected = 0x52
+    }
+
+    public enum PacketChannel : byte
+    {
+        Control = 0,
+        Events = 1,
+        Snapshots = 2,
+        Input = 3,
+        Baseline = 4
+    }
+
+    public enum PacketDelivery : byte
+    {
+        /// <summary>不可靠、按通道去重保序、旧包丢弃（LNL Sequenced / SNS UnreliableNoDelay + 应用层序号）。</summary>
+        UnreliableSequenced = 0,
+        ReliableOrdered = 1,
+        ReliableUnordered = 2
+    }
+
+    public enum JoinRejectReason : byte
+    {
+        VersionMismatch = 1,
+        GameBuildMismatch = 2,
+        LobbyFull = 3,
+        GameInProgress = 4,
+        NotReady = 5,
+        RejoinExpired = 6,
+        Kicked = 7,
+        InternalError = 8
+    }
+
+    public enum DisconnectReasonCode : byte
+    {
+        Unknown = 0,
+        LocalClosed = 1,
+        RemoteClosed = 2,
+        Timeout = 3,
+        Kicked = 4,
+        SessionEnded = 5,
+        TransportClosed = 6
+    }
+
+    public enum RejoinRejectReason : byte
+    {
+        InvalidToken = 1,
+        Expired = 2,
+        SceneChanged = 3,
+        SessionEnded = 4
+    }
+
+    /// <summary>房间规则快照（随 JoinAccepted / StartSession 下发，保证两端一致）。</summary>
+    public sealed class SessionRules
+    {
+        public DeathMode DeathMode = CoopRuleDefaults.DefaultDeathMode;
+        public bool DeathPenaltyEnabled = true;
+        public float DeathPenaltyBaseSeconds = 3f;
+        public float DeathPenaltyIncrementSeconds = 2f;
+        public float DeathPenaltyMaxSeconds = 30f;
+        public bool CatchUpEnabled = true;
+        public int CatchUpGapThreshold = 2;
+        public CatchUpLimitMode CatchUpLimitMode = CatchUpLimitMode.PerHour;
+        public int CatchUpPerHourLimit = 3;
+        public int CatchUpPerSaveLimit = 3;
+        public bool ForceTeleportEnabled = false;
+        public int ForceTeleportGapThreshold = 3;
+        public float ForceTeleportCountdownSeconds = 10f;
+        public bool BalanceEnabled = false;
+        public CoopBalanceMode BalanceMode = CoopBalanceMode.PerAdditionalPlayer;
+        public CoopBonusUnit BalanceHealthUnit = CoopBonusUnit.Percent;
+        public CoopBonusUnit BalancePoiseUnit = CoopBonusUnit.Percent;
+        public float BalanceFixedHealth = 0f;
+        public float BalanceFixedPoise = 0f;
+        public float BalanceHealthPerAdditionalPlayer = 50f;
+        public float BalancePoisePerAdditionalPlayer = 25f;
+        public byte MaxPlayers = 2;
+
+        public static SessionRules FromOptions(int maxPlayers, DeathMode deathMode, DeathPenaltyOptions penalty, CatchUpTeleportOptions catchUp, CoopBalanceOptions balance)
+        {
+            return new SessionRules
+            {
+                MaxPlayers = (byte)Math.Max(2, Math.Min(4, maxPlayers)),
+                DeathMode = deathMode,
+                DeathPenaltyEnabled = penalty.Enabled,
+                DeathPenaltyBaseSeconds = penalty.BaseDelaySeconds,
+                DeathPenaltyIncrementSeconds = penalty.IncrementPerDeathSeconds,
+                DeathPenaltyMaxSeconds = penalty.MaxDelaySeconds,
+                CatchUpEnabled = catchUp.Enabled,
+                CatchUpGapThreshold = catchUp.GapThreshold,
+                CatchUpLimitMode = catchUp.LimitMode,
+                CatchUpPerHourLimit = catchUp.PerHourLimit,
+                CatchUpPerSaveLimit = catchUp.PerSaveLimit,
+                ForceTeleportEnabled = catchUp.ForceTeleportEnabled,
+                ForceTeleportGapThreshold = catchUp.ForceGapThreshold,
+                ForceTeleportCountdownSeconds = catchUp.ForceCountdownSeconds,
+                BalanceEnabled = balance.Enabled,
+                BalanceMode = balance.Mode,
+                BalanceHealthUnit = balance.HealthUnit,
+                BalancePoiseUnit = balance.PoiseUnit,
+                BalanceFixedHealth = balance.FixedHealthBonus,
+                BalanceFixedPoise = balance.FixedPoiseBonus,
+                BalanceHealthPerAdditionalPlayer = balance.HealthBonusPerAdditionalPlayer,
+                BalancePoisePerAdditionalPlayer = balance.PoiseBonusPerAdditionalPlayer
+            };
+        }
+
+        public DeathPenaltyOptions ToPenalty() => new DeathPenaltyOptions
+        {
+            Enabled = DeathPenaltyEnabled, BaseDelaySeconds = DeathPenaltyBaseSeconds,
+            IncrementPerDeathSeconds = DeathPenaltyIncrementSeconds, MaxDelaySeconds = DeathPenaltyMaxSeconds
+        };
+
+        public CatchUpTeleportOptions ToCatchUp() => new CatchUpTeleportOptions
+        {
+            Enabled = CatchUpEnabled, GapThreshold = CatchUpGapThreshold, LimitMode = CatchUpLimitMode,
+            PerHourLimit = CatchUpPerHourLimit, PerSaveLimit = CatchUpPerSaveLimit,
+            ForceTeleportEnabled = ForceTeleportEnabled, ForceGapThreshold = ForceTeleportGapThreshold,
+            ForceCountdownSeconds = ForceTeleportCountdownSeconds
+        };
+
+        public CoopBalanceOptions ToBalance() => new CoopBalanceOptions
+        {
+            Enabled = BalanceEnabled, Mode = BalanceMode, HealthUnit = BalanceHealthUnit, PoiseUnit = BalancePoiseUnit,
+            FixedHealthBonus = BalanceFixedHealth, FixedPoiseBonus = BalanceFixedPoise,
+            HealthBonusPerAdditionalPlayer = BalanceHealthPerAdditionalPlayer, PoiseBonusPerAdditionalPlayer = BalancePoisePerAdditionalPlayer
+        };
+
+        public void Write(PacketWriter w)
+        {
+            w.WriteByte((byte)DeathMode);
+            w.WriteBool(DeathPenaltyEnabled);
+            w.WriteFloat(DeathPenaltyBaseSeconds);
+            w.WriteFloat(DeathPenaltyIncrementSeconds);
+            w.WriteFloat(DeathPenaltyMaxSeconds);
+            w.WriteBool(CatchUpEnabled);
+            w.WriteByte((byte)Math.Max(0, Math.Min(255, CatchUpGapThreshold)));
+            w.WriteByte((byte)CatchUpLimitMode);
+            w.WriteByte((byte)Math.Max(0, Math.Min(255, CatchUpPerHourLimit)));
+            w.WriteByte((byte)Math.Max(0, Math.Min(255, CatchUpPerSaveLimit)));
+            w.WriteBool(ForceTeleportEnabled);
+            w.WriteByte((byte)Math.Max(0, Math.Min(255, ForceTeleportGapThreshold)));
+            w.WriteFloat(ForceTeleportCountdownSeconds);
+            w.WriteBool(BalanceEnabled);
+            w.WriteByte((byte)BalanceMode);
+            w.WriteByte((byte)BalanceHealthUnit);
+            w.WriteByte((byte)BalancePoiseUnit);
+            w.WriteFloat(BalanceFixedHealth);
+            w.WriteFloat(BalanceFixedPoise);
+            w.WriteFloat(BalanceHealthPerAdditionalPlayer);
+            w.WriteFloat(BalancePoisePerAdditionalPlayer);
+            w.WriteByte(MaxPlayers);
+        }
+
+        public static bool TryRead(ref PacketReader r, out SessionRules rules)
+        {
+            rules = null;
+            if (!r.TryReadByte(out var deathMode) || !r.TryReadBool(out var penEnabled) || !r.TryReadFloat(out var baseS) ||
+                !r.TryReadFloat(out var incS) || !r.TryReadFloat(out var maxS) || !r.TryReadBool(out var cuEnabled) ||
+                !r.TryReadByte(out var cuGap) || !r.TryReadByte(out var cuLimit) || !r.TryReadByte(out var perHour) ||
+                !r.TryReadByte(out var perSave) || !r.TryReadBool(out var fEnabled) || !r.TryReadByte(out var fGap) ||
+                !r.TryReadFloat(out var fCountdown) || !r.TryReadBool(out var balEnabled) || !r.TryReadByte(out var balMode) ||
+                !r.TryReadByte(out var hUnit) || !r.TryReadByte(out var pUnit) || !r.TryReadFloat(out var fixedHp) ||
+                !r.TryReadFloat(out var fixedPoise) || !r.TryReadFloat(out var hpPer) || !r.TryReadFloat(out var poisePer) ||
+                !r.TryReadByte(out var maxPlayers))
+            {
+                return false;
+            }
+            rules = new SessionRules
+            {
+                DeathMode = (DeathMode)deathMode,
+                DeathPenaltyEnabled = penEnabled,
+                DeathPenaltyBaseSeconds = baseS,
+                DeathPenaltyIncrementSeconds = incS,
+                DeathPenaltyMaxSeconds = maxS,
+                CatchUpEnabled = cuEnabled,
+                CatchUpGapThreshold = cuGap,
+                CatchUpLimitMode = (CatchUpLimitMode)cuLimit,
+                CatchUpPerHourLimit = perHour,
+                CatchUpPerSaveLimit = perSave,
+                ForceTeleportEnabled = fEnabled,
+                ForceTeleportGapThreshold = fGap,
+                ForceTeleportCountdownSeconds = fCountdown,
+                BalanceEnabled = balEnabled,
+                BalanceMode = (CoopBalanceMode)balMode,
+                BalanceHealthUnit = (CoopBonusUnit)hUnit,
+                BalancePoiseUnit = (CoopBonusUnit)pUnit,
+                BalanceFixedHealth = fixedHp,
+                BalanceFixedPoise = fixedPoise,
+                BalanceHealthPerAdditionalPlayer = hpPer,
+                BalancePoisePerAdditionalPlayer = poisePer,
+                MaxPlayers = maxPlayers
+            };
+            return true;
+        }
+    }
+
+    // ------------------------------------------------------------------ 控制消息
+
+    public sealed class JoinRequestMsg
+    {
+        public byte ProtoVersion = ProtocolConstants.Version;
+        public string ModVersion = string.Empty;
+        public uint GameBuildHash;
+        public ulong ClientNonce;
+        public byte PreferredSlot;
+        public byte[] RejoinToken = Array.Empty<byte>();
+
+        public byte[] Encode()
+        {
+            var w = new PacketWriter(80);
+            w.WriteByte((byte)MsgId.JoinRequest);
+            w.WriteByte(ProtoVersion);
+            w.WriteString(ModVersion, 32);
+            w.WriteUInt(GameBuildHash);
+            w.WriteULong(ClientNonce);
+            w.WriteByte(PreferredSlot);
+            w.WriteBytes(RejoinToken ?? Array.Empty<byte>());
+            return w.ToArray();
+        }
+
+        public static bool TryDecode(PacketReader r, out JoinRequestMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadByte(out var proto) || !r.TryReadString(32, out var mod) || !r.TryReadUInt(out var hash) ||
+                !r.TryReadULong(out var nonce) || !r.TryReadByte(out var slot) || !r.TryReadBytesPrefixed(32, out var token))
+                return false;
+            if (!r.IsAtEnd) return false;
+            msg = new JoinRequestMsg { ProtoVersion = proto, ModVersion = mod, GameBuildHash = hash, ClientNonce = nonce, PreferredSlot = slot, RejoinToken = token };
+            return true;
+        }
+    }
+
+    public sealed class JoinAcceptedMsg
+    {
+        public byte PlayerId;
+        public byte Slot;
+        public ushort TickRate = 60;
+        public byte SnapshotHz = 20;
+        public uint HostTick;
+        public byte[] RejoinToken = new byte[16];
+        public SessionRules Rules;
+
+        public byte[] Encode()
+        {
+            var w = new PacketWriter(160);
+            w.WriteByte((byte)MsgId.JoinAccepted);
+            w.WriteByte(PlayerId);
+            w.WriteByte(Slot);
+            w.WriteUShort(TickRate);
+            w.WriteByte(SnapshotHz);
+            w.WriteUInt(HostTick);
+            var t = RejoinToken ?? Array.Empty<byte>();
+            if (t.Length != 16) throw new ArgumentException("RejoinToken must be 16 bytes");
+            w.WriteBytesRaw(t);
+            (Rules ?? new SessionRules()).Write(w);
+            return w.ToArray();
+        }
+
+        public static bool TryDecode(PacketReader r, out JoinAcceptedMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadByte(out var pid) || !r.TryReadByte(out var slot) || !r.TryReadUShort(out var tickRate) ||
+                !r.TryReadByte(out var snapshotHz) || !r.TryReadUInt(out var hostTick) || !r.TryReadBytes(16, out var token) ||
+                !SessionRules.TryRead(ref r, out var rules) || !r.IsAtEnd)
+                return false;
+            msg = new JoinAcceptedMsg { PlayerId = pid, Slot = slot, TickRate = tickRate, SnapshotHz = snapshotHz, HostTick = hostTick, RejoinToken = token, Rules = rules };
+            return true;
+        }
+    }
+
+    public sealed class JoinRejectedMsg
+    {
+        public JoinRejectReason Reason;
+        public string Message = string.Empty;
+
+        public byte[] Encode()
+        {
+            var w = new PacketWriter(64);
+            w.WriteByte((byte)MsgId.JoinRejected);
+            w.WriteByte((byte)Reason);
+            w.WriteString(Message, ProtocolConstants.MaxStringBytes);
+            return w.ToArray();
+        }
+
+        public static bool TryDecode(PacketReader r, out JoinRejectedMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadByte(out var reason) || !r.TryReadString(ProtocolConstants.MaxStringBytes, out var message) || !r.IsAtEnd) return false;
+            msg = new JoinRejectedMsg { Reason = (JoinRejectReason)reason, Message = message };
+            return true;
+        }
+    }
+
+    public sealed class PlayerReadyMsg
+    {
+        public bool Ready;
+        public byte[] Encode() { var w = new PacketWriter(4); w.WriteByte((byte)MsgId.PlayerReady); w.WriteBool(Ready); return w.ToArray(); }
+        public static bool TryDecode(PacketReader r, out PlayerReadyMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadBool(out var ready) || !r.IsAtEnd) return false;
+            msg = new PlayerReadyMsg { Ready = ready };
+            return true;
+        }
+    }
+
+    public sealed class LoadingStateMsg
+    {
+        public string SceneId = string.Empty;
+        public byte Progress;
+        public bool Loaded;
+        public byte[] Encode() { var w = new PacketWriter(48); w.WriteByte((byte)MsgId.LoadingState); w.WriteString(SceneId); w.WriteByte(Progress); w.WriteBool(Loaded); return w.ToArray(); }
+        public static bool TryDecode(PacketReader r, out LoadingStateMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadString(ProtocolConstants.MaxStringBytes, out var scene) || !r.TryReadByte(out var progress) || !r.TryReadBool(out var loaded) || !r.IsAtEnd) return false;
+            msg = new LoadingStateMsg { SceneId = scene, Progress = progress, Loaded = loaded };
+            return true;
+        }
+    }
+
+    public sealed class BeginLoadMsg
+    {
+        public string SceneId = string.Empty;
+        public byte Mode;
+        public uint HostTick;
+        public byte[] Encode() { var w = new PacketWriter(48); w.WriteByte((byte)MsgId.BeginLoad); w.WriteString(SceneId); w.WriteByte(Mode); w.WriteUInt(HostTick); return w.ToArray(); }
+        public static bool TryDecode(PacketReader r, out BeginLoadMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadString(ProtocolConstants.MaxStringBytes, out var scene) || !r.TryReadByte(out var mode) || !r.TryReadUInt(out var tick) || !r.IsAtEnd) return false;
+            msg = new BeginLoadMsg { SceneId = scene, Mode = mode, HostTick = tick };
+            return true;
+        }
+    }
+
+    public sealed class LoadCompleteMsg
+    {
+        public string SceneId = string.Empty;
+        public bool Ok = true;
+        public byte[] Encode() { var w = new PacketWriter(48); w.WriteByte((byte)MsgId.LoadComplete); w.WriteString(SceneId); w.WriteBool(Ok); return w.ToArray(); }
+        public static bool TryDecode(PacketReader r, out LoadCompleteMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadString(ProtocolConstants.MaxStringBytes, out var scene) || !r.TryReadBool(out var ok) || !r.IsAtEnd) return false;
+            msg = new LoadCompleteMsg { SceneId = scene, Ok = ok };
+            return true;
+        }
+    }
+
+    public sealed class StartSessionMsg
+    {
+        public uint StartHostTick;
+        public SessionRules Rules;
+        public byte[] Encode()
+        {
+            var w = new PacketWriter(140);
+            w.WriteByte((byte)MsgId.StartSession);
+            w.WriteUInt(StartHostTick);
+            (Rules ?? new SessionRules()).Write(w);
+            return w.ToArray();
+        }
+        public static bool TryDecode(PacketReader r, out StartSessionMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadUInt(out var tick) || !SessionRules.TryRead(ref r, out var rules) || !r.IsAtEnd) return false;
+            msg = new StartSessionMsg { StartHostTick = tick, Rules = rules };
+            return true;
+        }
+    }
+
+    public sealed class KickMsg
+    {
+        public byte PlayerId;
+        public byte Reason;
+        public string Message = string.Empty;
+        public byte[] Encode() { var w = new PacketWriter(48); w.WriteByte((byte)MsgId.Kick); w.WriteByte(PlayerId); w.WriteByte(Reason); w.WriteString(Message, ProtocolConstants.MaxStringBytes); return w.ToArray(); }
+        public static bool TryDecode(PacketReader r, out KickMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadByte(out var pid) || !r.TryReadByte(out var reason) || !r.TryReadString(ProtocolConstants.MaxStringBytes, out var message) || !r.IsAtEnd) return false;
+            msg = new KickMsg { PlayerId = pid, Reason = reason, Message = message };
+            return true;
+        }
+    }
+
+    public sealed class SessionEndMsg
+    {
+        public byte Reason;
+        public string Message = string.Empty;
+        public byte[] Encode() { var w = new PacketWriter(48); w.WriteByte((byte)MsgId.SessionEnd); w.WriteByte(Reason); w.WriteString(Message, ProtocolConstants.MaxStringBytes); return w.ToArray(); }
+        public static bool TryDecode(PacketReader r, out SessionEndMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadByte(out var reason) || !r.TryReadString(ProtocolConstants.MaxStringBytes, out var message) || !r.IsAtEnd) return false;
+            msg = new SessionEndMsg { Reason = reason, Message = message };
+            return true;
+        }
+    }
+
+    public static class EmptyMessages
+    {
+        public static byte[] StateSyncRequest() => new[] { (byte)MsgId.StateSyncRequest };
+    }
+
+    public sealed class PingMsg
+    {
+        public uint ClientTimeMs;
+        public static byte[] EncodePing(uint clientTimeMs)
+        {
+            var w = new PacketWriter(8); w.WriteByte((byte)MsgId.Ping); w.WriteUInt(clientTimeMs); return w.ToArray();
+        }
+        public static byte[] EncodePong(uint clientTimeMs, uint hostTimeMs)
+        {
+            var w = new PacketWriter(12); w.WriteByte((byte)MsgId.Pong); w.WriteUInt(clientTimeMs); w.WriteUInt(hostTimeMs); return w.ToArray();
+        }
+        public static bool TryDecodePing(PacketReader r, out uint clientTimeMs)
+        {
+            clientTimeMs = 0;
+            return r.TryReadUInt(out clientTimeMs) && r.IsAtEnd;
+        }
+        public static bool TryDecodePong(PacketReader r, out uint clientTimeMs, out uint hostTimeMs)
+        {
+            hostTimeMs = 0;
+            return r.TryReadUInt(out clientTimeMs) && r.TryReadUInt(out hostTimeMs) && r.IsAtEnd;
+        }
+    }
+
+    public sealed class RejoinRequestMsg
+    {
+        public byte[] RejoinToken = new byte[16];
+        public ushort LastSnapshotSeq;
+        public byte[] Encode()
+        {
+            if (RejoinToken == null || RejoinToken.Length != 16) throw new ArgumentException("RejoinToken must be 16 bytes");
+            var w = new PacketWriter(32); w.WriteByte((byte)MsgId.RejoinRequest); w.WriteBytesRaw(RejoinToken); w.WriteUShort(LastSnapshotSeq); return w.ToArray();
+        }
+        public static bool TryDecode(PacketReader r, out RejoinRequestMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadBytes(16, out var token) || !r.TryReadUShort(out var seq) || !r.IsAtEnd) return false;
+            msg = new RejoinRequestMsg { RejoinToken = token, LastSnapshotSeq = seq };
+            return true;
+        }
+    }
+
+    // ------------------------------------------------------------------ 输入
+
+    public struct InputSample
+    {
+        public ushort Seq;
+        public short MoveX;   // -32767..32767
+        public short MoveY;
+        public ushort Buttons;
+    }
+
+    public static class InputButtons
+    {
+        public const ushort Jump = 1 << 0;
+        public const ushort Attack = 1 << 1;
+        public const ushort Throw = 1 << 2;
+        public const ushort Dash = 1 << 3;
+        public const ushort Slide = 1 << 4;
+        public const ushort Teleport = 1 << 5;
+        public const ushort Special = 1 << 6;
+        public const ushort Interact = 1 << 7;
+        public const ushort Skill1 = 1 << 8;
+        public const ushort Skill2 = 1 << 9;
+        public const ushort Stealth = 1 << 10;
+        public const ushort StaminaDrain = 1 << 11;
+    }
+
+    public sealed class InputFrame
+    {
+        public ushort Seq;
+        public ushort ClientTick;
+        public InputSample[] Samples = Array.Empty<InputSample>(); // 最新在前
+
+        public byte[] Encode()
+        {
+            var samples = Samples ?? Array.Empty<InputSample>();
+            if (samples.Length < 1 || samples.Length > ProtocolConstants.MaxInputSamples)
+                throw new ArgumentException($"sample count must be 1..{ProtocolConstants.MaxInputSamples}");
+            var w = new PacketWriter(16 + samples.Length * 8);
+            w.WriteByte((byte)MsgId.InputFrame);
+            w.WriteUShort(Seq);
+            w.WriteUShort(ClientTick);
+            w.WriteByte((byte)samples.Length);
+            for (int i = 0; i < samples.Length; i++)
+            {
+                var s = samples[i];
+                w.WriteUShort(s.Seq);
+                w.WriteShort(s.MoveX);
+                w.WriteShort(s.MoveY);
+                w.WriteUShort(s.Buttons);
+            }
+            return w.ToArray();
+        }
+
+        public static bool TryDecode(PacketReader r, out InputFrame frame)
+        {
+            frame = null;
+            if (!r.TryReadUShort(out var seq) || !r.TryReadUShort(out var tick) || !r.TryReadByte(out var count)) return false;
+            if (count < 1 || count > ProtocolConstants.MaxInputSamples) return false;
+            var samples = new InputSample[count];
+            for (int i = 0; i < count; i++)
+            {
+                if (!r.TryReadUShort(out var sseq) || !r.TryReadShort(out var mx) || !r.TryReadShort(out var my) || !r.TryReadUShort(out var buttons)) return false;
+                samples[i] = new InputSample { Seq = sseq, MoveX = mx, MoveY = my, Buttons = buttons };
+            }
+            if (!r.IsAtEnd) return false;
+            frame = new InputFrame { Seq = seq, ClientTick = tick, Samples = samples };
+            return true;
+        }
+    }
+
+    // ------------------------------------------------------------------ 快照
+
+    public struct PlayerSnapshot
+    {
+        public byte PlayerId;
+        public byte Flags;        // bit0 存活, bit1 受击无敌, bit2 爬墙, bit3 冲刺, bit4 蓄力…
+        public float PosX;
+        public float PosY;
+        public float VelX;
+        public float VelY;
+        public byte Facing;       // 0 左 1 右
+        public byte State;        // 移动状态枚举（游戏适配层映射）
+        public ushort AnimStateHash;
+        public byte AnimPhase;
+        public byte Hp;
+        public byte Stamina;
+        public ushort ActionSeq;
+    }
+
+    public struct EntitySnapshot
+    {
+        public uint EntityId;
+        public ushort Archetype;
+        public byte Flags;
+        public byte Hp;
+        public float PosX;
+        public float PosY;
+        public float VelX;
+        public float VelY;
+        public byte[] Extra;      // archetype 专属字段（可为空）
+    }
+
+    public sealed class Snapshot
+    {
+        public uint Tick;
+        public ushort Seq;
+        public ushort BaselineTick;
+        public ushort LastProcessedInputSeq; // 针对接收该快照的玩家
+        public ulong HostTimeMs;
+        public PlayerSnapshot[] Players = Array.Empty<PlayerSnapshot>();
+        public EntitySnapshot[] Entities = Array.Empty<EntitySnapshot>();
+
+        public const int PlayerBytes = 30;
+
+        public static int EstimateEntityBytes(in EntitySnapshot e) => 24 + (e.Extra != null ? e.Extra.Length : 0);
+
+        public byte[] Encode()
+        {
+            var players = Players ?? Array.Empty<PlayerSnapshot>();
+            var entities = Entities ?? Array.Empty<EntitySnapshot>();
+            if (players.Length > ProtocolConstants.MaxPlayersInSnapshot) throw new ArgumentException("too many players in snapshot");
+            if (entities.Length > ProtocolConstants.MaxEntityCount) throw new ArgumentException("too many entities in snapshot");
+            var w = new PacketWriter(64 + players.Length * PlayerBytes + entities.Length * 24);
+            w.WriteByte((byte)MsgId.Snapshot);
+            w.WriteUInt(Tick);
+            w.WriteUShort(Seq);
+            w.WriteUShort(BaselineTick);
+            w.WriteUShort(LastProcessedInputSeq);
+            w.WriteULong(HostTimeMs);
+            w.WriteByte((byte)players.Length);
+            for (int i = 0; i < players.Length; i++)
+            {
+                var p = players[i];
+                w.WriteByte(p.PlayerId);
+                w.WriteByte(p.Flags);
+                w.WriteFloat(p.PosX);
+                w.WriteFloat(p.PosY);
+                w.WriteFloat(p.VelX);
+                w.WriteFloat(p.VelY);
+                w.WriteByte(p.Facing);
+                w.WriteByte(p.State);
+                w.WriteUShort(p.AnimStateHash);
+                w.WriteByte(p.AnimPhase);
+                w.WriteByte(p.Hp);
+                w.WriteByte(p.Stamina);
+                w.WriteUShort(p.ActionSeq);
+            }
+            w.WriteByte((byte)entities.Length);
+            for (int i = 0; i < entities.Length; i++)
+            {
+                var e = entities[i];
+                w.WriteUInt(e.EntityId);
+                w.WriteUShort(e.Archetype);
+                w.WriteByte(e.Flags);
+                w.WriteByte(e.Hp);
+                w.WriteFloat(e.PosX);
+                w.WriteFloat(e.PosY);
+                w.WriteFloat(e.VelX);
+                w.WriteFloat(e.VelY);
+                w.WriteBytes(e.Extra ?? Array.Empty<byte>());
+            }
+            return w.ToArray();
+        }
+
+        public static bool TryDecode(PacketReader r, out Snapshot snap)
+        {
+            snap = null;
+            if (!r.TryReadUInt(out var tick) || !r.TryReadUShort(out var seq) || !r.TryReadUShort(out var baselineTick) ||
+                !r.TryReadUShort(out var ack) || !r.TryReadULong(out var time) || !r.TryReadByte(out var playerCount)) return false;
+            if (playerCount > ProtocolConstants.MaxPlayersInSnapshot) return false;
+            var players = new PlayerSnapshot[playerCount];
+            for (int i = 0; i < playerCount; i++)
+            {
+                var p = new PlayerSnapshot();
+                if (!r.TryReadByte(out p.PlayerId) || !r.TryReadByte(out p.Flags) || !r.TryReadFloat(out p.PosX) || !r.TryReadFloat(out p.PosY) ||
+                    !r.TryReadFloat(out p.VelX) || !r.TryReadFloat(out p.VelY) || !r.TryReadByte(out p.Facing) || !r.TryReadByte(out p.State) ||
+                    !r.TryReadUShort(out p.AnimStateHash) || !r.TryReadByte(out p.AnimPhase) || !r.TryReadByte(out p.Hp) ||
+                    !r.TryReadByte(out p.Stamina) || !r.TryReadUShort(out p.ActionSeq)) return false;
+                players[i] = p;
+            }
+            if (!r.TryReadByte(out var entityCount) || entityCount > ProtocolConstants.MaxEntityCount) return false;
+            var entities = new EntitySnapshot[entityCount];
+            for (int i = 0; i < entityCount; i++)
+            {
+                var e = new EntitySnapshot();
+                if (!r.TryReadUInt(out e.EntityId) || !r.TryReadUShort(out e.Archetype) || !r.TryReadByte(out e.Flags) || !r.TryReadByte(out e.Hp) ||
+                    !r.TryReadFloat(out e.PosX) || !r.TryReadFloat(out e.PosY) || !r.TryReadFloat(out e.VelX) || !r.TryReadFloat(out e.VelY) ||
+                    !r.TryReadBytesPrefixed(ProtocolConstants.MaxEntityExtraBytes, out e.Extra)) return false;
+                entities[i] = e;
+            }
+            if (!r.IsAtEnd) return false;
+            snap = new Snapshot { Tick = tick, Seq = seq, BaselineTick = baselineTick, LastProcessedInputSeq = ack, HostTimeMs = time, Players = players, Entities = entities };
+            return true;
+        }
+    }
+
+    // ------------------------------------------------------------------ 基线
+
+    public sealed class BaselineBeginMsg
+    {
+        public uint BaselineId;
+        public uint HostTick;
+        public uint UncompressedSize;
+        public uint Crc32;
+        public ushort ChunkCount;
+        public bool Compressed;
+
+        public byte[] Encode()
+        {
+            var w = new PacketWriter(24);
+            w.WriteByte((byte)MsgId.BaselineBegin);
+            w.WriteUInt(BaselineId);
+            w.WriteUInt(HostTick);
+            w.WriteUInt(UncompressedSize);
+            w.WriteUInt(Crc32);
+            w.WriteUShort(ChunkCount);
+            w.WriteBool(Compressed);
+            return w.ToArray();
+        }
+
+        public static bool TryDecode(PacketReader r, out BaselineBeginMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadUInt(out var id) || !r.TryReadUInt(out var tick) || !r.TryReadUInt(out var size) || !r.TryReadUInt(out var crc) ||
+                !r.TryReadUShort(out var count) || !r.TryReadBool(out var compressed) || !r.IsAtEnd) return false;
+            if (count < 1 || count > ProtocolConstants.MaxBaselineChunks || size > ProtocolConstants.MaxBaselineBytes) return false;
+            msg = new BaselineBeginMsg { BaselineId = id, HostTick = tick, UncompressedSize = size, Crc32 = crc, ChunkCount = count, Compressed = compressed };
+            return true;
+        }
+    }
+
+    public sealed class BaselineChunkMsg
+    {
+        public uint BaselineId;
+        public ushort Index;
+        public byte[] Data = Array.Empty<byte>();
+
+        public byte[] Encode()
+        {
+            var w = new PacketWriter(12 + (Data != null ? Data.Length : 0));
+            w.WriteByte((byte)MsgId.BaselineChunk);
+            w.WriteUInt(BaselineId);
+            w.WriteUShort(Index);
+            w.WriteBytes(Data ?? Array.Empty<byte>());
+            return w.ToArray();
+        }
+
+        public static bool TryDecode(PacketReader r, out BaselineChunkMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadUInt(out var id) || !r.TryReadUShort(out var index) || !r.TryReadBytesPrefixed(ProtocolConstants.MaxBaselineChunkBytes, out var data) || !r.IsAtEnd) return false;
+            msg = new BaselineChunkMsg { BaselineId = id, Index = index, Data = data };
+            return true;
+        }
+    }
+
+    public sealed class BaselineEndMsg
+    {
+        public uint BaselineId;
+        public uint HostTick;
+        public byte[] Encode() { var w = new PacketWriter(12); w.WriteByte((byte)MsgId.BaselineEnd); w.WriteUInt(BaselineId); w.WriteUInt(HostTick); return w.ToArray(); }
+        public static bool TryDecode(PacketReader r, out BaselineEndMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadUInt(out var id) || !r.TryReadUInt(out var tick) || !r.IsAtEnd) return false;
+            msg = new BaselineEndMsg { BaselineId = id, HostTick = tick };
+            return true;
+        }
+    }
+
+    // ------------------------------------------------------------------ 实体事件
+
+    public sealed class EntitySpawnMsg
+    {
+        public uint EntityId;
+        public ushort Archetype;
+        public string PrefabKey = string.Empty;
+        public byte OwnerPlayerId;
+        public string SceneId = string.Empty;
+        public uint SpawnTick;
+        public byte[] InitialState = Array.Empty<byte>();
+
+        public byte[] Encode()
+        {
+            var w = new PacketWriter(80);
+            w.WriteByte((byte)MsgId.EntitySpawn);
+            w.WriteUInt(EntityId);
+            w.WriteUShort(Archetype);
+            w.WriteString(PrefabKey, ProtocolConstants.MaxStringBytes);
+            w.WriteByte(OwnerPlayerId);
+            w.WriteString(SceneId, ProtocolConstants.MaxStringBytes);
+            w.WriteUInt(SpawnTick);
+            w.WriteBytes(InitialState ?? Array.Empty<byte>());
+            return w.ToArray();
+        }
+
+        public static bool TryDecode(PacketReader r, out EntitySpawnMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadUInt(out var id) || !r.TryReadUShort(out var arch) || !r.TryReadString(ProtocolConstants.MaxStringBytes, out var prefab) ||
+                !r.TryReadByte(out var owner) || !r.TryReadString(ProtocolConstants.MaxStringBytes, out var scene) || !r.TryReadUInt(out var tick) ||
+                !r.TryReadBytesPrefixed(ProtocolConstants.MaxSpawnStateBytes, out var state) || !r.IsAtEnd) return false;
+            msg = new EntitySpawnMsg { EntityId = id, Archetype = arch, PrefabKey = prefab, OwnerPlayerId = owner, SceneId = scene, SpawnTick = tick, InitialState = state };
+            return true;
+        }
+    }
+
+    public sealed class EntityDespawnMsg
+    {
+        public uint EntityId;
+        public byte Reason;
+        public byte[] Encode() { var w = new PacketWriter(8); w.WriteByte((byte)MsgId.EntityDespawn); w.WriteUInt(EntityId); w.WriteByte(Reason); return w.ToArray(); }
+        public static bool TryDecode(PacketReader r, out EntityDespawnMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadUInt(out var id) || !r.TryReadByte(out var reason) || !r.IsAtEnd) return false;
+            msg = new EntityDespawnMsg { EntityId = id, Reason = reason };
+            return true;
+        }
+    }
+
+    public sealed class GameEventMsg
+    {
+        public uint EventId;
+        public ushort Type;
+        public uint EntityId;
+        public byte SourcePlayerId;
+        public uint Tick;
+        public byte[] Payload = Array.Empty<byte>();
+
+        public byte[] Encode()
+        {
+            var w = new PacketWriter(24 + (Payload != null ? Payload.Length : 0));
+            w.WriteByte((byte)MsgId.GameEvent);
+            w.WriteUInt(EventId);
+            w.WriteUShort(Type);
+            w.WriteUInt(EntityId);
+            w.WriteByte(SourcePlayerId);
+            w.WriteUInt(Tick);
+            w.WriteBytes(Payload ?? Array.Empty<byte>());
+            return w.ToArray();
+        }
+
+        public static bool TryDecode(PacketReader r, out GameEventMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadUInt(out var eid) || !r.TryReadUShort(out var type) || !r.TryReadUInt(out var entity) || !r.TryReadByte(out var src) ||
+                !r.TryReadUInt(out var tick) || !r.TryReadBytesPrefixed(ProtocolConstants.MaxEventPayload, out var payload) || !r.IsAtEnd) return false;
+            msg = new GameEventMsg { EventId = eid, Type = type, EntityId = entity, SourcePlayerId = src, Tick = tick, Payload = payload };
+            return true;
+        }
+    }
+}

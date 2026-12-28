@@ -1,0 +1,88 @@
+using System;
+using System.Collections.Generic;
+using InariOnline.Core.Protocol;
+
+namespace InariOnline.Core.Net
+{
+    /// <summary>会话层看到的传输接口（由 Transport 适配器实现；测试用内存网络实现）。</summary>
+    public interface IPacketTransport
+    {
+        event Action<byte> PeerConnected;
+        event Action<byte, DisconnectReasonCode> PeerDisconnected;
+        event Action<byte, PacketChannel, byte[]> PacketReceived;
+        void Poll();
+        void Send(byte peerId, PacketChannel channel, PacketDelivery delivery, byte[] data);
+        void DisconnectPeer(byte peerId, DisconnectReasonCode reason);
+    }
+
+    /// <summary>房主侧游戏模拟接口（M5 由 Unity 适配器实现；M4 测试用桩实现）。</summary>
+    public interface IHostGame
+    {
+        void OnPlayerJoined(byte playerId);
+        void OnPlayerLeft(byte playerId, DisconnectReasonCode reason);
+        void ApplyInput(byte playerId, in InputSample sample);
+        void Tick(float dt);
+        void CollectPlayers(List<PlayerSnapshot> dst);
+        void CollectEntities(List<EntitySnapshot> dst, int maxEntities);
+        byte[] BuildBaseline();
+        void OnSessionStarted(SessionRules rules);
+    }
+
+    /// <summary>客人侧游戏接口。</summary>
+    public interface IClientGame
+    {
+        void OnSessionStarted(byte localPlayerId, SessionRules rules);
+        InputSample SampleInput(ushort seq, ushort clientTick);
+        void ApplySnapshot(Snapshot snap);
+        void ApplyBaseline(byte[] baseline);
+        void OnEvent(GameEventMsg ev);
+        void OnEntitySpawn(EntitySpawnMsg msg);
+        void OnEntityDespawn(EntityDespawnMsg msg);
+        void OnBeginLoad(BeginLoadMsg msg); // 返回后 ClientSession 自动发送 LoadComplete
+        void OnLoadingState(string sceneId, byte progress);
+        void OnSessionEnded(DisconnectReasonCode reason, string message);
+    }
+
+    public enum SessionState
+    {
+        Idle,
+        Joining,
+        Lobby,
+        Loading,
+        InGame,
+        Closed
+    }
+
+    public static class Sequence
+    {
+        /// <summary>ushort 序号回绕比较：a 是否比 b 新。</summary>
+        public static bool IsNewer(ushort a, ushort b) => (short)(a - b) > 0;
+    }
+
+    public static class Crc32
+    {
+        private static readonly uint[] Table = CreateTable();
+
+        private static uint[] CreateTable()
+        {
+            var table = new uint[256];
+            for (uint i = 0; i < 256; i++)
+            {
+                uint c = i;
+                for (int k = 0; k < 8; k++) c = (c & 1) != 0 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+                table[i] = c;
+            }
+            return table;
+        }
+
+        public static uint Compute(byte[] data, int offset, int length)
+        {
+            uint crc = 0xFFFFFFFFu;
+            for (int i = 0; i < length; i++)
+                crc = Table[(crc ^ data[offset + i]) & 0xFF] ^ (crc >> 8);
+            return crc ^ 0xFFFFFFFFu;
+        }
+
+        public static uint Compute(byte[] data) => Compute(data, 0, data != null ? data.Length : 0);
+    }
+}

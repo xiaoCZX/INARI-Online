@@ -1,0 +1,527 @@
+using System;
+using System.Collections.Generic;
+using InariOnline.Core.GameBuild;
+using InariOnline.Core.Protocol;
+
+namespace InariOnline.Core.Net
+{
+    public sealed class HostOptions
+    {
+        public byte MaxPlayers = 2;
+        public ushort TickRate = 60;
+        public byte SnapshotHz = 20;
+        public float InputStaleSeconds = 0.25f;
+        public float LoadTimeoutSeconds = 60f;
+        public byte ProtocolVersion = ProtocolConstants.Version;
+        public string ModVersion = GameBuildCatalog.ModVersion;
+        public uint GameBuildHash;
+        public SessionRules Rules = new SessionRules();
+        public int SnapshotByteBudget = 900;
+    }
+
+    public sealed class HostPeerState
+    {
+        public byte PlayerId;
+        public bool Connected = true;
+        public bool Joined;
+        public bool Ready;
+        public bool Loaded;
+        public byte[] RejoinToken = new byte[16];
+        public readonly InputBuffer Input = new InputBuffer();
+        public ushort LastConsumedInputSeq;
+        public uint LastBaselineId;
+        public int KickedOrLeft;
+    }
+
+    /// <summary>
+    /// 房主侧会话状态机（M4）：JoinRequest 校验 → JoinAccepted → PlayerReady → BeginLoad → LoadComplete → StartSession → 输入/快照/事件/基线。
+    /// 纯逻辑，不依赖 Unity/Steam/LiteNetLib；所有时间由 Tick(dt) 推进，便于确定性测试。
+    /// </summary>
+    public sealed class HostSession
+    {
+        private readonly IPacketTransport _transport;
+        private readonly IHostGame _game;
+        private readonly HostOptions _options;
+        private readonly Dictionary<byte, HostPeerState> _peers = new Dictionary<byte, HostPeerState>();
+        private readonly byte[] _tokenScratch = new byte[16];
+        private float _clock;
+        private float _tickAccumulator;
+        private float _loadStartedAt;
+        private uint _hostTick;
+        private ushort _snapshotSeq;
+        private uint _baselineCounter;
+        private uint _eventId;
+        private string _currentSceneId = string.Empty;
+        private byte _loadMode;
+        private bool _disposed;
+
+        public SessionState State { get; private set; } = SessionState.Lobby;
+        public uint HostTick => _hostTick;
+        public float Clock => _clock;
+        public int JoinedPlayerCount
+        {
+            get
+            {
+                int n = 0;
+                foreach (var p in _peers.Values) if (p.Joined) n++;
+                return n;
+            }
+        }
+        public HostOptions Options => _options;
+        public SessionRules Rules => _options.Rules;
+        public long SnapshotsSent { get; private set; }
+        public long InputTicksApplied { get; private set; }
+        public long UnknownPackets { get; private set; }
+        public long InvalidPackets { get; private set; }
+
+        public event Action<byte> PlayerJoined;
+        public event Action<byte, DisconnectReasonCode> PlayerLeft;
+        public event Action<byte> PlayerReadyChanged;
+        public event Action<SessionState> StateChanged;
+        public event Action<byte, string> BaselineSent;
+
+        public HostSession(IPacketTransport transport, IHostGame game, HostOptions options)
+        {
+            _transport = transport ?? throw new ArgumentNullException(nameof(transport));
+            _game = game ?? throw new ArgumentNullException(nameof(game));
+            _options = options ?? new HostOptions();
+            if (_options.Rules == null) _options.Rules = new SessionRules();
+            if (_options.Rules.MaxPlayers == 0) _options.Rules.MaxPlayers = _options.MaxPlayers;
+            if (_options.TickRate < 10 || _options.TickRate > 120) _options.TickRate = 60;
+            if (_options.SnapshotHz < 1 || _options.SnapshotHz > _options.TickRate) _options.SnapshotHz = 20;
+            _transport.PeerConnected += OnPeerConnected;
+            _transport.PeerDisconnected += OnPeerDisconnected;
+            _transport.PacketReceived += OnPacketReceived;
+        }
+
+        public bool TryGetPeer(byte playerId, out HostPeerState peer) => _peers.TryGetValue(playerId, out peer);
+
+        // ------------------------------------------------------------------ 传输事件
+
+        private void OnPeerConnected(byte peerId)
+        {
+            if (!_peers.TryGetValue(peerId, out var peer))
+            {
+                peer = new HostPeerState { PlayerId = peerId };
+                _peers[peerId] = peer;
+            }
+            peer.Connected = true;
+            peer.KickedOrLeft = 0;
+        }
+
+        private void OnPeerDisconnected(byte peerId, DisconnectReasonCode reason)
+        {
+            if (!_peers.TryGetValue(peerId, out var peer)) return;
+            peer.Connected = false;
+            if (!peer.Joined) return;
+            peer.Joined = false;
+            _game.OnPlayerLeft(peerId, reason);
+            PlayerLeft?.Invoke(peerId, reason);
+            if (State == SessionState.Loading && AllJoinedLoaded())
+            {
+                StartSession();
+            }
+        }
+
+        private void OnPacketReceived(byte peerId, PacketChannel channel, byte[] payload)
+        {
+            if (_disposed || payload == null || payload.Length == 0) { InvalidPackets++; return; }
+            var id = (MsgId)payload[0];
+            var r = new PacketReader(payload, 1, payload.Length - 1);
+            switch (channel)
+            {
+                case PacketChannel.Control:
+                    HandleControl(peerId, id, ref r);
+                    break;
+                case PacketChannel.Input:
+                    HandleInput(peerId, id, ref r);
+                    break;
+                default:
+                    UnknownPackets++;
+                    break;
+            }
+        }
+
+        private void HandleControl(byte peerId, MsgId id, ref PacketReader r)
+        {
+            switch (id)
+            {
+                case MsgId.JoinRequest:
+                    if (JoinRequestMsg.TryDecode(r, out var join)) HandleJoinRequest(peerId, join);
+                    else InvalidPackets++;
+                    break;
+                case MsgId.PlayerReady:
+                    if (!PlayerReadyMsg.TryDecode(r, out var ready)) { InvalidPackets++; break; }
+                    if (_peers.TryGetValue(peerId, out var p) && p.Joined)
+                    {
+                        p.Ready = ready.Ready;
+                        PlayerReadyChanged?.Invoke(peerId);
+                    }
+                    break;
+                case MsgId.LoadComplete:
+                    if (!LoadCompleteMsg.TryDecode(r, out var lc)) { InvalidPackets++; break; }
+                    if (_peers.TryGetValue(peerId, out var pl) && pl.Joined && State == SessionState.Loading && lc.SceneId == _currentSceneId)
+                    {
+                        pl.Loaded = lc.Ok;
+                        if (!lc.Ok) { KickInternal(pl, "load failed", JoinRejectReason.InternalError); break; }
+                        if (AllJoinedLoaded()) StartSession();
+                    }
+                    break;
+                case MsgId.StateSyncRequest:
+                    if (State == SessionState.InGame && _peers.TryGetValue(peerId, out var ps) && ps.Joined)
+                    {
+                        SendBaseline(ps);
+                    }
+                    break;
+                case MsgId.Ping:
+                    if (PingMsg.TryDecodePing(r, out var clientTime))
+                    {
+                        Send(peerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, PingMsg.EncodePong(clientTime, NowMs()));
+                    }
+                    break;
+                default:
+                    UnknownPackets++;
+                    break;
+            }
+        }
+
+        private void HandleInput(byte peerId, MsgId id, ref PacketReader r)
+        {
+            if (id != MsgId.InputFrame) { UnknownPackets++; return; }
+            if (!InputFrame.TryDecode(r, out var frame)) { InvalidPackets++; return; }
+            if (!_peers.TryGetValue(peerId, out var peer) || !peer.Joined) return;
+            peer.Input.AddFrame(frame, _clock);
+        }
+
+        private void HandleJoinRequest(byte peerId, JoinRequestMsg req)
+        {
+            if (!_peers.TryGetValue(peerId, out var peer) || peer.Joined || !peer.Connected) return;
+
+            if (req.ProtoVersion != _options.ProtocolVersion)
+            {
+                RejectJoin(peerId, JoinRejectReason.VersionMismatch, $"protocol {req.ProtoVersion} != {_options.ProtocolVersion}");
+                return;
+            }
+            if (!string.Equals(req.ModVersion, _options.ModVersion, StringComparison.Ordinal))
+            {
+                RejectJoin(peerId, JoinRejectReason.VersionMismatch, $"mod {req.ModVersion} != {_options.ModVersion}");
+                return;
+            }
+            if (req.GameBuildHash != _options.GameBuildHash)
+            {
+                RejectJoin(peerId, JoinRejectReason.GameBuildMismatch, $"game build {req.GameBuildHash:x8} != {_options.GameBuildHash:x8}");
+                return;
+            }
+            if (State != SessionState.Lobby)
+            {
+                RejectJoin(peerId, JoinRejectReason.GameInProgress, $"session state {State}");
+                return;
+            }
+            if (peerId == 0 || peerId >= _options.MaxPlayers)
+            {
+                RejectJoin(peerId, JoinRejectReason.LobbyFull, "player id out of range");
+                return;
+            }
+            if (JoinedPlayerCount + 1 >= _options.MaxPlayers) // +1 房主
+            {
+                RejectJoin(peerId, JoinRejectReason.LobbyFull, "room is full");
+                return;
+            }
+
+            FillRandom(peer.RejoinToken);
+            peer.Joined = true;
+            peer.Ready = false;
+            peer.Loaded = false;
+            peer.Input.StaleAfterSeconds = _options.InputStaleSeconds;
+            _game.OnPlayerJoined(peerId);
+
+            var accepted = new JoinAcceptedMsg
+            {
+                PlayerId = peerId,
+                Slot = peerId,
+                TickRate = _options.TickRate,
+                SnapshotHz = _options.SnapshotHz,
+                HostTick = _hostTick,
+                RejoinToken = peer.RejoinToken,
+                Rules = _options.Rules
+            };
+            Send(peerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, accepted.Encode());
+            PlayerJoined?.Invoke(peerId);
+        }
+
+        private void RejectJoin(byte peerId, JoinRejectReason reason, string message)
+        {
+            var frame = new JoinRejectedMsg { Reason = reason, Message = message };
+            var bytes = frame.Encode();
+            _transport.Send(peerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, bytes);
+        }
+
+        // ------------------------------------------------------------------ 房主 API
+
+        public void SetRules(SessionRules rules) => _options.Rules = rules ?? new SessionRules();
+
+        /// <summary>开始加载场景：Lobby → Loading，广播 BeginLoad；所有已加入客人 LoadComplete 后自动 StartSession。</summary>
+        public bool BeginLoad(string sceneId, byte mode = 0)
+        {
+            if (State != SessionState.Lobby) return false;
+            _currentSceneId = sceneId ?? string.Empty;
+            _loadMode = mode;
+            SetState(SessionState.Loading);
+            _loadStartedAt = _clock;
+            var msg = new BeginLoadMsg { SceneId = _currentSceneId, Mode = _loadMode, HostTick = _hostTick };
+            var bytes = msg.Encode();
+            foreach (var p in _peers.Values)
+            {
+                if (!p.Joined) continue;
+                p.Loaded = false;
+                Send(p.PlayerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, bytes);
+            }
+            return true;
+        }
+
+        private bool AllJoinedLoaded()
+        {
+            bool any = false;
+            foreach (var p in _peers.Values)
+            {
+                if (!p.Joined) continue;
+                any = true;
+                if (!p.Loaded) return false;
+            }
+            return any;
+        }
+
+        /// <summary>进入 InGame：下发 StartSession 并给每个客人发基线。</summary>
+        public void StartSession()
+        {
+            if (State == SessionState.InGame || State == SessionState.Closed) return;
+            SetState(SessionState.InGame);
+            _game.OnSessionStarted(_options.Rules);
+            var start = new StartSessionMsg { StartHostTick = _hostTick + 1, Rules = _options.Rules };
+            var startBytes = start.Encode();
+            foreach (var p in _peers.Values)
+            {
+                if (!p.Joined) continue;
+                Send(p.PlayerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, startBytes);
+                SendBaseline(p);
+            }
+        }
+
+        public void BroadcastEvent(GameEventMsg ev)
+        {
+            if (ev == null || State == SessionState.Closed) return;
+            if (ev.EventId == 0) ev.EventId = ++_eventId;
+            Broadcast(PacketChannel.Events, PacketDelivery.ReliableOrdered, ev.Encode());
+        }
+
+        public void BroadcastSpawn(EntitySpawnMsg msg)
+        {
+            if (msg != null) Broadcast(PacketChannel.Events, PacketDelivery.ReliableOrdered, msg.Encode());
+        }
+
+        public void BroadcastDespawn(EntityDespawnMsg msg)
+        {
+            if (msg != null) Broadcast(PacketChannel.Events, PacketDelivery.ReliableOrdered, msg.Encode());
+        }
+
+        public void Kick(byte playerId, string reason = "kicked")
+        {
+            if (!_peers.TryGetValue(playerId, out var peer) || !peer.Joined) return;
+            KickInternal(peer, reason, JoinRejectReason.Kicked);
+        }
+
+        private void KickInternal(HostPeerState peer, string reason, JoinRejectReason code)
+        {
+            var kick = new KickMsg { PlayerId = peer.PlayerId, Reason = (byte)code, Message = reason ?? string.Empty };
+            Send(peer.PlayerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, kick.Encode());
+            peer.Joined = false;
+            peer.Connected = false;
+            peer.KickedOrLeft = 1;
+            _transport.DisconnectPeer(peer.PlayerId, DisconnectReasonCode.Kicked);
+            _game.OnPlayerLeft(peer.PlayerId, DisconnectReasonCode.Kicked);
+            PlayerLeft?.Invoke(peer.PlayerId, DisconnectReasonCode.Kicked);
+            if (State == SessionState.Loading && AllJoinedLoaded()) StartSession();
+        }
+
+        public void EndSession(string message = "host ended session")
+        {
+            if (State == SessionState.Closed) return;
+            var end = new SessionEndMsg { Reason = (byte)DisconnectReasonCode.SessionEnded, Message = message ?? string.Empty };
+            var bytes = end.Encode();
+            var toClose = new List<byte>();
+            foreach (var p in _peers.Values) if (p.Joined) toClose.Add(p.PlayerId);
+            foreach (var id in toClose) _transport.Send(id, PacketChannel.Control, PacketDelivery.ReliableOrdered, bytes);
+            SetState(SessionState.Closed);
+            foreach (var id in toClose)
+            {
+                if (_peers.TryGetValue(id, out var p) && p.Joined)
+                {
+                    p.Joined = false;
+                    _transport.DisconnectPeer(id, DisconnectReasonCode.SessionEnded);
+                    _game.OnPlayerLeft(id, DisconnectReasonCode.SessionEnded);
+                    PlayerLeft?.Invoke(id, DisconnectReasonCode.SessionEnded);
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------ 主循环
+
+        public void Tick(float dtSeconds)
+        {
+            if (_disposed || dtSeconds <= 0f) return;
+            _clock += dtSeconds;
+
+            if (State == SessionState.Loading && _clock - _loadStartedAt > _options.LoadTimeoutSeconds)
+            {
+                // 超时未加载完成的客人踢出；已加载的继续
+                var pending = new List<HostPeerState>();
+                foreach (var p in _peers.Values) if (p.Joined && !p.Loaded) pending.Add(p);
+                foreach (var p in pending) KickInternal(p, "load timeout", JoinRejectReason.InternalError);
+                if (State == SessionState.Loading) StartSession();
+            }
+
+            if (State != SessionState.InGame) return;
+            _tickAccumulator += dtSeconds;
+            float interval = 1f / _options.TickRate;
+            if (_tickAccumulator >= interval)
+            {
+                _tickAccumulator -= interval;
+                if (_tickAccumulator > interval) _tickAccumulator = interval; // 不追帧
+                RunTick(interval);
+            }
+        }
+
+        private void RunTick(float interval)
+        {
+            _hostTick++;
+            int snapEvery = Math.Max(1, (int)Math.Round(_options.TickRate / (double)_options.SnapshotHz));
+
+            foreach (var p in _peers.Values)
+            {
+                if (!p.Joined) continue;
+                var sample = p.Input.Consume(_clock);
+                p.LastConsumedInputSeq = p.Input.LastConsumedSeq;
+                _game.ApplyInput(p.PlayerId, in sample);
+                InputTicksApplied++;
+            }
+
+            _game.Tick(interval);
+
+            if (_hostTick % snapEvery == 0)
+            {
+                SendSnapshots();
+            }
+        }
+
+        private void SendSnapshots()
+        {
+            var players = new List<PlayerSnapshot>(4);
+            _game.CollectPlayers(players);
+
+            int budget = Math.Max(200, _options.SnapshotByteBudget);
+            int headroom = budget - players.Count * Snapshot.PlayerBytes - 40;
+            var entities = new List<EntitySnapshot>(64);
+            _game.CollectEntities(entities, 64);
+            // 按预算裁剪实体
+            int used = 0;
+            int take = 0;
+            for (; take < entities.Count; take++)
+            {
+                int sz = Snapshot.EstimateEntityBytes(entities[take]);
+                if (used + sz > headroom) break;
+                used += sz;
+            }
+            if (take < entities.Count) entities.RemoveRange(take, entities.Count - take);
+
+            _snapshotSeq++;
+            foreach (var p in _peers.Values)
+            {
+                if (!p.Joined) continue;
+                var snap = new Snapshot
+                {
+                    Tick = _hostTick,
+                    Seq = _snapshotSeq,
+                    BaselineTick = 0,
+                    LastProcessedInputSeq = p.LastConsumedInputSeq,
+                    HostTimeMs = NowMs(),
+                    Players = players.ToArray(),
+                    Entities = entities.ToArray()
+                };
+                var bytes = snap.Encode();
+                if (bytes.Length > 1200)
+                {
+                    // 极端情况兜底：只发玩家
+                    snap.Entities = Array.Empty<EntitySnapshot>();
+                    bytes = snap.Encode();
+                }
+                Send(p.PlayerId, PacketChannel.Snapshots, PacketDelivery.UnreliableSequenced, bytes);
+                SnapshotsSent++;
+            }
+        }
+
+        public void SendBaseline(byte playerId)
+        {
+            if (_peers.TryGetValue(playerId, out var peer) && peer.Joined) SendBaseline(peer);
+        }
+
+        private void SendBaseline(HostPeerState peer)
+        {
+            var baseline = _game.BuildBaseline() ?? Array.Empty<byte>();
+            if (baseline.Length > ProtocolConstants.MaxBaselineBytes) throw new InvalidOperationException("baseline exceeds MaxBaselineBytes");
+            uint id = ++_baselineCounter;
+            var chunks = BaselineReassembler.Split(baseline, out var count);
+            var begin = new BaselineBeginMsg
+            {
+                BaselineId = id,
+                HostTick = _hostTick,
+                UncompressedSize = (uint)baseline.Length,
+                Crc32 = Crc32.Compute(baseline),
+                ChunkCount = count,
+                Compressed = false
+            };
+            Send(peer.PlayerId, PacketChannel.Baseline, PacketDelivery.ReliableUnordered, begin.Encode());
+            for (int i = 0; i < chunks.Length; i++)
+            {
+                var chunk = new BaselineChunkMsg { BaselineId = id, Index = (ushort)i, Data = chunks[i] };
+                Send(peer.PlayerId, PacketChannel.Baseline, PacketDelivery.ReliableUnordered, chunk.Encode());
+            }
+            Send(peer.PlayerId, PacketChannel.Baseline, PacketDelivery.ReliableUnordered, new BaselineEndMsg { BaselineId = id, HostTick = _hostTick }.Encode());
+            peer.LastBaselineId = id;
+            BaselineSent?.Invoke(peer.PlayerId, id.ToString());
+        }
+
+        private uint NowMs() => (uint)(_clock * 1000f);
+
+        private void Send(byte peerId, PacketChannel channel, PacketDelivery delivery, byte[] data)
+        {
+            if (State == SessionState.Closed) return;
+            _transport.Send(peerId, channel, delivery, data);
+        }
+
+        private void Broadcast(PacketChannel channel, PacketDelivery delivery, byte[] data)
+        {
+            foreach (var p in _peers.Values) if (p.Joined) Send(p.PlayerId, channel, delivery, data);
+        }
+
+        private void SetState(SessionState state)
+        {
+            if (State == state) return;
+            State = state;
+            StateChanged?.Invoke(state);
+        }
+
+        private static void FillRandom(byte[] buffer)
+        {
+            using (var rng = System.Security.Cryptography.RandomNumberGenerator.Create()) rng.GetBytes(buffer);
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _transport.PeerConnected -= OnPeerConnected;
+            _transport.PeerDisconnected -= OnPeerDisconnected;
+            _transport.PacketReceived -= OnPacketReceived;
+        }
+    }
+}
