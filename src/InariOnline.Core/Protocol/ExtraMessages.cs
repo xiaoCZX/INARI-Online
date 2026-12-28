@@ -229,3 +229,23 @@ namespace InariOnline.Core.Protocol
         }
     }
 }
+
+namespace InariOnline.Core.Protocol
+{
+    /// <summary>房主→客人：本轮游戏结束（房主退出存档回到标题），请客人退出存档回到标题但保持在房间里，等房主再次开始。</summary>
+    public sealed class ReturnToLobbyMsg
+    {
+        public string Reason = string.Empty;
+        public byte[] Encode()
+        {
+            var w = new PacketWriter(64); w.WriteByte((byte)MsgId.ReturnToLobby); w.WriteString(Reason ?? string.Empty, ProtocolConstants.MaxStringBytes); return w.ToArray();
+        }
+        public static bool TryDecode(PacketReader r, out ReturnToLobbyMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadString(ProtocolConstants.MaxStringBytes, out var reason) || !r.IsAtEnd) return false;
+            msg = new ReturnToLobbyMsg { Reason = reason };
+            return true;
+        }
+    }
+}

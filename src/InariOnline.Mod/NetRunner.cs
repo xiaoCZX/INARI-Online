@@ -9,6 +9,7 @@ using InariOnline.Game.Coop;
 using InariOnline.Steam;
 using UnityEngine;
 using UnityEngine.InputSystem;
+using UnityEngine.SceneManagement;
 
 namespace InariOnline.Mod
 {
@@ -295,7 +296,8 @@ namespace InariOnline.Mod
             try
             {
                 var gm = Singleton<GameManager>.Instance;
-                if (gm == null || gm.PlayMode != PlayMode.GameMode) return; // 退出存档/主菜单/加载等非游戏模式不显示名牌
+                // 只在真正处于关卡游戏模式时显示名牌：IsGameMode() 同时排除加载中；主菜单场景已加载时强制隐藏（标题页绝不显示）
+                if (gm == null || !gm.IsGameMode() || OnlineRuntime.IsMainMenuSceneLoaded()) return;
                 Camera cam = gm.MainCamera != null ? gm.MainCamera : Camera.main;
                 if (cam == null) return;
                 if (role == LobbyRole.Host)
@@ -645,10 +647,19 @@ namespace InariOnline.Mod
                 y += 60f;
                 Label(0f, ref y, W, Muted("剧情与房主同步：加入房间时执行一次，跳过房主已过的剧情并传送到房主位置。"), BodyScale, null, 6f);
                 if (Button(new Rect(0f, y, gh, 54f), "离开房间", true, true)) OnlineRuntime.LeaveFromUi();
+                if (OnlineRuntime.CanEnterGameFromPanel)
+                {
+                    if (Button(new Rect(gh + 12f, y, gh, 54f), "进入游戏")) OnlineRuntime.EnterGameFromPanel();
+                }
                 y += 66f;
                 string status;
                 string sub;
-                if (OnlineRuntime.ClientInGame)
+                if (OnlineRuntime.CanEnterGameFromPanel)
+                {
+                    status = Teal("房主已经开始游戏，你还在标题页");
+                    sub = Muted("点击上方“进入游戏”即可回到房主的游戏中。");
+                }
+                else if (OnlineRuntime.ClientInGame)
                 {
                     status = Success("已进入游戏：你的操作正在同步给房主");
                     sub = Muted("好友操作会显示在房主世界中；客人端独立世界同步仍在开发中。");

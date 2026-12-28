@@ -80,6 +80,7 @@ namespace InariOnline.Core.Net
         public event Action<CutsceneSyncMsg> CutsceneSyncReceived;
         public event Action<ChatBroadcastMsg> ChatBroadcastReceived;
         public event Action<StorySyncMsg> StorySyncReceived;
+        public event Action<ReturnToLobbyMsg> ReturnedToLobbyReceived;
 
         public ClientSession(IPacketTransport transport, IClientGame game, ClientOptions options)
         {
@@ -245,6 +246,20 @@ namespace InariOnline.Core.Net
                     break;
                 case MsgId.StorySyncData:
                     if (StorySyncMsg.TryDecode(r, out var ss)) StorySyncReceived?.Invoke(ss); else InvalidPackets++;
+                    break;
+                case MsgId.ReturnToLobby:
+                    if (ReturnToLobbyMsg.TryDecode(r, out var rl))
+                    {
+                        if (State == SessionState.InGame || State == SessionState.Loading)
+                        {
+                            _syncRequestOutstanding = false;
+                            _hasSnapshot = false;
+                            _lastSnapshotSeq = 0;
+                            SetState(SessionState.Lobby);
+                        }
+                        ReturnedToLobbyReceived?.Invoke(rl);
+                    }
+                    else InvalidPackets++;
                     break;
                 default:
                     UnknownPackets++;

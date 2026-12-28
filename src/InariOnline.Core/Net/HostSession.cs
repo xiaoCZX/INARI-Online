@@ -387,6 +387,32 @@ namespace InariOnline.Core.Net
             if (State == SessionState.Loading && AllJoinedLoaded()) StartSession();
         }
 
+        /// <summary>
+        /// 本轮游戏结束但房间保留（房主退出存档回到标题）：通知客人退出存档回标题，但不断开隧道、不移除玩家；
+        /// 会话状态回到 Lobby，重置各客人的 Ready/Loaded，房主再次进入游戏时可重新 BeginLoad/StartSession。
+        /// </summary>
+        public bool SuspendSessionToLobby(string reason)
+        {
+            if (State != SessionState.InGame && State != SessionState.Loading) return false;
+            var bytes = new ReturnToLobbyMsg { Reason = reason ?? string.Empty }.Encode();
+            foreach (var p in _peers.Values)
+            {
+                if (!p.Joined) continue;
+                Send(p.PlayerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, bytes);
+            }
+            foreach (var p in _peers.Values)
+            {
+                if (!p.Joined) continue;
+                p.Ready = false;
+                p.Loaded = false;
+                p.LastConsumedInputSeq = 0;
+            }
+            _tickAccumulator = 0f;
+            _snapshotSeq = 0;
+            SetState(SessionState.Lobby);
+            return true;
+        }
+
         public void EndSession(string message = "host ended session")
         {
             if (State == SessionState.Closed) return;

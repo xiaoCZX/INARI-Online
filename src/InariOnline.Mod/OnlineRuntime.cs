@@ -126,7 +126,6 @@ namespace InariOnline.Mod
         private static float _nextBossScan;
         private static bool _hostSelfInBoss;
         private static float _gatherNoticeUntil;
-        private static float _hostLeavePendingAt;
         private static float _guestAutoLeaveAt;
         public static bool SelfInBossFight { get; private set; }
         public static bool BossFightActive { get; private set; }
@@ -296,6 +295,44 @@ namespace InariOnline.Mod
             return SessionRules.FromOptions(cfg.MaxPlayers.Value, cfg.DeathMode.Value, cfg.BuildPenaltyOptions(), cfg.BuildCatchUpOptions(), cfg.BuildBalanceOptions(), cfg.CoopCutsceneAllPlayers.Value);
         }
 
+        public static bool IsMainMenuSceneLoaded()
+        {
+            try
+            {
+                var gm = Singleton<GameManager>.Instance;
+                if (gm == null || gm.GameSettingManager == null || gm.GameSettingManager.MainMenuScene == null) return false;
+                string menuScene = gm.GameSettingManager.MainMenuScene.SceneReference.Name;
+                if (string.IsNullOrEmpty(menuScene)) return false;
+                var sc = SceneManager.GetSceneByName(menuScene);
+                return sc.IsValid() && sc.isLoaded;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        public static bool IsLocalInGameMode()
+        {
+            try
+            {
+                var gm = Singleton<GameManager>.Instance;
+                return gm != null && gm.IsGameMode();
+            }
+            catch (Exception) { return false; }
+        }
+
+        public static bool CanEnterGameFromPanel => Role == LobbyRole.Guest && _clientSession != null && _clientSession.State == SessionState.InGame && !IsLocalInGameMode();
+        public static bool CanHostReenterGame => Role == LobbyRole.Host && _hostSession != null && _hostSession.State == SessionState.Lobby && !IsLocalInGameMode();
+
+        /// <summary>客人在标题页点击“进入游戏”：自动重新进入房主正在进行的游戏。</summary>
+        public static void EnterGameFromPanel()
+        {
+            if (!CanEnterGameFromPanel || _clientGame == null) return;
+            Status = "正在进入游戏……";
+            _clientGame.EnterGameFromPanel();
+        }
+
         private static bool IsGameMode(out string activeScene)
         {
             activeScene = string.Empty;
@@ -436,17 +473,22 @@ namespace InariOnline.Mod
         {
             try
             {
-                if (playerId == 0) return Lobby != null ? SteamGateway.LocalPersonaName : "房主";
+                // 房主端 P0 就是本机玩家；客人端 P0 是房主，必须从大厅成员数据里按槽位 0 取房主昵称（不能返回客人自己的名字）
+                if (playerId == 0 && Role == LobbyRole.Host) return SteamGateway.LocalPersonaName;
                 if (Lobby != null)
                 {
                     var members = Lobby.GetMembers();
                     string slot = playerId.ToString(CultureInfo.InvariantCulture);
                     for (int i = 0; i < members.Count; i++)
-                        if (members[i].Slot == slot || (members[i].IsHost && playerId == 0)) return members[i].Name;
+                        if (members[i].Slot == slot) return members[i].Name;
+                    if (playerId == 0)
+                        for (int i = 0; i < members.Count; i++)
+                            if (members[i].IsHost) return members[i].Name;
                 }
             }
             catch (Exception) { }
-            return playerId == 0 ? "房主" : "队友" + playerId;
+            if (playerId == 0) return Role == LobbyRole.Host ? SteamGateway.LocalPersonaName : "房主";
+            return "队友" + playerId;
         }
 
         private static void ResetGatherState()
@@ -787,22 +829,24 @@ namespace InariOnline.Mod
                 }
                 if (!inGame && _hostWasInGameMode)
                 {
-                    bool hostReturnedToMenu = false;
-                    try { var gm0 = Singleton<GameManager>.Instance; hostReturnedToMenu = gm0 != null && gm0.PlayMode == PlayMode.MenuMode; } catch (Exception) { }
-                    if (hostReturnedToMenu && Lobby != null && Lobby.Role == LobbyRole.Host)
+                    bool hostReturnedToMenu = IsMainMenuSceneLoaded();
+                    if (!hostReturnedToMenu)
                     {
-                        InariOnlinePlugin.Log.LogInfo("[Session] 检测到房主退出存档回到主菜单，结束联机会话并通知客人退出");
-                        HostBroadcastSystemChat("房主结束了游戏，房间即将关闭");
-                        try { _hostSession?.EndSession("房主结束了游戏"); } catch (Exception) { }
-                        _hostLeavePendingAt = Time.unscaledTime + 0.8f;
+                        try { var gm0 = Singleton<GameManager>.Instance; hostReturnedToMenu = gm0 != null && gm0.PlayMode == PlayMode.MenuMode; } catch (Exception) { }
+                    }
+                    if (hostReturnedToMenu && Lobby != null && Lobby.Role == LobbyRole.Host && _hostSession != null &&
+                        (_hostSession.State == SessionState.InGame || _hostSession.State == SessionState.Loading))
+                    {
+                        InariOnlinePlugin.Log.LogInfo("[Session] 检测到房主退出存档回到标题：本轮结束，房间保持开放（客人回到标题页但仍留在房间）");
+                        HostBroadcastSystemChat("房主结束了本轮游戏，房间保持开放");
+                        try { _hostSession.SuspendSessionToLobby("房主结束了本轮游戏"); } catch (Exception) { }
+                        try { _hostGame?.ResetRound(); } catch (Exception) { }
+                        ResetGatherState();
+                        _hostBeginLoadPending = false;
+                        Status = "房主已退出游戏，房间保持开放；再次开始游戏时好友可重新进入";
                     }
                 }
                 _hostWasInGameMode = inGame;
-                if (_hostLeavePendingAt > 0f && Time.unscaledTime >= _hostLeavePendingAt)
-                {
-                    _hostLeavePendingAt = 0f;
-                    LeaveFromUi("已退出游戏，房间已关闭");
-                }
                 if (_hostBeginLoadPending && _hostSession != null && _hostSession.State == SessionState.Lobby && _hostSession.JoinedPlayerCount > 0 && inGame)
                 {
                     TryBeginHostLoad(sceneName);
@@ -1079,6 +1123,7 @@ namespace InariOnline.Mod
                 InariOnlinePlugin.Log.LogInfo($"[Session] 房主会话状态 -> {st}");
                 if (st == SessionState.Loading) { Status = "游戏已开始，等待好友进入游戏……"; HostBroadcastSystemChat("房主开始了游戏"); }
                 else if (st == SessionState.InGame) { Status = "游戏进行中：好友角色已进入你的世界（输入同步）"; HostBroadcastSystemChat("全员已进入游戏，合作开始！"); }
+                else if (st == SessionState.Lobby) { Status = "房间开放中：等待房主再次开始游戏，好友仍在房间内"; }
             };
             _hostSession.BaselineSent += (pid, id) =>
             {
@@ -1235,6 +1280,17 @@ namespace InariOnline.Mod
                 if (_clientGame != null) _clientGame.ApplyStorySync(msg);
                 InariOnlinePlugin.Log.LogInfo($"[StorySync] 客人收到剧情同步数据：场景={msg.Scene} 记录={msg.PlayedKeys.Length} 条，开关={(InariOnlinePlugin.Cfg.SyncStoryWithHost.Value ? "开" : "关")}");
             };
+            _clientSession.ReturnedToLobbyReceived += msg =>
+            {
+                InariOnlinePlugin.Log.LogInfo("[Session] 房主结束了本轮游戏：客人退出存档回到标题页，但保留在房间内");
+                try { _clientGame?.ExitSaveToMainMenu(); } catch (Exception) { }
+                try { _clientGame?.ResetForNextRound(); } catch (Exception) { }
+                PendingInvite = null; PendingInviteDeadline = 0f;
+                ResetGatherState();
+                CanGoToBoss = false; SelfInBossFight = false; BossFightActive = false;
+                Status = "房主结束了本轮游戏，房间保持开放，等待房主再次开始游戏";
+                AddLocalSystemChat("房主结束了本轮游戏，房间保持开放，等待房主再次开始");
+            };
             _clientSession.ChatBroadcastReceived += msg =>
             {
                 if (msg == null) return;
@@ -1312,7 +1368,6 @@ namespace InariOnline.Mod
             _hostGame = null;
             _hostBeginLoadPending = false;
             _hostWasInGameMode = false;
-            _hostLeavePendingAt = 0f;
             _hostPeers.Clear();
             if (_hostTransport != null) { try { _hostTransport.Dispose(); } catch { } _hostTransport = null; }
             if (_hostPump != null) { try { _hostPump.Dispose(); } catch { } _hostPump = null; }

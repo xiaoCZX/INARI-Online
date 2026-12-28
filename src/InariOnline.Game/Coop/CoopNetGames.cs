@@ -172,6 +172,20 @@ namespace InariOnline.Game.Coop
             return msg;
         }
 
+        /// <summary>一轮游戏结束回到房间（房间不关闭）：移除本轮为客人生成的克隆角色，保留已加入玩家列表，下一轮重新生成。</summary>
+        public void ResetRound()
+        {
+            foreach (var p in new List<byte>(_spawned))
+            {
+                _lastPos.Remove(p);
+                _lastVel.Remove(p);
+                PlayerCloneService.Despawn(p);
+            }
+            _spawned.Clear();
+            _lastCollectTime = -1f;
+            CoopLog.I("[NetGame] 本轮结束：已清理客人克隆角色，房间与已加入玩家保留");
+        }
+
         public void OnSessionStarted(SessionRules rules)
         {
             Rules = rules ?? new SessionRules();
@@ -213,6 +227,7 @@ namespace InariOnline.Game.Coop
         private bool _joinSyncCompleted;      // 首次加入同步（跳过房主已过剧情 + 传送到房主位置）是否已完成
         private bool _allowSnapshotTeleport = true; // 仅在首次加入同步时用快照位置对齐一次
         public StorySyncMsg PendingStorySync { get; private set; }
+        public StorySyncMsg LastStorySync { get; private set; }
         public bool SyncStoryEnabled { get; set; } = true;
         public string HostSceneName => _hostSceneName;
         public string SceneSyncInfo => $"hostScene={_hostSceneName} synced={_sceneSynced} moveCount={_sceneSyncMoveCount} teleports={_teleportCount}";
@@ -282,6 +297,42 @@ namespace InariOnline.Game.Coop
             catch (Exception ex)
             {
                 CoopLog.W("[HostView] 更新房主角色镜像异常：" + ex.Message);
+            }
+        }
+
+        /// <summary>一轮结束回到房间后，重置“首次加入同步”状态，下一轮/重新进入游戏时再次执行剧情+场景+传送同步。</summary>
+        public void ResetForNextRound()
+        {
+            _joinSyncCompleted = false;
+            _allowSnapshotTeleport = true;
+            _storySyncApplied = false;
+            _sceneSynced = false;
+            _lastRequestedHostScene = string.Empty;
+            _lastLoggedHostScene = string.Empty;
+            _sceneSyncMoveCount = 0;
+            PendingStorySync = SyncStoryEnabled ? LastStorySync : null;
+            CoopRemotePlayerView.Destroy();
+            CoopLog.I("[Session] 客人已回到房间，等待房主再次开始游戏（进入游戏时会重新同步）");
+        }
+
+        /// <summary>房主已经开始游戏而客人还在标题页时，点击“进入游戏”按钮后调用。</summary>
+        public void EnterGameFromPanel()
+        {
+            try
+            {
+                var gm = Singleton<GameManager>.Instance;
+                if (gm == null) return;
+                if (gm.PlayMode == PlayMode.GameMode) return;
+                ResetForNextRound();
+                string scene = string.Empty;
+                if (LastStorySync != null && !string.IsNullOrEmpty(LastStorySync.Scene)) scene = LastStorySync.Scene;
+                else if (!string.IsNullOrEmpty(_hostSceneName)) scene = _hostSceneName;
+                CoopLog.I($"[Session] 客人点击“进入游戏”，目标场景 {scene}（存档/剧情同步随后执行）");
+                AutoEnterGame(scene);
+            }
+            catch (Exception ex)
+            {
+                CoopLog.W("[Session] 进入游戏异常：" + ex.GetType().Name + ": " + ex.Message);
             }
         }
 
@@ -365,6 +416,7 @@ namespace InariOnline.Game.Coop
         public void ApplyStorySync(StorySyncMsg msg)
         {
             if (msg == null) return;
+            LastStorySync = msg;
             if (!SyncStoryEnabled)
             {
                 PendingStorySync = null;
