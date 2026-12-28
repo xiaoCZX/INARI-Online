@@ -52,7 +52,7 @@ namespace InariOnline.Mod
             BalanceHealthPerExtraPlayer = cfg.Bind("Rules.CoopBalance", "HealthBonusPerAdditionalPlayer", 50f, "PerAdditionalPlayer 模式：每多 1 名玩家的怪物血量增幅（默认 50%）。");
             BalancePoisePerExtraPlayer = cfg.Bind("Rules.CoopBalance", "PoiseBonusPerAdditionalPlayer", 25f, "PerAdditionalPlayer 模式：每多 1 名玩家的怪物韧性条增幅（默认 25%）。");
             AllowUnverifiedGameBuild = cfg.Bind("Debug", "AllowUnverifiedGameBuild", false, "仅开发用：允许未登记在支持列表中的游戏构建进入联机（仍只能与完全相同指纹的玩家互联）。");
-            ShowOverlay = cfg.Bind("Diagnostics", "ShowOverlay", true, "显示联机诊断覆盖层（F9 切换）。");
+            ShowOverlay = cfg.Bind("Diagnostics", "ShowOverlay", false, "启动时显示联机诊断覆盖层（F9 切换）。");
             ShowLobbyPanel = cfg.Bind("Diagnostics", "ShowLobbyPanel", true, "启动时显示联机大厅面板（F8 切换）。");
             ForceRelay = cfg.Bind("Debug", "ForceRelay", false, "仅测试用：关闭 ICE 直连，强制走 Steam Datagram Relay 中继。");
             AutoHostLobby = cfg.Bind("Debug", "AutoHostLobby", false, "仅测试用：Steam 就绪后自动创建 2 人大厅并启动隧道监听。");

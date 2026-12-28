@@ -32,7 +32,8 @@ foreach ($f in $files) {
 }
 $liteNet = Join-Path $env:USERPROFILE ".nuget\packages\litenetlib\1.3.5\lib\netstandard2.1\LiteNetLib.dll"
 Copy-Item $liteNet (Join-Path $dist "LiteNetLib.dll") -Force
-Copy-Item (Join-Path $root "assets\fonts\zpix.ttf") (Join-Path $dist "zpix.ttf") -Force
+Copy-Item (Join-Path $root "assets\fonts\zpix-atlas.png") (Join-Path $dist "zpix-atlas.png") -Force
+Copy-Item (Join-Path $root "assets\fonts\zpix-atlas.tsv") (Join-Path $dist "zpix-atlas.tsv") -Force
 Copy-Item (Join-Path $root "assets\fonts\README.md") (Join-Path $dist "zpix-LICENSE-NOTICE.md") -Force
 
 # 白名单断言：禁止任何游戏文件或 Valve 原生库进入发布包
