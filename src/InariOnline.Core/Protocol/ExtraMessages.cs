@@ -161,3 +161,51 @@ namespace InariOnline.Core.Protocol
         }
     }
 }
+
+namespace InariOnline.Core.Protocol
+{
+    /// <summary>
+    /// 房主→客人（仅在客人加入房间/开局时发送一次）：剧情同步数据。
+    /// 包含房主当前场景、重生点坐标（非零时游戏原生会跳过已进入过场景的入场自动剧情），
+    /// 以及房主存档 InGameData 中所有已播放时间线（*_IsPlayed=true）的记录键。
+    /// 客人“剧情与房主同步”开启时把这些记录写入本地存档并传送到房主位置，从而跳过房主已经过的剧情。
+    /// </summary>
+    public sealed class StorySyncMsg
+    {
+        public const int MaxPlayedKeys = 4096;
+        public const int MaxKeyBytes = 160;
+        public float SpawnX, SpawnY, SpawnZ;
+        public string Scene = string.Empty;
+        public string[] PlayedKeys = new string[0];
+
+        public byte[] Encode()
+        {
+            var keys = PlayedKeys ?? new string[0];
+            var w = new PacketWriter(64 + keys.Length * 24);
+            w.WriteByte((byte)MsgId.StorySyncData);
+            w.WriteFloat(SpawnX); w.WriteFloat(SpawnY); w.WriteFloat(SpawnZ);
+            w.WriteString(Scene ?? string.Empty, ProtocolConstants.MaxStringBytes);
+            w.WriteUShort((ushort)MathfMin(keys.Length, MaxPlayedKeys));
+            for (int i = 0; i < keys.Length && i < MaxPlayedKeys; i++) w.WriteString(keys[i] ?? string.Empty, MaxKeyBytes);
+            return w.ToArray();
+        }
+
+        private static int MathfMin(int a, int b) => a < b ? a : b;
+
+        public static bool TryDecode(PacketReader r, out StorySyncMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadFloat(out var sx) || !r.TryReadFloat(out var sy) || !r.TryReadFloat(out var sz) ||
+                !r.TryReadString(ProtocolConstants.MaxStringBytes, out var scene) || !r.TryReadUShort(out var count) || count > MaxPlayedKeys) return false;
+            var keys = new string[count];
+            for (int i = 0; i < count; i++)
+            {
+                if (!r.TryReadString(MaxKeyBytes, out var key)) return false;
+                keys[i] = key;
+            }
+            if (!r.IsAtEnd) return false;
+            msg = new StorySyncMsg { SpawnX = sx, SpawnY = sy, SpawnZ = sz, Scene = scene, PlayedKeys = keys };
+            return true;
+        }
+    }
+}

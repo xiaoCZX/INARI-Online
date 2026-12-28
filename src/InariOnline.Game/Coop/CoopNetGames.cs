@@ -1,5 +1,7 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
+using System.Reflection;
 using System.Text;
 using DHUtil;
 using DHUtil.Scenario;
@@ -123,6 +125,53 @@ namespace InariOnline.Game.Coop
             return Encoding.UTF8.GetBytes(_sceneName ?? string.Empty);
         }
 
+        /// <summary>
+        /// 剧情同步数据（仅客人加入房间/开局时由房主发送一次）：房主当前场景 + 重生点坐标（非零可让游戏原生跳过入场自动剧情）
+        /// + 房主 InGameData 中所有已播放时间线记录（*_IsPlayed=true）。
+        /// </summary>
+        public StorySyncMsg BuildStorySync()
+        {
+            var msg = new StorySyncMsg();
+            try
+            {
+                var gm = Singleton<GameManager>.Instance;
+                if (gm == null || gm.DataManager == null) return msg;
+                var og = gm.DataManager.OutGameData;
+                if (og != null)
+                {
+                    Vector3 spawn = og.SpawnPoint;
+                    if (spawn == Vector3.zero && gm.PlayerStateMachine != null) spawn = gm.PlayerStateMachine.transform.position;
+                    msg.SpawnX = spawn.x; msg.SpawnY = spawn.y; msg.SpawnZ = spawn.z;
+                    msg.Scene = og.CurrentSceneName ?? string.Empty;
+                }
+                if (string.IsNullOrEmpty(msg.Scene)) { try { msg.Scene = SceneManager.GetActiveScene().name; } catch (Exception) { } }
+
+                var keys = new List<string>();
+                try
+                {
+                    var field = typeof(DataManager).GetField("_currentInGameSaveData", BindingFlags.Instance | BindingFlags.NonPublic);
+                    var dict = field != null ? field.GetValue(gm.DataManager) as IDictionary : null;
+                    if (dict != null)
+                    {
+                        foreach (DictionaryEntry kv in dict)
+                        {
+                            string key = kv.Key as string;
+                            if (key == null || !key.EndsWith("_IsPlayed", StringComparison.Ordinal)) continue;
+                            if (kv.Value is bool b && b) keys.Add(key);
+                            if (keys.Count >= StorySyncMsg.MaxPlayedKeys) break;
+                        }
+                    }
+                }
+                catch (Exception ex) { CoopLog.W("[StorySync] 读取房主已播放剧情记录失败：" + ex.Message); }
+                msg.PlayedKeys = keys.ToArray();
+            }
+            catch (Exception ex)
+            {
+                CoopLog.W("[StorySync] 构建剧情同步数据异常：" + ex.Message);
+            }
+            return msg;
+        }
+
         public void OnSessionStarted(SessionRules rules)
         {
             Rules = rules ?? new SessionRules();
@@ -159,6 +208,9 @@ namespace InariOnline.Game.Coop
         private int _sceneSyncMoveCount;
         private int _teleportCount;
         private string _lastRequestedHostScene = string.Empty;
+        private bool _storySyncApplied;
+        public StorySyncMsg PendingStorySync { get; private set; }
+        public bool SyncStoryEnabled { get; set; } = true;
         public string HostSceneName => _hostSceneName;
         public string SceneSyncInfo => $"hostScene={_hostSceneName} synced={_sceneSynced} moveCount={_sceneSyncMoveCount} teleports={_teleportCount}";
         public Snapshot LastSnapshot { get; private set; }
@@ -249,6 +301,63 @@ namespace InariOnline.Game.Coop
             catch (Exception) { return false; }
         }
 
+        /// <summary>收到房主发来的剧情同步数据（只在客人加入房间/开局时到达一次）。</summary>
+        public void ApplyStorySync(StorySyncMsg msg)
+        {
+            if (msg == null) return;
+            if (!SyncStoryEnabled)
+            {
+                PendingStorySync = null;
+                CoopLog.I("[StorySync] 客人关闭了“剧情与房主同步”，忽略房主剧情数据（仍会进行场景/位置同步）");
+                return;
+            }
+            PendingStorySync = msg;
+            _storySyncApplied = false;
+            CoopLog.I($"[StorySync] 收到房主剧情同步：场景={msg.Scene} 重生点=({msg.SpawnX:0.0},{msg.SpawnY:0.0}) 已过剧情记录={msg.PlayedKeys.Length} 条");
+            // 若客人已经在游戏模式且尚未应用，立即尝试写入（场景切换由 TrySyncScene 处理）
+            TryApplyStorySyncToCurrentSave();
+        }
+
+        private void TryApplyStorySyncToCurrentSave()
+        {
+            if (PendingStorySync == null || _storySyncApplied || !SyncStoryEnabled) return;
+            try
+            {
+                var gm = Singleton<GameManager>.Instance;
+                if (gm == null || gm.PlayMode != PlayMode.GameMode || gm.DataManager == null) return;
+                ApplyStoryDataToLocalSave(gm, PendingStorySync);
+                _storySyncApplied = true;
+            }
+            catch (Exception ex)
+            {
+                CoopLog.W("[StorySync] 写入本地存档异常：" + ex.GetType().Name + ": " + ex.Message);
+            }
+        }
+
+        private void ApplyStoryDataToLocalSave(GameManager gm, StorySyncMsg msg)
+        {
+            var dm = gm.DataManager;
+            var dict = new Dictionary<string, object>();
+            if (msg.PlayedKeys != null)
+            {
+                for (int i = 0; i < msg.PlayedKeys.Length; i++)
+                {
+                    string key = msg.PlayedKeys[i];
+                    if (string.IsNullOrEmpty(key) || !key.EndsWith("_IsPlayed", StringComparison.Ordinal)) continue;
+                    dict[key] = true;
+                }
+            }
+            if (dict.Count > 0) dm.SaveInGameDataPartial(dict);
+            var og = dm.OutGameData;
+            if (og != null)
+            {
+                og.SpawnPoint = new Vector3(msg.SpawnX, msg.SpawnY, msg.SpawnZ);
+                if (!string.IsNullOrEmpty(msg.Scene)) og.CurrentSceneName = msg.Scene;
+                dm.SaveOutGameData();
+            }
+            CoopLog.I($"[StorySync] 已将房主已过的剧情记录写入客人本地存档：{dict.Count} 条；重生点设为 ({msg.SpawnX:0.0},{msg.SpawnY:0.0})");
+        }
+
         /// <summary>客人端场景同步：本地场景与房主不一致时，调用游戏原生 MoveScene 切到房主的关卡场景。</summary>
         public void TrySyncScene()
         {
@@ -279,6 +388,11 @@ namespace InariOnline.Game.Coop
                     return; // 已请求切换，等待场景加载完成
                 }
 
+                // 切到房主场景之前，如果还有未应用的剧情同步数据，先写入本地存档（设置非零重生点 + 已播放时间线），让入场剧情被原生跳过
+                if (PendingStorySync != null && SyncStoryEnabled && !_storySyncApplied)
+                {
+                    try { ApplyStoryDataToLocalSave(gm, PendingStorySync); _storySyncApplied = true; } catch (Exception ex) { CoopLog.W("[StorySync] 切场景前写入剧情数据异常：" + ex.Message); }
+                }
                 _lastRequestedHostScene = _hostSceneName;
                 _sceneSyncMoveCount++;
                 _nextSceneSyncTry = Time.unscaledTime + 5f;
@@ -365,6 +479,24 @@ namespace InariOnline.Game.Coop
                 {
                     if (gm.DataManager != null && gm.DataManager.HasSaveDataFile(i)) { slot = i; break; }
                 }
+
+                // 剧情同步（仅在客人加入房间/开局时执行一次）：载入客人存档 → 写入房主已过的剧情记录与重生点 → 直接进入房主的场景
+                if (PendingStorySync != null && SyncStoryEnabled)
+                {
+                    int useSlot = slot >= 0 ? slot : 0;
+                    string targetScene = !string.IsNullOrEmpty(PendingStorySync.Scene) ? PendingStorySync.Scene : (!string.IsNullOrEmpty(_hostSceneName) ? _hostSceneName : hostSceneId);
+                    gm.LoadSlot(useSlot);
+                    ApplyStoryDataToLocalSave(gm, PendingStorySync);
+                    _storySyncApplied = true;
+                    _lastRequestedHostScene = targetScene;
+                    _hostSceneName = targetScene;
+                    try { Singleton<BGMManager>.Instance.BeginLoadRestore(gm.DataManager.OutGameData); } catch (Exception) { }
+                    LastAutoEnterInfo = $"剧情同步进入房主场景 {targetScene}（存档 #{useSlot}）";
+                    CoopLog.I($"[StorySync] 客人加入同步：跳过房主已过的剧情，直接进入房主场景 {targetScene}（使用本地存档 #{useSlot}），随后传送到房主位置");
+                    gm.MoveScene(targetScene, skipTransition: false, isLoad: true);
+                    return;
+                }
+
                 if (slot >= 0)
                 {
                     LastAutoEnterInfo = $"续玩本地存档 {slot}";

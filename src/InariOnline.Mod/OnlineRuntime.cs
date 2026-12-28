@@ -1015,7 +1015,21 @@ namespace InariOnline.Mod
                 if (st == SessionState.Loading) { Status = "游戏已开始，等待好友进入游戏……"; HostBroadcastSystemChat("房主开始了游戏"); }
                 else if (st == SessionState.InGame) { Status = "游戏进行中：好友角色已进入你的世界（输入同步）"; HostBroadcastSystemChat("全员已进入游戏，合作开始！"); }
             };
-            _hostSession.BaselineSent += (pid, id) => InariOnlinePlugin.Log.LogInfo($"[Session] 已向 P{pid} 下发基线 #{id}");
+            _hostSession.BaselineSent += (pid, id) =>
+            {
+                InariOnlinePlugin.Log.LogInfo($"[Session] 已向 P{pid} 下发基线 #{id}");
+                // 剧情同步只在客人加入房间/开局时发送一次：房主当前场景、重生点、已播放过的剧情记录
+                if (_hostGame != null && _hostSession != null && _hostSession.State == SessionState.InGame)
+                {
+                    try
+                    {
+                        var story = _hostGame.BuildStorySync();
+                        _hostSession.SendControl(pid, story.Encode());
+                        InariOnlinePlugin.Log.LogInfo($"[StorySync] 已向 P{pid} 发送剧情同步：场景={story.Scene} 重生点=({story.SpawnX:0.0},{story.SpawnY:0.0}) 已过剧情记录={story.PlayedKeys.Length} 条");
+                    }
+                    catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[StorySync] 发送剧情同步失败：" + ex.Message); }
+                }
+            };
             _hostSession.GatherRequested += pid => HostHandleGatherRequest(pid);
             _hostSession.GatherResponded += (pid, msg) => HostHandleGatherResponse(pid, msg);
             _hostSession.BossGoRequested += pid => HostHandleBossGo(pid);
@@ -1111,7 +1125,7 @@ namespace InariOnline.Mod
 
             // 会话层（M4）
             _clientAdapter = new ClientPacketAdapter(_clientTransport, _clientPump);
-            _clientGame = new CoopClientGame();
+            _clientGame = new CoopClientGame { SyncStoryEnabled = InariOnlinePlugin.Cfg.SyncStoryWithHost.Value };
             _clientGame.OnBeginLoadCallback = scene =>
             {
                 Status = "房主已开始游戏，正在自动进入游戏……";
@@ -1142,6 +1156,11 @@ namespace InariOnline.Mod
                 if (st == SessionState.InGame) { Status = "已进入游戏：你的操作正在同步给房主"; AddLocalSystemChat("已进入游戏，你的操作正在同步给房主"); }
             };
             _clientSession.BaselineApplied += bytes => InariOnlinePlugin.Log.LogInfo($"[Session] 客人收到基线 {bytes.Length} 字节");
+            _clientSession.StorySyncReceived += msg =>
+            {
+                if (_clientGame != null) _clientGame.ApplyStorySync(msg);
+                InariOnlinePlugin.Log.LogInfo($"[StorySync] 客人收到剧情同步数据：场景={msg.Scene} 记录={msg.PlayedKeys.Length} 条，开关={(InariOnlinePlugin.Cfg.SyncStoryWithHost.Value ? "开" : "关")}");
+            };
             _clientSession.ChatBroadcastReceived += msg =>
             {
                 if (msg == null) return;

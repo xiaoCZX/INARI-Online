@@ -50,8 +50,8 @@ namespace InariOnline.Mod
             _file = cfg;
             Enabled = cfg.Bind("General", "Enabled", true, "模组总开关；关闭后等同原版单机。");
             MaxPlayers = cfg.Bind(new ConfigDefinition("Network", "MaxPlayers"), 2, new ConfigDescription("房间人数上限（含房主）。v1 先验收 2 人合作，允许 2–4。", new AcceptableValueRange<int>(2, 4)));
-            SyncStoryWithHost = cfg.Bind("Story", "SyncStoryWithHost", true, "剧情与房主同步：自动跳过房主已经看过的剧情；联机中共同推进的新剧情仍会展示（除非手动跳过）。");
-            CoopCutsceneAllPlayers = cfg.Bind("Story", "CoopCutsceneAllPlayers", false, "全员共同剧情（房间只在房主设置生效，默认关闭）：开启后任意一人触发新剧情时，所有玩家同时展示同一段剧情。");
+            SyncStoryWithHost = cfg.Bind("Story", "SyncStoryWithHost", true, "剧情与房主同步（仅在客人加入房间时执行一次）：跳过房主已经过的剧情，并把客人传送到房主位置。");
+            CoopCutsceneAllPlayers = cfg.Bind("Story", "CoopCutsceneAllPlayers", false, "（已停用）旧的全员共同剧情开关，保留字段仅为兼容。");
             BalanceEnabled = cfg.Bind("Rules.CoopBalance", "Enabled", false, "联机平衡（可选，默认关闭）：开启后对怪物血量与韧性条应用下面的增幅。");
             BalanceMode = cfg.Bind("Rules.CoopBalance", "Mode", CoopBalanceMode.PerAdditionalPlayer, "增幅方式：Fixed（固定值，与人数无关）/ PerAdditionalPlayer（每多加入 1 名客人增加一份）。");
             BalanceHealthUnit = cfg.Bind("Rules.CoopBalance", "HealthUnit", CoopBonusUnit.Percent, "怪物血量增幅单位：Percent（百分比）/ Flat（固定数值）。");

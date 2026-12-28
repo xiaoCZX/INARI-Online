@@ -79,6 +79,7 @@ namespace InariOnline.Core.Net
         public event Action<GatherStateMsg> GatherStateReceived;
         public event Action<CutsceneSyncMsg> CutsceneSyncReceived;
         public event Action<ChatBroadcastMsg> ChatBroadcastReceived;
+        public event Action<StorySyncMsg> StorySyncReceived;
 
         public ClientSession(IPacketTransport transport, IClientGame game, ClientOptions options)
         {
@@ -241,6 +242,9 @@ namespace InariOnline.Core.Net
                     break;
                 case MsgId.ChatBroadcast:
                     if (ChatBroadcastMsg.TryDecode(r, out var cb)) ChatBroadcastReceived?.Invoke(cb); else InvalidPackets++;
+                    break;
+                case MsgId.StorySyncData:
+                    if (StorySyncMsg.TryDecode(r, out var ss)) StorySyncReceived?.Invoke(ss); else InvalidPackets++;
                     break;
                 default:
                     UnknownPackets++;
