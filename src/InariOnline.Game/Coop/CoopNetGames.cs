@@ -168,6 +168,36 @@ namespace InariOnline.Game.Coop
                 }
                 catch (Exception ex) { CoopLog.W("[StorySync] 读取房主已播放剧情记录失败：" + ex.Message); }
                 msg.PlayedKeys = keys.ToArray();
+
+                // 游戏功能（解锁）同步：技能（投掷苦无/特殊苦无等）、装备、商店物品、收集/隐藏要素、教程步骤、已解锁重生点、已进入区域、难度
+                var og2 = gm.DataManager.OutGameData;
+                if (og2 != null)
+                {
+                    ushort mask = 0;
+                    if (og2.PlayerSkills != null)
+                    {
+                        foreach (var kv in og2.PlayerSkills)
+                        {
+                            int idx = (int)kv.Key;
+                            if (kv.Value && idx >= 0 && idx < 16) mask |= (ushort)(1 << idx);
+                        }
+                    }
+                    msg.SkillMask = mask;
+                    if (og2.EquippedSkills != null)
+                    {
+                        var eq = new byte[og2.EquippedSkills.Length];
+                        for (int i = 0; i < eq.Length; i++) eq[i] = (byte)og2.EquippedSkills[i];
+                        msg.EquippedSkills = eq;
+                    }
+                    msg.Difficulty = (byte)og2.Difficulty;
+                    msg.UnlockedShopItems = ToArray(og2.UnlockedShopItemIds);
+                    msg.CollectedItems = ToArray(og2.CollectedItemIds);
+                    msg.CollectedHidden = ToArray(og2.CollectedHiddenIds);
+                    msg.SeenTutorialSteps = ToArray(og2.SeenTutorialStepIds);
+                    msg.UnlockedHubs = ToArray(og2.UnlockedHubIDs);
+                    msg.EnteredZones = og2.EnteredZones != null ? og2.EnteredZones.ToArray() : new string[0];
+                    CoopLog.I($"[StorySync] 房主功能解锁状态：技能掩码=0x{mask:X4}（{(IsSkillUnlocked(mask, PlayerSkillType.NormalShuriken) ? "已解锁投掷苦无" : "未解锁投掷苦无")}） 装备槽={msg.EquippedSkills.Length} 商店物品={msg.UnlockedShopItems.Length} 隐藏={msg.CollectedHidden.Length} 教程步骤={msg.SeenTutorialSteps.Length} 重生点={msg.UnlockedHubs.Length}");
+                }
             }
             catch (Exception ex)
             {
@@ -208,6 +238,20 @@ namespace InariOnline.Game.Coop
             var h = PlayerCloneService.Spawn(p, offset, out var error);
             if (h != null) _spawned.Add(p);
             else CoopLog.W($"[NetGame] 为客人 P{p} 生成克隆角色失败：{error}");
+        }
+
+        private static bool IsSkillUnlocked(ushort mask, PlayerSkillType type)
+        {
+            int idx = (int)type;
+            return idx >= 0 && idx < 16 && ((mask >> idx) & 1) != 0;
+        }
+
+        private static string[] ToArray(HashSet<string> set)
+        {
+            if (set == null || set.Count == 0) return new string[0];
+            var arr = new string[set.Count];
+            set.CopyTo(arr);
+            return arr;
         }
 
         /// <summary>一轮游戏结束回到房间（房间不关闭）：移除本轮为客人生成的克隆角色，保留已加入玩家列表，下一轮重新生成。</summary>
@@ -481,11 +525,20 @@ namespace InariOnline.Game.Coop
                 if (gm == null || gm.PlayMode != PlayMode.GameMode || gm.DataManager == null) return;
                 ApplyStoryDataToLocalSave(gm, PendingStorySync);
                 _storySyncApplied = true;
+                // 重新载入当前槽位，让新同步的技能/装备/收集状态在运行时生效（RestoreSlotSession → RehydrateSkillsFromSave）
+                try { gm.LoadSlot(gm.DataManager.OutGameData.SaveDataIndex); } catch (Exception ex2) { CoopLog.W("[StorySync] 重新载入技能状态异常：" + ex2.Message); }
             }
             catch (Exception ex)
             {
                 CoopLog.W("[StorySync] 写入本地存档异常：" + ex.GetType().Name + ": " + ex.Message);
             }
+        }
+
+        private static void UnionInto(HashSet<string> set, string[] items)
+        {
+            if (items == null) return;
+            for (int i = 0; i < items.Length; i++)
+                if (!string.IsNullOrEmpty(items[i])) set.Add(items[i]);
         }
 
         private void ApplyStoryDataToLocalSave(GameManager gm, StorySyncMsg msg)
@@ -503,13 +556,44 @@ namespace InariOnline.Game.Coop
             }
             if (dict.Count > 0) dm.SaveInGameDataPartial(dict);
             var og = dm.OutGameData;
+            int unlockedSkills = 0;
             if (og != null)
             {
                 og.SpawnPoint = new Vector3(msg.SpawnX, msg.SpawnY, msg.SpawnZ);
                 if (!string.IsNullOrEmpty(msg.Scene)) og.CurrentSceneName = msg.Scene;
+
+                // 同步能力解锁：技能（投掷苦无/特殊苦无等）与技能槽装备
+                if (og.PlayerSkills == null) og.PlayerSkills = new Dictionary<PlayerSkillType, bool>();
+                foreach (PlayerSkillType type in Enum.GetValues(typeof(PlayerSkillType)))
+                {
+                    int idx = (int)type;
+                    bool unlocked = idx >= 0 && idx < 16 && ((msg.SkillMask >> idx) & 1) != 0;
+                    og.PlayerSkills[type] = unlocked;
+                    if (unlocked && type != PlayerSkillType.Default && type != PlayerSkillType.test3 && type != PlayerSkillType.test4) unlockedSkills++;
+                }
+                if (msg.EquippedSkills != null && msg.EquippedSkills.Length > 0)
+                {
+                    var oldEquip = og.EquippedSkills;
+                    var newEquip = new PlayerSkillType[Math.Max(msg.EquippedSkills.Length, oldEquip != null ? oldEquip.Length : 1)];
+                    for (int i = 0; i < msg.EquippedSkills.Length; i++) newEquip[i] = (PlayerSkillType)msg.EquippedSkills[i];
+                    og.EquippedSkills = newEquip;
+                }
+                og.Difficulty = (DifficultyLevel)msg.Difficulty;
+                UnionInto(og.UnlockedShopItemIds ?? (og.UnlockedShopItemIds = new HashSet<string>()), msg.UnlockedShopItems);
+                UnionInto(og.CollectedItemIds ?? (og.CollectedItemIds = new HashSet<string>()), msg.CollectedItems);
+                UnionInto(og.CollectedHiddenIds ?? (og.CollectedHiddenIds = new HashSet<string>()), msg.CollectedHidden);
+                UnionInto(og.SeenTutorialStepIds ?? (og.SeenTutorialStepIds = new HashSet<string>()), msg.SeenTutorialSteps);
+                UnionInto(og.UnlockedHubIDs ?? (og.UnlockedHubIDs = new HashSet<string>()), msg.UnlockedHubs);
+                if (og.EnteredZones == null) og.EnteredZones = new List<string>();
+                if (msg.EnteredZones != null)
+                {
+                    for (int i = 0; i < msg.EnteredZones.Length; i++)
+                        if (!string.IsNullOrEmpty(msg.EnteredZones[i]) && !og.EnteredZones.Contains(msg.EnteredZones[i])) og.EnteredZones.Add(msg.EnteredZones[i]);
+                }
                 dm.SaveOutGameData();
             }
-            CoopLog.I($"[StorySync] 已将房主已过的剧情记录写入客人本地存档：{dict.Count} 条；重生点设为 ({msg.SpawnX:0.0},{msg.SpawnY:0.0})");
+            string throwState = ((msg.SkillMask & (1 << (int)PlayerSkillType.NormalShuriken)) != 0) ? "含投掷苦无" : "不含投掷苦无";
+            CoopLog.I($"[StorySync] 已将房主已过的剧情记录写入客人本地存档：{dict.Count} 条；重生点设为 ({msg.SpawnX:0.0},{msg.SpawnY:0.0})；同步能力：已解锁技能 {unlockedSkills} 个（技能掩码 0x{msg.SkillMask:X4}，{throwState}），装备槽 {msg.EquippedSkills.Length}");
         }
 
         /// <summary>客人端场景同步：本地场景与房主不一致时，调用游戏原生 MoveScene 切到房主的关卡场景。</summary>
@@ -550,7 +634,13 @@ namespace InariOnline.Game.Coop
                 // 切到房主场景之前，如果还有未应用的剧情同步数据，先写入本地存档（设置非零重生点 + 已播放时间线），让入场剧情被原生跳过
                 if (PendingStorySync != null && SyncStoryEnabled && !_storySyncApplied)
                 {
-                    try { ApplyStoryDataToLocalSave(gm, PendingStorySync); _storySyncApplied = true; } catch (Exception ex) { CoopLog.W("[StorySync] 切场景前写入剧情数据异常：" + ex.Message); }
+                    try
+                    {
+                        ApplyStoryDataToLocalSave(gm, PendingStorySync);
+                        _storySyncApplied = true;
+                        gm.LoadSlot(gm.DataManager.OutGameData.SaveDataIndex); // 重新恢复技能到运行时
+                    }
+                    catch (Exception ex) { CoopLog.W("[StorySync] 切场景前写入剧情数据异常：" + ex.Message); }
                 }
                 _lastRequestedHostScene = _hostSceneName;
                 _sceneSyncMoveCount++;
@@ -650,6 +740,8 @@ namespace InariOnline.Game.Coop
                     gm.LoadSlot(useSlot);
                     ApplyStoryDataToLocalSave(gm, PendingStorySync);
                     _storySyncApplied = true;
+                    // 再次载入槽位：从已写入同步数据的存档恢复技能/装备到运行时（否则刚跳完剧情仍没有投掷苦无等能力）
+                    gm.LoadSlot(useSlot);
                     _lastRequestedHostScene = targetScene;
                     _hostSceneName = targetScene;
                     try { Singleton<BGMManager>.Instance.BeginLoadRestore(gm.DataManager.OutGameData); } catch (Exception) { }

@@ -153,6 +153,16 @@
   - 房主修改房间规则时同步调用 `HostSession.SetRules`（新加入/下一轮生效）。
 - 所有 UI 布局行高/按钮高度随面板字号自适应（1x=42px、2x=54px、3x=66px 按钮高度；两行成员框按字号计算）；留言板输入框高度与历史区域随留言板字号自适应。
 
+## 3.16 剧情同步附带游戏功能（能力解锁）同步（2026-12-29，协议 v3）
+
+- **问题**：仅同步已播放剧情时，客人跳过了初生点教程，缺少“投掷苦无”等教程解锁能力（以及后续特殊苦无）。
+- **解决**：`StorySyncMsg` 扩展并随加入同步一次发送房主 `OutGameData` 的能力状态：
+  - `PlayerSkills`（技能位掩码，含 NormalShuriken 投掷苦无、Laido、Projectile/ShurikenBlow/Explosive/Guided/Shard/Chain/Transfer 等特殊苦无）、`EquippedSkills`（装备槽）、难度；
+  - `UnlockedShopItemIds`、`CollectedItemIds`、`CollectedHiddenIds`、`SeenTutorialStepIds`、`UnlockedHubIDs`、`EnteredZones`。
+  - 客人开启“剧情与房主同步”时写入本地 `OutGameData` 并保存，然后**再次 `LoadSlot(slot)`** 让 `RestoreSlotSession → RehydrateSkillsFromSave` 把同步后的技能/装备恢复到运行时（否则只写存档不生效）；房主/客人日志输出技能掩码、是否含投掷苦无、装备槽与各集合数量。
+- 协议版本升级为 **3**（旧包不互通）；新增 `StorySyncCodecTests`，共 **93 通过 / 0 失败**。
+- 新增 [docs/06-待测试清单.md](06-待测试清单.md)：把今晚所有未实机验证/半验证项按场景编号整理，明早逐项测试。
+
 ## 4. 尚未实现 / 下一步（按优先级）
 
 1. **E1/E2/E3：双人角色同场与输入接管（最大工作项）**

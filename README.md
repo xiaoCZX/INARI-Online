@@ -35,6 +35,7 @@
 | [docs/03-implementation-plan.md](docs/03-implementation-plan.md) | 实施计划与批次总览：依赖图、排期、人力、完成定义、测试矩阵 |
 | [docs/04-risk-register.md](docs/04-risk-register.md) | 风险登记册与技术决策记录（ADR） |
 | [docs/05-implementation-status.md](docs/05-implementation-status.md) | 实现进度、已验证结果、规则默认值与下一步 |
+| [docs/06-待测试清单.md](docs/06-待测试清单.md) | 待测试项清单（按场景/编号，明早逐项测试用） |
 | [docs/recon/](docs/recon/) | M0 侦察报告与真实符号表 |
 | [docs/sop/](docs/sop/) | M0–M9 每批次的操作规程（SOP） |
 

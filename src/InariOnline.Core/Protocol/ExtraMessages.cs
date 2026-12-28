@@ -165,46 +165,94 @@ namespace InariOnline.Core.Protocol
 namespace InariOnline.Core.Protocol
 {
     /// <summary>
-    /// 房主→客人（仅在客人加入房间/开局时发送一次）：剧情同步数据。
-    /// 包含房主当前场景、重生点坐标（非零时游戏原生会跳过已进入过场景的入场自动剧情），
-    /// 以及房主存档 InGameData 中所有已播放时间线（*_IsPlayed=true）的记录键。
-    /// 客人“剧情与房主同步”开启时把这些记录写入本地存档并传送到房主位置，从而跳过房主已经过的剧情。
+    /// 房主→客人（仅在客人加入房间/开局时发送一次）：剧情同步 + 游戏功能（解锁）同步数据。
+    /// 包含房主当前场景、重生点坐标、已播放时间线记录（*_IsPlayed），以及 OutGameData 中的能力解锁状态：
+    /// 已解锁技能（PlayerSkills，含投掷苦无/特殊苦无等）、已装备技能、已解锁商店物品、已收集道具/隐藏要素、
+    /// 已看教程步骤、已解锁重生点、已进入区域与难度。
+    /// 客人“剧情与房主同步”开启时把这些写入本地存档，从而跳过房主已过的剧情并拥有与房主相同的能力。
     /// </summary>
     public sealed class StorySyncMsg
     {
         public const int MaxPlayedKeys = 4096;
         public const int MaxKeyBytes = 160;
+        public const int MaxSetItems = 2048;
         public float SpawnX, SpawnY, SpawnZ;
         public string Scene = string.Empty;
         public string[] PlayedKeys = new string[0];
+        /// <summary>bit i = PlayerSkillType(i) 已解锁（枚举值 0..15）。</summary>
+        public ushort SkillMask;
+        public byte[] EquippedSkills = new byte[0];
+        public byte Difficulty = 1;
+        public string[] UnlockedShopItems = new string[0];
+        public string[] CollectedItems = new string[0];
+        public string[] CollectedHidden = new string[0];
+        public string[] SeenTutorialSteps = new string[0];
+        public string[] UnlockedHubs = new string[0];
+        public string[] EnteredZones = new string[0];
+
+        private static int Min(int a, int c) => a < c ? a : c;
+
+        private static void WriteKeys(PacketWriter w, string[] keys, int maxCount)
+        {
+            keys = keys ?? new string[0];
+            w.WriteUShort((ushort)Min(keys.Length, maxCount));
+            for (int i = 0; i < keys.Length && i < maxCount; i++) w.WriteString(keys[i] ?? string.Empty, MaxKeyBytes);
+        }
+
+        private static bool TryReadKeys(ref PacketReader r, int maxCount, out string[] keys)
+        {
+            keys = null;
+            if (!r.TryReadUShort(out var count) || count > maxCount) return false;
+            keys = new string[count];
+            for (int i = 0; i < count; i++)
+            {
+                if (!r.TryReadString(MaxKeyBytes, out var k)) return false;
+                keys[i] = k;
+            }
+            return true;
+        }
 
         public byte[] Encode()
         {
             var keys = PlayedKeys ?? new string[0];
-            var w = new PacketWriter(64 + keys.Length * 24);
+            var equip = EquippedSkills ?? new byte[0];
+            var w = new PacketWriter(256 + keys.Length * 24);
             w.WriteByte((byte)MsgId.StorySyncData);
             w.WriteFloat(SpawnX); w.WriteFloat(SpawnY); w.WriteFloat(SpawnZ);
             w.WriteString(Scene ?? string.Empty, ProtocolConstants.MaxStringBytes);
-            w.WriteUShort((ushort)MathfMin(keys.Length, MaxPlayedKeys));
-            for (int i = 0; i < keys.Length && i < MaxPlayedKeys; i++) w.WriteString(keys[i] ?? string.Empty, MaxKeyBytes);
+            WriteKeys(w, keys, MaxPlayedKeys);
+            w.WriteUShort(SkillMask);
+            w.WriteByte((byte)Min(equip.Length, 32));
+            for (int i = 0; i < equip.Length && i < 32; i++) w.WriteByte(equip[i]);
+            w.WriteByte(Difficulty);
+            WriteKeys(w, UnlockedShopItems, MaxSetItems);
+            WriteKeys(w, CollectedItems, MaxSetItems);
+            WriteKeys(w, CollectedHidden, MaxSetItems);
+            WriteKeys(w, SeenTutorialSteps, MaxSetItems);
+            WriteKeys(w, UnlockedHubs, MaxSetItems);
+            WriteKeys(w, EnteredZones, MaxSetItems);
             return w.ToArray();
         }
-
-        private static int MathfMin(int a, int b) => a < b ? a : b;
 
         public static bool TryDecode(PacketReader r, out StorySyncMsg msg)
         {
             msg = null;
             if (!r.TryReadFloat(out var sx) || !r.TryReadFloat(out var sy) || !r.TryReadFloat(out var sz) ||
-                !r.TryReadString(ProtocolConstants.MaxStringBytes, out var scene) || !r.TryReadUShort(out var count) || count > MaxPlayedKeys) return false;
-            var keys = new string[count];
-            for (int i = 0; i < count; i++)
+                !r.TryReadString(ProtocolConstants.MaxStringBytes, out var scene) || !TryReadKeys(ref r, MaxPlayedKeys, out var keys) ||
+                !r.TryReadUShort(out var skillMask) || !r.TryReadByte(out var equipCount) || equipCount > 32) return false;
+            var equip = new byte[equipCount];
+            for (int i = 0; i < equipCount; i++) { if (!r.TryReadByte(out equip[i])) return false; }
+            if (!r.TryReadByte(out var difficulty) ||
+                !TryReadKeys(ref r, MaxSetItems, out var shop) || !TryReadKeys(ref r, MaxSetItems, out var collected) ||
+                !TryReadKeys(ref r, MaxSetItems, out var hidden) || !TryReadKeys(ref r, MaxSetItems, out var tutorial) ||
+                !TryReadKeys(ref r, MaxSetItems, out var hubs) || !TryReadKeys(ref r, MaxSetItems, out var zones) || !r.IsAtEnd) return false;
+            msg = new StorySyncMsg
             {
-                if (!r.TryReadString(MaxKeyBytes, out var key)) return false;
-                keys[i] = key;
-            }
-            if (!r.IsAtEnd) return false;
-            msg = new StorySyncMsg { SpawnX = sx, SpawnY = sy, SpawnZ = sz, Scene = scene, PlayedKeys = keys };
+                SpawnX = sx, SpawnY = sy, SpawnZ = sz, Scene = scene, PlayedKeys = keys,
+                SkillMask = skillMask, EquippedSkills = equip, Difficulty = difficulty,
+                UnlockedShopItems = shop, CollectedItems = collected, CollectedHidden = hidden,
+                SeenTutorialSteps = tutorial, UnlockedHubs = hubs, EnteredZones = zones
+            };
             return true;
         }
     }
