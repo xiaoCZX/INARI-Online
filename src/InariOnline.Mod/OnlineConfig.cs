@@ -23,6 +23,8 @@ namespace InariOnline.Mod
         public ConfigEntry<bool> ShowLobbyPanel { get; }
         public ConfigEntry<bool> ForceRelay { get; }
         public ConfigEntry<bool> AutoHostLobby { get; }
+        public ConfigEntry<bool> EnableCloneExperiment { get; }
+        public ConfigEntry<bool> AutoExperimentClone { get; }
 
         public ConfigEntry<DeathMode> DeathMode { get; }
         public ConfigEntry<bool> DeathPenaltyEnabled { get; }
@@ -56,6 +58,8 @@ namespace InariOnline.Mod
             ShowLobbyPanel = cfg.Bind("Diagnostics", "ShowLobbyPanel", true, "启动时显示联机大厅面板（F8 切换）。");
             ForceRelay = cfg.Bind("Debug", "ForceRelay", false, "仅测试用：关闭 ICE 直连，强制走 Steam Datagram Relay 中继。");
             AutoHostLobby = cfg.Bind("Debug", "AutoHostLobby", false, "仅测试用：Steam 就绪后自动创建 2 人大厅并启动隧道监听。");
+            EnableCloneExperiment = cfg.Bind("Debug", "EnableCloneExperiment", true, "调试：允许在游戏场景中按 F7 生成由脚本输入驱动的客人角色克隆（验证 E1/E2），F6 清除。仅在进入游戏关卡后有效。");
+            AutoExperimentClone = cfg.Bind("Debug", "AutoExperimentClone", false, "仅测试用：检测到房主玩家实体后自动生成实验克隆并驱动脚本输入。");
 
             DeathMode = cfg.Bind("Rules", "DeathMode", CoopRuleDefaults.DefaultDeathMode, "死亡后模式：RespawnAtLastRespawnPoint（模式2，默认：上一重生点复活）/ SpectateUntilNextRespawnPoint（模式1：观战到新重生点激活）。");
             DeathPenaltyEnabled = cfg.Bind("Rules.DeathPenalty", "Enabled", true, "模式2 是否启用死亡惩罚等待（默认开启：死亡后等待一段时间才能复活）。");

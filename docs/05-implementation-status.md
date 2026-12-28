@@ -45,6 +45,27 @@
 - 新重生点激活时：所有死亡玩家立即在新点复活；全员死亡计数清零；强制倒计时取消。
 - “相差两个以上”→ 阈值 `GapThreshold=2`（≥2 可传）；“超过 N 个”→ 强制阈值严格大于 N。
 
+## 3.5 M4 / M5 进展（2026-12-28 追加）
+
+**M4 协议与网络核心（已完成，28 项新测试）**
+- `Core/Protocol`：二进制编解码（控制/输入/快照/基线/实体与事件消息，小端、长度前缀、严格边界与数量上限；截断/恶意 count 均被拒绝）。
+- `Core/Net`：`HostSession`（Join 校验与拒绝原因、Ready/Load 屏障、StartSession、输入消费、20Hz 快照与字节预算裁剪、事件/基线下发、Kick/EndSession、加载超时踢人）与 `ClientSession`（Join、Ready、BeginLoad 自动 LoadComplete、输入冗余帧、快照旧包丢弃、快照看门狗触发 StateSyncRequest、基线重组应用、RTT）。
+- `InputBuffer`（最新样本消费、250ms 重复/中性回退、序号回绕）、`BaselineReassembler`（乱序/重复/缺片超时/CRC 校验）、`Crc32`。
+- 测试：`NetworkCoreTests.cs`、`SessionFlowTests.cs`；总计 **78 通过 / 0 失败**。
+- 尚未接入：把真实 `LiteNetTransport`/`HostPump` 的 `NetPeer` 与 `PlayerId` 映射到 `IPacketTransport` 的适配器（下一步在 Mod/Game 层接）。
+
+**M5 角色、输入与克隆（进行中）**
+- 已实现（编译通过，部分实机验证）：
+  - `Game/Input/InputSampler`：把本地 `PlayerInputController` 采样为 `InputSample`（移动/跳跃/潜行/蓄力为按住状态，攻击/投掷/冲刺/技能等为 `OnInputAction` 按下沿）。
+  - `Game/Input/RemoteInputApplier`：反射调用原生 `Handle*` 私有处理器/属性 setter，把网络输入注入“已断开全局 InputManager 订阅”的 `PlayerInputController`。
+  - `Game/Coop/PlayerCloneService`：`Instantiate` 房主 `PlayerStateMachine` 克隆体 → 禁用相机/AudioListener/Cinemachine → 手动 `OnDisable` 解除克隆体与全局 InputManager 的订阅 → 注册为 `P1`。
+  - 调试实验：游戏关卡内按 `F7` 生成 P1 克隆并施加脚本输入（左右走/周期跳/攻击/冲刺），`F6` 清除；`Debug.AutoExperimentClone` 可自动触发（已修正为仅在 `PlayMode.GameMode` 生效）。实测日志确认可克隆成功且无异常；但**克隆体能否完整跟随原生移动/战斗状态机行动、以及硬编码房主玩家的访问点（`ShurikenComponent.player`、弱点上限、爆炸音效/镜头等）导致的偏差，仍需人工在关卡内验收**。
+- 未完成：客人本地权威门（屏蔽本地世界模拟）、本地移动预测/误差纠偏、把克隆与 `HostSession`/`ClientSession` 接通、修正上述单玩家硬编码访问点。
+
+**Zpix 像素字体（已改为位图图集方案）**
+- 实测 Unity 6 下 `Font.CreateDynamicFontFromOSFont` 对私有/用户级字体不可用（文字不渲染/行高为 0）。改为 `tools/bake_zpix_atlas.py` 预烘焙 7544 字形的 `zpix-atlas.png` + `.tsv`，由 `ZpixBitmapFont` 用 `GUI.DrawTextureWithTexCoords` 逐字绘制；无需安装系统字体。
+- 已截图确认 F8/F9 面板以 Zpix 像素字体 + 像素边框正常显示。`assets/fonts/zpix.ttf` 仅作为烘焙源保留，运行时不再加载。
+
 ## 4. 尚未实现 / 下一步（按优先级）
 
 1. **E1/E2/E3：双人角色同场与输入接管（最大工作项）**

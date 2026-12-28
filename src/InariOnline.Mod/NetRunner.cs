@@ -1,7 +1,10 @@
+using System;
 using System.Globalization;
 using InariOnline.Core.GameBuild;
 using InariOnline.Core.Rules;
 using InariOnline.Game;
+using InariOnline.Game.Coop;
+using InariOnline.Core.Protocol;
 using InariOnline.Steam;
 using UnityEngine;
 using UnityEngine.InputSystem;
@@ -17,6 +20,8 @@ namespace InariOnline.Mod
         private bool _showOverlay;
         private bool _showLobbyPanel;
         private bool _autoHostTried;
+        private bool _autoCloneTried;
+        private bool _cloneExperimentActive;
         private Rect _diagRect = new Rect(24f, 24f, 600f, 660f);
         private Rect _lobbyRect = new Rect(650f, 24f, 600f, 720f);
         private float _diagContentHeight, _lobbyContentHeight;
@@ -40,6 +45,7 @@ namespace InariOnline.Mod
             }
 
             OnlineRuntime.Poll();
+            UpdateCloneExperiment(kb);
 
             if (InariOnlinePlugin.Cfg.AutoHostLobby.Value && !_autoHostTried && OnlineRuntime.Attached && !OnlineRuntime.Busy && OnlineRuntime.Role == LobbyRole.None)
             {
@@ -118,6 +124,75 @@ namespace InariOnline.Mod
             float hw = _theme.Text.MeasureWidth(hint, 1);
             _theme.Text.DrawSingle(width - hw, y + 8f, hint, 1, PixelTheme.ColMuted, 90f);
             y += _theme.Text.LineHeight(2) + 2f;
+        }
+
+        // ------------------------------------------------------------------ F7/F6 客人角色克隆实验（E1/E2）
+
+        private void UpdateCloneExperiment(Keyboard kb)
+        {
+            var cfg = InariOnlinePlugin.Cfg;
+            if (!cfg.EnableCloneExperiment.Value) return;
+            if (kb != null && kb.f7Key.wasPressedThisFrame) StartCloneExperiment();
+            if (kb != null && kb.f6Key.wasPressedThisFrame) StopCloneExperiment();
+            if (_cloneExperimentActive) DriveCloneExperiment();
+            if (cfg.AutoExperimentClone.Value && !_autoCloneTried && IsGameplayReady())
+            {
+                _autoCloneTried = true;
+                InariOnlinePlugin.Log.LogInfo("[Clone] AutoExperimentClone：检测到游戏内玩家，自动开始克隆实验");
+                StartCloneExperiment();
+            }
+        }
+
+        private static bool IsGameplayReady()
+        {
+            try
+            {
+                var gm = Singleton<GameManager>.Instance;
+                return gm != null && gm.PlayMode == PlayMode.GameMode && gm.PlayerStateMachine != null && gm.PlayerStateMachine.gameObject != null && gm.PlayerStateMachine.gameObject.activeInHierarchy;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        private void StartCloneExperiment()
+        {
+            if (_cloneExperimentActive) return;
+            if (!IsGameplayReady())
+            {
+                InariOnlinePlugin.Log.LogWarning("[Clone] 当前不在游戏关卡内（未找到房主玩家实体），无法生成克隆");
+                return;
+            }
+            var h = PlayerCloneService.Spawn(1, new Vector3(1.5f, 0f, 0f), out var error);
+            if (h == null)
+            {
+                InariOnlinePlugin.Log.LogWarning("[Clone] 克隆实验启动失败：" + error);
+                return;
+            }
+            _cloneExperimentActive = true;
+            InariOnlinePlugin.Log.LogInfo("[Clone] 克隆实验已启动：P1 脚本输入（左右移动/周期跳跃/攻击/冲刺）；F6 清除");
+        }
+
+        private void StopCloneExperiment()
+        {
+            if (!_cloneExperimentActive) return;
+            PlayerCloneService.DespawnAll();
+            _cloneExperimentActive = false;
+            InariOnlinePlugin.Log.LogInfo("[Clone] 克隆实验已停止");
+        }
+
+        private void DriveCloneExperiment()
+        {
+            // 简单脚本输入：正弦左右走，周期跳跃/攻击/冲刺；验证 E1（克隆角色同场）与 E2（输入注入）
+            float t = Time.unscaledTime;
+            short mx = (short)(Mathf.Sin(t * 1.3f) >= 0f ? 32767 : -32767);
+            ushort buttons = 0;
+            if ((t % 1.8f) < 0.28f) buttons |= InputButtons.Jump;
+            if ((t % 2.1f) < 0.06f) buttons |= InputButtons.Attack;
+            if ((t % 3.7f) < 0.06f) buttons |= InputButtons.Dash;
+            var sample = new InputSample { Seq = 0, MoveX = mx, MoveY = 0, Buttons = buttons };
+            PlayerCloneService.ApplyInput(1, in sample);
         }
 
         // ------------------------------------------------------------------ F8 联机大厅

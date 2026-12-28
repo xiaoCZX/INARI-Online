@@ -516,6 +516,7 @@ namespace InariOnline.Core.Protocol
         public const ushort Skill2 = 1 << 9;
         public const ushort Stealth = 1 << 10;
         public const ushort StaminaDrain = 1 << 11;
+        public const ushort DashAttack = 1 << 12;
     }
 
     public sealed class InputFrame
