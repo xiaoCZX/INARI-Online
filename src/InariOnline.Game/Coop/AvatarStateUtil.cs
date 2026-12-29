@@ -12,6 +12,7 @@ namespace InariOnline.Game.Coop
     public static class AvatarStateUtil
     {
         public const byte FlagVisible = 1;
+        public const byte FlagInBossFight = 2; // 客人本机正在 BOSS 战场地中（本地世界自行判定，随姿态上报给房主用于召集/前往BOSS战）
 
         public static string GetCurrentSceneName(GameManager gm)
         {

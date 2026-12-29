@@ -24,11 +24,52 @@ namespace InariOnline.Game.Coop
                 }
                 var h = PlayerCloneService.Find(id.Value);
                 if (h == null) return false;
+                if (h.IsProxy && h.LastAvatar != null)
+                {
+                    // 客人显示代理：使用最新权威姿态坐标（即使因场景不同/暂未显示，根节点位置可能未更新）
+                    float z = h.Root != null ? h.Root.transform.position.z : 0f;
+                    position = new Vector3(h.LastAvatar.PosX, h.LastAvatar.PosY, z);
+                    return true;
+                }
                 position = h.Root != null ? h.Root.transform.position : h.Machine.transform.position;
                 return true;
             }
             catch (Exception)
             {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 扫描本机世界已开战 BOSS：返回是否有 BOSS 已开战，以及本机主角是否处于某个已开战 BOSS 的 Arena 内。
+        /// 房主用于判定自己；客人用于判定自己的本地世界（客人本地世界与房主世界各自独立模拟 BOSS）。
+        /// </summary>
+        public static bool GetLocalPlayerBossFightState(out bool anyBossStarted)
+        {
+            anyBossStarted = false;
+            try
+            {
+                var gm = Singleton<GameManager>.Instance;
+                if (gm == null || gm.PlayerStateMachine == null) return false;
+                gm.GetBossesNonAlloc(_bosses);
+                if (_bosses.Count == 0) return false;
+                Vector3 pp = gm.PlayerStateMachine.transform.position;
+                var p2 = new Vector2(pp.x, pp.y);
+                bool inside = false;
+                for (int b = 0; b < _bosses.Count; b++)
+                {
+                    var boss = _bosses[b];
+                    if (boss == null || !boss.IsBossStarted) continue;
+                    anyBossStarted = true;
+                    BossArena arena;
+                    try { arena = boss.Arena; } catch (Exception) { arena = null; }
+                    if (arena != null && arena.Contains(p2)) inside = true;
+                }
+                return inside;
+            }
+            catch (Exception ex)
+            {
+                CoopLog.W("[BossQuery] 查询本机 BOSS 战状态异常：" + ex.Message);
                 return false;
             }
         }

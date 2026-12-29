@@ -124,6 +124,9 @@ namespace InariOnline.Mod
         // ---- BOSS 战召集 / 前往 BOSS 战 ----
         private static readonly GatherRuleEngine _gather = new GatherRuleEngine();
         private static readonly Dictionary<byte, byte> _lastGatherStateSent = new Dictionary<byte, byte>();
+        private static readonly Dictionary<byte, bool> _guestBossFight = new Dictionary<byte, bool>(); // 客人本机上报的“在 BOSS 战中”状态
+        private static readonly List<PlayerId> _hostBossScratch = new List<PlayerId>(4);
+        private static int _lastBossFightCount = -1;
         private static readonly List<byte> _joinedScratch = new List<byte>();
         private static float _nextBossScan;
         private static bool _hostSelfInBoss;
@@ -514,6 +517,7 @@ namespace InariOnline.Mod
 
         private static void ResetGatherState()
         {
+            _guestBossFight.Clear();
             _gather.Cancel();
             _lastGatherStateSent.Clear();
             _nextBossScan = 0f;
@@ -644,6 +648,34 @@ namespace InariOnline.Mod
 
         // ---- 房主：BOSS 战状态扫描 + 召集处理 ----
 
+        /// <summary>
+        /// 汇总“谁在 BOSS 战中”：房主自己按房主世界扫描；客人按客人本机 AvatateState 上报的 FlagInBossFight
+        /// （客人本地世界与房主世界各自独立，客人触发的 BOSS 战在房主世界可能尚未开战，必须以客人上报为准）。
+        /// </summary>
+        private static void HostCollectBossFightPlayers(List<PlayerId> dst, out bool active)
+        {
+            dst.Clear();
+            bool hostAnyStarted = false;
+            bool hostSelf = CoopWorldQuery.GetLocalPlayerBossFightState(out hostAnyStarted);
+            bool anyGuest = false;
+            if (hostSelf) dst.Add(PlayerId.Host);
+            if (_hostSession != null)
+            {
+                _hostSession.GetJoinedPlayerIds(_joinedScratch);
+                foreach (var pid in _joinedScratch)
+                {
+                    if (pid == 0) continue;
+                    if (_guestBossFight.TryGetValue(pid, out var inBoss) && inBoss)
+                    {
+                        dst.Add(new PlayerId(pid));
+                        anyGuest = true;
+                    }
+                }
+            }
+            active = hostAnyStarted || anyGuest;
+            _hostSelfInBoss = hostSelf;
+        }
+
         private static void HostPollGather()
         {
             if (_hostSession == null || Lobby == null || Lobby.Role != LobbyRole.Host) return;
@@ -658,12 +690,16 @@ namespace InariOnline.Mod
             }
 
             if (now < _nextBossScan) return;
-            _nextBossScan = now + 0.4f;
+            _nextBossScan = now + 0.25f;
 
-            var inFight = new List<PlayerId>(4);
-            bool active = CoopWorldQuery.GetBossFightState(inFight);
+            var inFight = _hostBossScratch;
+            HostCollectBossFightPlayers(inFight, out bool active);
+            if (active != BossFightActive || inFight.Count != _lastBossFightCount || _hostSelfInBoss != SelfInBossFight)
+            {
+                _lastBossFightCount = inFight.Count;
+                InariOnlinePlugin.Log.LogInfo($"[Gather] 房主汇总 BOSS 战状态：active={active} hostSelf={_hostSelfInBoss} inFight=[{string.Join(",", inFight.ConvertAll(p => p.Value.ToString()))}] guestsReported=[{string.Join(",", _guestBossFight)}]");
+            }
             BossFightActive = active;
-            _hostSelfInBoss = inFight.Contains(PlayerId.Host);
             SelfInBossFight = _hostSelfInBoss;
             var target = active ? GatherRuleEngine.PickBossTarget(inFight) : null;
             CanGoToBoss = active && !_hostSelfInBoss && target.HasValue;
@@ -690,9 +726,8 @@ namespace InariOnline.Mod
                 return false;
             }
             var inFight = new List<PlayerId>(4);
-            bool active = CoopWorldQuery.GetBossFightState(inFight);
+            HostCollectBossFightPlayers(inFight, out bool active);
             BossFightActive = active;
-            _hostSelfInBoss = inFight.Contains(PlayerId.Host);
             SelfInBossFight = _hostSelfInBoss;
             bool eligible = active && inFight.Contains(summoner);
             var res = _gather.TryStartGather(summoner, Time.unscaledTime, eligible);
@@ -738,7 +773,7 @@ namespace InariOnline.Mod
         {
             var responder = new PlayerId(pid);
             var inFight = new List<PlayerId>(4);
-            bool active = CoopWorldQuery.GetBossFightState(inFight);
+            HostCollectBossFightPlayers(inFight, out bool active);
             bool inBoss = inFight.Contains(responder);
             var res = _gather.TryRespond(responder, msg.InviteId, msg.Accept, Time.unscaledTime, inBoss);
             if (!res.Success)
@@ -772,7 +807,7 @@ namespace InariOnline.Mod
         {
             var player = new PlayerId(pid);
             var inFight = new List<PlayerId>(4);
-            bool active = CoopWorldQuery.GetBossFightState(inFight);
+            HostCollectBossFightPlayers(inFight, out bool active);
             var res = _gather.TryGoToBoss(player, inFight.Contains(player), active, inFight);
             if (!res.Success)
             {
@@ -1245,6 +1280,7 @@ namespace InariOnline.Mod
             _hostSession.PlayerLeft += (pid, reason) =>
             {
                 _hostStorySyncedPeers.Remove(pid);
+                _guestBossFight.Remove(pid);
                 InariOnlinePlugin.Log.LogInfo($"[Session] 客人 P{pid} 离开会话：{reason}（状态 {_hostSession.State}）");
                 HostBroadcastSystemChat($"{GetPlayerDisplayName(pid)} 离开了房间");
                 Status = _hostSession.JoinedPlayerCount > 0 ? $"房间内还有 {_hostSession.JoinedPlayerCount} 位好友" : "等待好友加入……";
@@ -1292,6 +1328,12 @@ namespace InariOnline.Mod
             {
                 try { PlayerCloneService.ApplyAvatarState(pid, msg); }
                 catch (Exception ex) { InariOnlinePlugin.Log.LogWarning($"[Avatar] 应用客人 P{pid} 姿态异常：{ex.Message}"); }
+                bool inBoss = msg != null && (msg.Flags & AvatarStateUtil.FlagInBossFight) != 0;
+                if (!_guestBossFight.TryGetValue(pid, out var prevBoss) || prevBoss != inBoss)
+                {
+                    _guestBossFight[pid] = inBoss;
+                    InariOnlinePlugin.Log.LogInfo($"[Gather] 客人 P{pid} 上报 BOSS 战状态：{(inBoss ? "在 BOSS 战中" : "不在 BOSS 战中")}");
+                }
             };
             CutsceneSync.LocalCutscenePlayed = OnLocalCutscenePlayed;
             ResetGatherState();

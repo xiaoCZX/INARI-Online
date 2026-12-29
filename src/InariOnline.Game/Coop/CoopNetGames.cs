@@ -455,6 +455,11 @@ namespace InariOnline.Game.Coop
                 AvatarStateUtil.CapturePose(gm.PlayerStateMachine, out var px, out var py, out var vx, out var vy,
                     out var facing, out var state, out var climbMode);
                 msg.Flags = AvatarStateUtil.FlagVisible;
+                try
+                {
+                    if (CoopWorldQuery.GetLocalPlayerBossFightState(out _)) msg.Flags |= AvatarStateUtil.FlagInBossFight;
+                }
+                catch (Exception) { }
                 msg.SceneHash = sceneHash;
                 msg.PosX = px; msg.PosY = py; msg.VelX = vx; msg.VelY = vy;
                 msg.Facing = facing; msg.State = state; msg.ClimbMode = climbMode;

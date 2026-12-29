@@ -287,6 +287,19 @@
 - **本地实测验证**（`.tools/game-run`，2560x1600 全屏）：启动后 `Player.log` 无 GUI 异常，LogOutput 出现 `[UI] 鼠标劫持已就绪` 与 `InputSystem 鼠标事件已进入拦截器：type=StateEvent hasButtons=True hasPos=True`；点击左上“联机 F8”与面板内“搜索房间”均记录 `[UI] 已在 InputSystem 事件层劫持鼠标按键 1（StateEvent）：mode=…`，同时 IMGUI 正常响应（打开面板、按钮触发搜索），证明事件层只拦游戏 InputAction/UI、不影响模组面板点击。
 - 单测仍为 **100 通过 / 0 失败**；协议保持 v6（客户端修复为主，两端建议同时更新）。
 
+## 3.28 客人端 BOSS 战召集按键不显示：以客人本机上报的 BOSS 战状态为准（2026-12-29，协议仍 v6）
+
+- 现象：客人进入 BOSS 战后左上角没有“召集队友”按键。
+- 根因：房主用**房主世界**的 BOSS 列表/Arena 判断每个玩家是否在 BOSS 战中（`CoopWorldQuery.GetBossFightState` 检查房主本地主角与客人显示代理坐标）。但本模组中客人本地世界与房主世界各自独立模拟 BOSS：客人触发的 BOSS 战在房主世界里可能并未开战（或客人代理坐标/场景与房主世界不匹配），于是房主下发给客人的 `GatherStateMsg.SelfInBossFight` 一直是 false，客人端 `DrawGatherHud` 因此不画“召集队友”按钮。
+- 修复：
+  1. 客人本地判定自己是否在 BOSS 战中：新增 `CoopWorldQuery.GetLocalPlayerBossFightState(out anyBossStarted)`（扫描客人本机 `GameManager.GetBossesNonAlloc` 中 `IsBossStarted` 且 `Arena.Contains(本机主角位置)` 的 BOSS）。
+  2. 客人 30Hz 的 `AvatarStateMsg.Flags` 增加 bit1 `FlagInBossFight`（仅客人处于游戏关卡时上报；回标题/加载为 0）。
+  3. 房主 `OnlineRuntime` 收到客人姿态后更新 `_guestBossFight[pid]`（变化时日志 `[Gather] 客人 P1 上报 BOSS 战状态：在/不在 BOSS 战中`）；`HostCollectBossFightPlayers` 汇总：房主自己按房主世界判定，客人按客人上报判定，`active = 房主任意 BOSS 已开战 || 任一客人在 BOSS 战中`。
+  4. 召集/响应/前往 BOSS 战的资格与目标选择（`HostStartGather` / `HostHandleGatherResponse` / `HostHandleBossGo` / 每 0.25s 的 `HostPollGather`）全部改用该汇总结果：客人只要在自己本地 BOSS 战中即可看到“召集队友”并成功发起；已在 BOSS 战中的客人不接收召集；未参战玩家（含房主）“前往 BOSS 战”按 房主>1号客人>2号客人>3号客人 顺序选在战中的玩家为目标。
+  5. 召集传送目标位置：`CoopWorldQuery.GetPlayerPosition` 对客人显示代理优先使用其最新权威姿态坐标（`LastAvatar`），即使代理因场景不同/暂未显示根节点未更新也能拿到正确位置。
+  6. 日志：`[Gather] 房主汇总 BOSS 战状态：active=… hostSelf=… inFight=[…] guestsReported=[…]`（状态变化时输出）。
+- 单测仍为 **100 通过 / 0 失败**；协议保持 v6（字段复用 AvatarStateMsg.Flags 的 bit1，两端需同时更新）。
+
 ## 4. 尚未实现 / 下一步（按优先级）
 
 1. **E1/E2/E3：双人角色同场与输入接管（最大工作项）**
