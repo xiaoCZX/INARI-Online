@@ -1,4 +1,4 @@
-param(
+﻿param(
   [string]$Configuration = "Release",
   [switch]$SkipTests,
   [switch]$SkipDeploy
@@ -23,8 +23,7 @@ if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
 
 $files = @(
-  "InariOnline.Mod.dll", "InariOnline.Core.dll", "InariOnline.Transport.dll", "InariOnline.Steam.dll", "InariOnline.Game.dll",
-  "InariOnline.Mod.pdb", "InariOnline.Core.pdb", "InariOnline.Transport.pdb", "InariOnline.Steam.pdb", "InariOnline.Game.pdb"
+  "InariOnline.Mod.dll", "InariOnline.Core.dll", "InariOnline.Transport.dll", "InariOnline.Steam.dll", "InariOnline.Game.dll"
 )
 foreach ($f in $files) {
   $p = Join-Path $out $f

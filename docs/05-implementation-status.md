@@ -527,3 +527,14 @@ Start-Process "D:\project\INARI-Online\.tools\game-run\Inari.exe" -WorkingDirect
   - 持久化：保存到 `BepInEx/config/inari.online.voice.json`（`{"version":1,"players":{"<key>":{"muted":bool,"volume":0..1}}}`）；键优先用 SteamID（房主侧经 `HostPump.TryGetSteamIdByPlayerId` 反查，客人侧房主用 `Lobby.HostSteamId`、自己用本地 SteamID），无法解析时回退为 `pN`。文件读写全部 try/catch，不阻塞主流程。
 - 游戏内语音 HUD：`NetRunner.DrawVoiceHud`（右上角，随像素字体 FixedScale；仅在语音开启且联机 InGame/Loading 且本机说话/自己静音/有远端说话时显示）：显示“自己说话中 / 自己已静音 / P1 说话中…”（基于最近 350ms 是否收到语音包）。
 - 单测仍为 111 通过 / 0 失败（本阶段为 UI/状态与本地持久化改动，未改协议）。
+
+## 3.44 M9 加固第一阶段：每对端限频、非有限浮点校验与协议模糊测试（2026-12-29，协议仍 v14）
+
+- `HostSession` 每对端令牌桶限频：控制 30/s（容量 60）、输入 120/s、姿态 120/s、语音 180/s、留言 10/s、状态同步/基线请求 1 次/5 秒；超限丢弃并累计 `RateLimitedPackets`，不踢人；新建连接重置该对端令牌桶。
+- 新增 `ProtocolValidation`：统一拒绝 NaN/Infinity；对 `AvatarStateMsg`（位置 ±100000、速度 ±10000）、`CombatAttackMsg`（坐标/形状参数 ±100000、伤害 0–1e6）、`RespawnActivatedMsg`、`PlayerHurtMsg`、`Snapshot`（玩家/实体位置速度）在房主接收/客人解码时校验与钳制，非法包计入 `InvalidPackets` 丢弃。
+- 新增 `HardeningTests`（4 项，总测试 115 通过 / 0 失败）：
+  - 留言/输入/基线请求限频计数与丢弃行为；
+  - 非有限姿态/攻击被拒绝、超大坐标/伤害被钳制；
+  - 20 类核心消息各 1000 次随机变异（截断/位翻转/扩长/破坏字节）不抛异常（20,000+ 次）；
+  - 1500+ 恶意随机包注入房主/客人会话所有通道（含未知通道）不崩溃。
+- 发布合规：新增 `PRIVACY.md`（说明读取的 Steam 信息、网络连接、本地文件与语音数据，默认不收集遥测）；`tools/pack-test.ps1` 打包时附带 `THIRD-PARTY-NOTICES.md` 与 `PRIVACY.md`；新增 `docs/test-reports/M9-security.md` 记录本阶段审计结果与剩余项。

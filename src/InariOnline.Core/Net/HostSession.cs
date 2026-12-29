@@ -57,6 +57,17 @@ namespace InariOnline.Core.Net
         private byte _loadMode;
         private bool _disposed;
 
+        private sealed class PeerRate
+        {
+            public double ControlTokens = 60, InputTokens = 120, AvatarTokens = 120, VoiceTokens = 180, ChatTokens = 10;
+            public float ControlLast = -9999f, InputLast = -9999f, AvatarLast = -9999f, VoiceLast = -9999f, ChatLast = -9999f;
+            public float StateSyncLast = -9999f;
+        }
+
+        private readonly Dictionary<byte, PeerRate> _rates = new Dictionary<byte, PeerRate>();
+        /// <summary>因超速/限频被丢弃的包计数（控制 30/s、输入 120/s、姿态 120/s、语音 180/s、留言 10/s、状态同步请求 1 次/5s）。</summary>
+        public long RateLimitedPackets { get; private set; }
+
         public SessionState State { get; private set; } = SessionState.Lobby;
         public uint HostTick => _hostTick;
         public float Clock => _clock;
@@ -122,6 +133,29 @@ namespace InariOnline.Core.Net
             }
             peer.Connected = true;
             peer.KickedOrLeft = 0;
+            _rates.Remove(peerId);
+        }
+
+        private PeerRate RateFor(byte peerId)
+        {
+            if (!_rates.TryGetValue(peerId, out var r))
+            {
+                r = new PeerRate();
+                _rates[peerId] = r;
+            }
+            return r;
+        }
+
+        private bool TakeToken(ref double tokens, ref float last, double ratePerSecond, double capacity)
+        {
+            float dt = _clock - last;
+            if (dt < 0f) dt = 0f;
+            if (dt > 10f) dt = 10f;
+            last = _clock;
+            tokens = Math.Min(capacity, tokens + dt * ratePerSecond);
+            if (tokens < 1.0) return false;
+            tokens -= 1.0;
+            return true;
         }
 
         private void OnPeerDisconnected(byte peerId, DisconnectReasonCode reason)
@@ -141,6 +175,22 @@ namespace InariOnline.Core.Net
         private void OnPacketReceived(byte peerId, PacketChannel channel, byte[] payload)
         {
             if (_disposed || payload == null || payload.Length == 0) { InvalidPackets++; return; }
+            var rate = RateFor(peerId);
+            switch (channel)
+            {
+                case PacketChannel.Control:
+                    if (!TakeToken(ref rate.ControlTokens, ref rate.ControlLast, 30.0, 60.0)) { RateLimitedPackets++; return; }
+                    break;
+                case PacketChannel.Input:
+                    if (!TakeToken(ref rate.InputTokens, ref rate.InputLast, 120.0, 120.0)) { RateLimitedPackets++; return; }
+                    break;
+                case PacketChannel.Avatar:
+                    if (!TakeToken(ref rate.AvatarTokens, ref rate.AvatarLast, 120.0, 120.0)) { RateLimitedPackets++; return; }
+                    break;
+                case PacketChannel.Voice:
+                    if (!TakeToken(ref rate.VoiceTokens, ref rate.VoiceLast, 180.0, 180.0)) { RateLimitedPackets++; return; }
+                    break;
+            }
             var id = (MsgId)payload[0];
             var r = new PacketReader(payload, 1, payload.Length - 1);
             switch (channel)
@@ -191,6 +241,9 @@ namespace InariOnline.Core.Net
                 case MsgId.StateSyncRequest:
                     if (State == SessionState.InGame && _peers.TryGetValue(peerId, out var ps) && ps.Joined)
                     {
+                        var rss = RateFor(peerId);
+                        if (_clock - rss.StateSyncLast < 5f) { RateLimitedPackets++; break; } // 基线请求限频 1 次/5 秒
+                        rss.StateSyncLast = _clock;
                         SendBaseline(ps);
                     }
                     break;
@@ -216,7 +269,12 @@ namespace InariOnline.Core.Net
                 case MsgId.ChatSend:
                     if (ChatSendMsg.TryDecode(r, out var chat))
                     {
-                        if (_peers.TryGetValue(peerId, out var pc) && pc.Joined) ChatSendRequested?.Invoke(peerId, chat);
+                        if (_peers.TryGetValue(peerId, out var pc) && pc.Joined)
+                        {
+                            var rchat = RateFor(peerId);
+                            if (!TakeToken(ref rchat.ChatTokens, ref rchat.ChatLast, 10.0, 10.0)) { RateLimitedPackets++; break; } // 留言限频 10/s
+                            ChatSendRequested?.Invoke(peerId, chat);
+                        }
                     }
                     else InvalidPackets++;
                     break;
@@ -237,6 +295,7 @@ namespace InariOnline.Core.Net
                 case MsgId.RespawnPointActivated:
                     if (RespawnActivatedMsg.TryDecode(r, out var rp))
                     {
+                        if (!ProtocolValidation.ValidateAndClampRespawn(ref rp)) { InvalidPackets++; break; }
                         if (_peers.TryGetValue(peerId, out var prp) && prp.Joined)
                         {
                             if (rp.PlayerId != peerId) rp.PlayerId = peerId;
@@ -251,6 +310,7 @@ namespace InariOnline.Core.Net
                 case MsgId.CombatAttack:
                     if (CombatAttackMsg.TryDecode(r, out var ca))
                     {
+                        if (!ProtocolValidation.ValidateAndClampCombatAttack(ref ca)) { InvalidPackets++; break; }
                         if (_peers.TryGetValue(peerId, out var pca) && pca.Joined) CombatAttackReceived?.Invoke(peerId, ca);
                     }
                     else InvalidPackets++;
@@ -265,6 +325,7 @@ namespace InariOnline.Core.Net
         {
             if (id != MsgId.AvatarState) { UnknownPackets++; return; }
             if (!AvatarStateMsg.TryDecode(r, out var msg)) { InvalidPackets++; return; }
+            if (!ProtocolValidation.ValidateAndClampAvatar(ref msg)) { InvalidPackets++; return; }
             if (!_peers.TryGetValue(peerId, out var peer) || !peer.Joined) return;
             if (msg.PlayerId != peerId) msg.PlayerId = peerId; // 身份以隧道分配为准，防止伪造
             AvatarStateReceived?.Invoke(peerId, msg);
@@ -696,6 +757,7 @@ namespace InariOnline.Core.Net
         {
             if (_disposed) return;
             _disposed = true;
+            _rates.Clear();
             _transport.PeerConnected -= OnPeerConnected;
             _transport.PeerDisconnected -= OnPeerDisconnected;
             _transport.PacketReceived -= OnPacketReceived;

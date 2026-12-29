@@ -774,6 +774,11 @@ namespace InariOnline.Core.Protocol
                     !r.TryReadFloat(out p.VelX) || !r.TryReadFloat(out p.VelY) || !r.TryReadByte(out p.Facing) || !r.TryReadByte(out p.State) || !r.TryReadByte(out p.ClimbMode) ||
                     !r.TryReadUShort(out p.AnimStateHash) || !r.TryReadByte(out p.AnimPhase) || !r.TryReadByte(out p.Hp) ||
                     !r.TryReadByte(out p.Stamina) || !r.TryReadUShort(out p.ActionSeq)) return false;
+                if (!ProtocolValidation.AllFinite(p.PosX, p.PosY, p.VelX, p.VelY)) return false;
+                p.PosX = ProtocolValidation.Clamp(p.PosX, -ProtocolValidation.MaxCoord, ProtocolValidation.MaxCoord);
+                p.PosY = ProtocolValidation.Clamp(p.PosY, -ProtocolValidation.MaxCoord, ProtocolValidation.MaxCoord);
+                p.VelX = ProtocolValidation.Clamp(p.VelX, -ProtocolValidation.MaxVelocity, ProtocolValidation.MaxVelocity);
+                p.VelY = ProtocolValidation.Clamp(p.VelY, -ProtocolValidation.MaxVelocity, ProtocolValidation.MaxVelocity);
                 players[i] = p;
             }
             if (!r.TryReadByte(out var entityCount) || entityCount > ProtocolConstants.MaxEntityCount) return false;
@@ -784,6 +789,11 @@ namespace InariOnline.Core.Protocol
                 if (!r.TryReadUInt(out e.EntityId) || !r.TryReadUShort(out e.Archetype) || !r.TryReadByte(out e.Flags) || !r.TryReadByte(out e.Hp) ||
                     !r.TryReadFloat(out e.PosX) || !r.TryReadFloat(out e.PosY) || !r.TryReadFloat(out e.VelX) || !r.TryReadFloat(out e.VelY) ||
                     !r.TryReadBytesPrefixed(ProtocolConstants.MaxEntityExtraBytes, out e.Extra)) return false;
+                if (!ProtocolValidation.AllFinite(e.PosX, e.PosY, e.VelX, e.VelY)) return false;
+                e.PosX = ProtocolValidation.Clamp(e.PosX, -ProtocolValidation.MaxCoord, ProtocolValidation.MaxCoord);
+                e.PosY = ProtocolValidation.Clamp(e.PosY, -ProtocolValidation.MaxCoord, ProtocolValidation.MaxCoord);
+                e.VelX = ProtocolValidation.Clamp(e.VelX, -ProtocolValidation.MaxVelocity, ProtocolValidation.MaxVelocity);
+                e.VelY = ProtocolValidation.Clamp(e.VelY, -ProtocolValidation.MaxVelocity, ProtocolValidation.MaxVelocity);
                 entities[i] = e;
             }
             if (!r.IsAtEnd) return false;

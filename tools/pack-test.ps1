@@ -31,10 +31,12 @@ Copy-Item (Join-Path $distPlugins "*") (Join-Path $stage "BepInEx\plugins\InariO
 # 3) 说明与启动脚本
 Copy-Item (Join-Path $PSScriptRoot "pack\README-安装说明.md") (Join-Path $stage "README-安装说明.md") -Force
 Copy-Item (Join-Path $PSScriptRoot "pack\启动游戏.ps1") (Join-Path $stage "启动游戏.ps1") -Force
+if (Test-Path (Join-Path $root "THIRD-PARTY-NOTICES.md")) { Copy-Item (Join-Path $root "THIRD-PARTY-NOTICES.md") (Join-Path $stage "THIRD-PARTY-NOTICES.md") -Force }
+if (Test-Path (Join-Path $root "PRIVACY.md")) { Copy-Item (Join-Path $root "PRIVACY.md") (Join-Path $stage "PRIVACY.md") -Force }
 
 # 4) 发布包白名单断言：不得包含游戏文件 / Valve 原生库 / 本机配置
 $forbidden = Get-ChildItem $stage -Recurse -File | Where-Object {
-  $_.Name -match "^(steam_api64?\.dll|Assembly-CSharp.*\.dll|Inari\.Runtime\.dll|Inari\.exe|steam_appid\.txt|io\.inari\.online\.cfg|LogOutput\.log|inari\.online\.session\.json)$"
+  $_.Name -match "^(steam_api64?\.dll|Assembly-CSharp.*\.dll|Inari\.Runtime\.dll|Inari\.exe|steam_appid\.txt|io\.inari\.online\.cfg|LogOutput\.log|inari\.online\.session\.json)$" -or $_.Name -match "\.pdb$" -or $_.FullName -match "\\BepInEx\\plugins\\InariOnline\\InariOnline\..*\.pdb$"
 }
 if ($forbidden) { throw ("forbidden files in package: " + (($forbidden | ForEach-Object { $_.FullName }) -join ", ")) }
 

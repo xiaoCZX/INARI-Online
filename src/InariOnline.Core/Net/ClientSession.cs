@@ -297,7 +297,12 @@ namespace InariOnline.Core.Net
                     else InvalidPackets++;
                     break;
                 case MsgId.PlayerHurt:
-                    if (PlayerHurtMsg.TryDecode(r, out var ph)) PlayerHurtReceived?.Invoke(ph); else InvalidPackets++;
+                    if (PlayerHurtMsg.TryDecode(r, out var ph))
+                    {
+                        if (!ProtocolValidation.ValidateAndClampPlayerHurt(ref ph)) { InvalidPackets++; break; }
+                        PlayerHurtReceived?.Invoke(ph);
+                    }
+                    else InvalidPackets++;
                     break;
                 case MsgId.ChatBroadcast:
                     if (ChatBroadcastMsg.TryDecode(r, out var cb)) ChatBroadcastReceived?.Invoke(cb); else InvalidPackets++;
