@@ -128,6 +128,11 @@ namespace InariOnline.Mod
         private static float _gatherNoticeUntil;
         private static float _guestAutoLeaveAt;
         private static bool _guestPresenceInGame;
+        private static int _clientConnectAttempts;
+        private const int MaxClientConnectAttempts = 6;
+        private static float _clientRetryAt;
+        private static bool _clientRetryScheduled;
+        private static int _hostLostChecks;
         public static bool SelfInBossFight { get; private set; }
         public static bool BossFightActive { get; private set; }
         public static bool CanGoToBoss { get; private set; }
@@ -855,13 +860,19 @@ namespace InariOnline.Mod
             }
             else if (Role == LobbyRole.Guest)
             {
+                if (_clientRetryAt > 0f && Time.unscaledTime >= _clientRetryAt && Lobby != null && Lobby.Role == LobbyRole.Guest)
+                {
+                    _clientRetryAt = 0f;
+                    InariOnlinePlugin.Log.LogInfo($"[Tunnel] 自动重试连接房主（第 {_clientConnectAttempts + 1}/{MaxClientConnectAttempts} 次尝试）");
+                    StartClientTunnel(isRetry: true);
+                }
                 if (_clientPump != null && _clientPump.State != ClientPumpState.Open && !_clientTunnelTimedOut && !TunnelReady &&
-                    Time.unscaledTime - _clientTunnelStartedAt > 20f)
+                    Time.unscaledTime - _clientTunnelStartedAt > 8f)
                 {
                     _clientTunnelTimedOut = true;
-                    Status = "连接房主超时：请确认双方网络正常，然后离开房间重试。";
-                    InariOnlinePlugin.Log.LogWarning("[Tunnel] 客人隧道 20 秒内未完成建立，判定超时");
+                    InariOnlinePlugin.Log.LogWarning("[Tunnel] 本次连接 8 秒内未完成建立，关闭本次尝试");
                     try { _clientLink?.Close(0, "connect timeout"); } catch { }
+                    TryScheduleClientRetry("timeout");
                 }
                 _clientPump?.Poll();
                 _clientTransport?.Poll();
@@ -886,10 +897,22 @@ namespace InariOnline.Mod
                 if (now >= _nextOwnerCheck && Lobby != null && Lobby.CurrentLobbyId != 0)
                 {
                     _nextOwnerCheck = now + 2f;
-                    if (!Lobby.IsHostStillOwner())
+                    if (Lobby.IsHostStillOwner())
                     {
-                        InariOnlinePlugin.Log.LogWarning("[Online] 检测到房主已离开（大厅所有权变化），结束会话");
-                        LeaveFromUi("房主已离开，会话结束");
+                        _hostLostChecks = 0;
+                    }
+                    else
+                    {
+                        _hostLostChecks++;
+                        if (_hostLostChecks >= 2)
+                        {
+                            InariOnlinePlugin.Log.LogWarning("[Online] 连续两次检测到房主已离开（大厅所有权变化），结束会话");
+                            LeaveFromUi("房主已离开，会话结束");
+                        }
+                        else
+                        {
+                            InariOnlinePlugin.Log.LogWarning("[Online] 暂时检测不到房主所有权（Steam 抖动？），下个周期再确认");
+                        }
                     }
                 }
             }
@@ -1212,9 +1235,29 @@ namespace InariOnline.Mod
 
         // ------------------------------------------------------------------ 客人隧道
 
-        private static void StartClientTunnel()
+        private static void TryScheduleClientRetry(string reason)
+        {
+            TunnelReady = false;
+            if (_clientRetryScheduled || Lobby == null || Lobby.Role != LobbyRole.Guest) return;
+            if (_clientConnectAttempts >= MaxClientConnectAttempts)
+            {
+                Status = "多次连接房主失败：请稍等片刻后点“进入游戏”，或离开房间重新加入。";
+                InariOnlinePlugin.Log.LogWarning($"[Tunnel] 已连续 {_clientConnectAttempts} 次连接失败（{reason}），停止自动重试");
+                return;
+            }
+            _clientRetryScheduled = true;
+            _clientRetryAt = Time.unscaledTime + 1.5f;
+            Status = $"连接房主失败（{reason}），1.5 秒后自动重试（第 {_clientConnectAttempts + 1}/{MaxClientConnectAttempts} 次）……";
+            InariOnlinePlugin.Log.LogWarning($"[Tunnel] 第 {_clientConnectAttempts} 次连接失败（{reason}），1.5 秒后自动重试");
+        }
+
+        private static void StartClientTunnel(bool isRetry = false)
         {
             DisposeClientTunnel();
+            if (!isRetry) { _clientConnectAttempts = 0; _clientRetryAt = 0f; _clientRetryScheduled = false; _hostLostChecks = 0; }
+            _clientConnectAttempts++;
+            _clientRetryAt = 0f;
+            _clientRetryScheduled = false;
             var fp = InariOnlinePlugin.State.Fingerprint;
             _snsListener = new SteamSnsListener(forceRelay: InariOnlinePlugin.Cfg.ForceRelay.Value);
             _clientLink = _snsListener.ConnectClient(Lobby.HostSteamId);
@@ -1234,10 +1277,9 @@ namespace InariOnline.Mod
             _clientPump.Closed += reason =>
             {
                 InariOnlinePlugin.Log.LogWarning($"[Tunnel] 客人隧道关闭：{reason}");
-                if (!_clientTunnelTimedOut && _clientPump != null && _clientPump.State == ClientPumpState.Closed)
+                if (_clientPump != null && _clientPump.State == ClientPumpState.Closed && !TunnelReady)
                 {
-                    TunnelReady = false;
-                    Status = "连接房主失败：对方可能已离开房间，或网络无法建立 P2P 连接。请离开房间后重试。";
+                    TryScheduleClientRetry(reason ?? "sns-closed");
                 }
             };
 
@@ -1247,7 +1289,8 @@ namespace InariOnline.Mod
             _clientTransport.PeerDisconnected += (peer, reason) =>
             {
                 TunnelReady = false;
-                InariOnlinePlugin.Log.LogWarning($"[Tunnel] 与房主的 LiteNetLib 连接断开：{reason}");
+                InariOnlinePlugin.Log.LogWarning($"[Tunnel] 与房主的 LiteNetLib 连接断开：{reason}，准备自动重连");
+                TryScheduleClientRetry("lnl-" + reason);
             };
             _clientTransport.PacketReceived += (peer, channel, data) =>
                 InariOnlinePlugin.Log.LogInfo($"[Tunnel] 客人收到数据：channel={channel} bytes={data.Length}");
@@ -1359,13 +1402,23 @@ namespace InariOnline.Mod
         private static void OnClientPumpRejected(PumpRejectReason reason, string message)
         {
             InariOnlinePlugin.Log.LogWarning($"[Tunnel] 房主拒绝隧道握手：{reason} ({message})");
-            Status = $"无法加入：{reason}（{message}）";
             TunnelReady = false;
+            // 永久性拒绝不重试；其余（满员/ID占用/内部错误等，可能是旧连接尚未清理）稍后自动重试
+            if (reason == PumpRejectReason.VersionMismatch || reason == PumpRejectReason.GameBuildMismatch ||
+                reason == PumpRejectReason.StaleSession || reason == PumpRejectReason.NotMember || reason == PumpRejectReason.GameInProgress)
+            {
+                Status = $"无法加入：{reason}（{message}）";
+                return;
+            }
+            TryScheduleClientRetry("rejected-" + reason);
         }
 
         private static void OnClientLiteNetConnected(NetPeer hostPeer)
         {
             _clientHostPeer = hostPeer;
+            _clientConnectAttempts = 0;
+            _clientRetryAt = 0f;
+            _clientRetryScheduled = false;
             TunnelReady = true;
             var q = _clientLink != null ? _clientLink.GetQuality() : new SnsQuality();
             TunnelInfo = $"已连接房主 · 隧道 P{_clientPump.PlayerId.Value} · LNL RTT {hostPeer.RoundTripTime}ms · SNS {q}";
@@ -1413,6 +1466,10 @@ namespace InariOnline.Mod
 
         private static void LeaveLocalSession()
         {
+            _clientConnectAttempts = 0;
+            _clientRetryAt = 0f;
+            _clientRetryScheduled = false;
+            _hostLostChecks = 0;
             ResetChatState();
             DisposeHostTunnel();
             DisposeClientTunnel();

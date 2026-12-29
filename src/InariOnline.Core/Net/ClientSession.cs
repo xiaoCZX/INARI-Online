@@ -203,7 +203,8 @@ namespace InariOnline.Core.Net
                     break;
                 case MsgId.StartSession:
                     if (!StartSessionMsg.TryDecode(r, out var start)) { InvalidPackets++; break; }
-                    if (State != SessionState.Loading) break;
+                    // 正常流程是 Loading 后收到；迟到加入（房主已在游戏中）时在 Lobby 状态直接收到
+                    if (State != SessionState.Loading && State != SessionState.Lobby) break;
                     Rules = start.Rules ?? Rules;
                     _clientTick = 0;
                     _lastSnapshotAt = _clock;

@@ -539,8 +539,16 @@ namespace InariOnline.Steam
         public bool IsHostStillOwner()
         {
             if (CurrentLobbyId == 0) return false;
-            ulong owner = SteamMatchmaking.GetLobbyOwner(new CSteamID(CurrentLobbyId)).m_SteamID;
-            return owner == HostSteamId;
+            try
+            {
+                ulong owner = SteamMatchmaking.GetLobbyOwner(new CSteamID(CurrentLobbyId)).m_SteamID;
+                if (owner == 0) return true; // 暂时取不到（Steam 抖动/正在离开）：不据此判定房主离开，避免误退出房间
+                return owner == HostSteamId;
+            }
+            catch (Exception)
+            {
+                return true;
+            }
         }
 
         private static string SafePersona(ulong steamId)

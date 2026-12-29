@@ -252,8 +252,9 @@ namespace InariOnline.Core.Net
                 RejectJoin(peerId, JoinRejectReason.GameBuildMismatch, $"game build {req.GameBuildHash:x8} != {_options.GameBuildHash:x8}");
                 return;
             }
-            if (State != SessionState.Lobby)
+            if (State != SessionState.Lobby && State != SessionState.InGame)
             {
+                // 加载/切换阶段暂不接受；大厅阶段正常加入；游戏进行中允许“迟到加入”：客人先进入房间会话，由客人点击“进入游戏”后再进入关卡
                 RejectJoin(peerId, JoinRejectReason.GameInProgress, $"session state {State}");
                 return;
             }
@@ -286,6 +287,13 @@ namespace InariOnline.Core.Net
                 Rules = _options.Rules
             };
             Send(peerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, accepted.Encode());
+            if (State == SessionState.InGame)
+            {
+                // 迟到加入（房主已在游戏中）：把当前会话规则/开始消息与基线/剧情同步一并补发给新客人
+                var start = new StartSessionMsg { StartHostTick = _hostTick, Rules = _options.Rules };
+                Send(peerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, start.Encode());
+                SendBaseline(peer);
+            }
             PlayerJoined?.Invoke(peerId);
         }
 

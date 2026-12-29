@@ -198,15 +198,19 @@ namespace InariOnline.Tests
         }
 
         [Fact]
-        public void Join_During_InGame_Is_Rejected_GameInProgress()
+        public void Join_During_InGame_Is_Accepted_As_LateJoin_With_StartSession_And_Baseline()
         {
             using var h = new SessionHarness(maxPlayers: 3);
             var c1 = h.AddClient(1);
             c1.Session.SetReady(true);
             h.StartGame();
             var c2 = h.AddClient(2);
-            Assert.Equal(SessionState.Closed, c2.Session.State);
-            Assert.Contains("GameInProgress", c2.Game.Ended.Single().Message);
+            // 迟到加入：JoinAccepted → StartSession（直接进入 InGame 会话）→ 基线
+            Assert.Equal(SessionState.InGame, c2.Session.State);
+            Assert.Equal((byte)2, c2.Session.LocalPlayerId);
+            Assert.Equal(2, h.Host.JoinedPlayerCount);
+            Assert.NotEmpty(c2.Game.Baselines);
+            Assert.Equal(h.HostGame.Baseline, c2.Game.Baselines[0]);
         }
 
         [Fact]
