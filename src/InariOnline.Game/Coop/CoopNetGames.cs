@@ -611,6 +611,8 @@ namespace InariOnline.Game.Coop
                         if (!string.IsNullOrEmpty(msg.EnteredZones[i]) && !og.EnteredZones.Contains(msg.EnteredZones[i])) og.EnteredZones.Add(msg.EnteredZones[i]);
                 }
                 dm.SaveOutGameData();
+                // 通知 UI/模型技能已变化：PlayerStaminaUI 等 HUD 会在收到 OutGameData 的 SkillChanged 事件后显示（否则客人端体力条不出现）
+                try { og.OnEvent(ModelEventType.SkillChanged); } catch (Exception ex) { CoopLog.W("[StorySync] 触发 SkillChanged 事件异常：" + ex.Message); }
             }
             string throwState = ((msg.SkillMask & (1 << (int)PlayerSkillType.NormalShuriken)) != 0) ? "含投掷苦无" : "不含投掷苦无";
             CoopLog.I($"[StorySync] 已将房主已过的剧情记录写入客人本地存档：{dict.Count} 条；重生点设为 ({msg.SpawnX:0.0},{msg.SpawnY:0.0})；同步能力：已解锁技能 {unlockedSkills} 个（技能掩码 0x{msg.SkillMask:X4}，{throwState}），装备槽 {msg.EquippedSkills.Length}");

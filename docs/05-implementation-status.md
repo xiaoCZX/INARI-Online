@@ -170,6 +170,15 @@
 - **字号缩小后 UI 没跟着缩小**：整个联机面板布局按 `U = 面板字号/2` 等比缩放：窗口宽度（1x:462 / 2x:924 / 3x:1386 左右）、按钮高度（34/54/74）、行距、Box 内边距、成员/好友行高、输入框、列间距、固定宽度按钮，以及留言板宽度/输入框/竖杠随留言板字号缩放；标题字号 1x 时自动降为 2 倍（24px）。窗口位置不变，高度按内容自动适应。
 - 测试仍为 **93 通过 / 0 失败**。
 
+## 3.18 客人端体力条、房主镜像特殊状态（爬墙等）（2026-12-29）
+
+- **客人端体力条未显示**：`PlayerStaminaUI.ShowStaminaGauge()` 只有在 `OutGameData` 触发 `ModelEventType.SkillChanged / Init` 时才把体力条显示出来；剧情同步写入技能后没有通知模型。现在 `ApplyStoryDataToLocalSave` 写入后调用 `og.OnEvent(ModelEventType.SkillChanged)`，体力条（以及监听技能变化的 HUD）会随同步后的 NormalShuriken 解锁显示。
+- **爬墙等特殊状态不同步**：客人端房主镜像（`CoopRemotePlayerView`）之前只跟随位置/翻转。现在按快照里的 `PlayerStateType`（`State` 字段）驱动镜像的 `CustomAnimator`：
+  - 爬墙（Climb）按 `VelY` 触发 `ClimbUp / ClimbDown / ClimbIdle`；LedgeClimb、Jump、AirJump、FallLoop、Land、Dash、NormalAttack、JumpAttack、ThrowStand、ShurikenDash、Sit、Dead、StaminaDrainAttack、Assassination 等均映射到原生 `AnimationParameter` 触发器；
+  - 位置跟随插值系数提高到 0.72，减少 20Hz 快照下在窄墙面上的滞后。
+  - 限制：客人本地自己操控的角色仍运行客人本地单机世界（复杂地形/机关不同步时可能状态不同）；这里同步的是客人端显示的“房主操控角色镜像”。
+- 测试 93 通过 / 0 失败。
+
 ## 4. 尚未实现 / 下一步（按优先级）
 
 1. **E1/E2/E3：双人角色同场与输入接管（最大工作项）**
