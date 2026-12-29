@@ -197,9 +197,33 @@ namespace InariOnline.Core.Protocol
     /// <summary>客人→房主：客人本地主角发起攻击（位置/朝向/伤害），由房主在权威世界对附近敌人结算伤害。</summary>
     public sealed class CombatAttackMsg
     {
-        public float X, Y, Damage; public byte Facing;
-        public byte[] Encode(){var w=new PacketWriter(24);w.WriteByte((byte)MsgId.CombatAttack);w.WriteFloat(X);w.WriteFloat(Y);w.WriteFloat(Damage);w.WriteByte(Facing);return w.ToArray();}
-        public static bool TryDecode(PacketReader r,out CombatAttackMsg m){m=null;if(!r.TryReadFloat(out var x)||!r.TryReadFloat(out var y)||!r.TryReadFloat(out var d)||!r.TryReadByte(out var f)||!r.IsAtEnd)return false;m=new CombatAttackMsg{X=x,Y=y,Damage=d,Facing=f};return true;}
+        public float X, Y, Damage; public byte Facing; public byte AttackType;
+        public byte[] Encode(){var w=new PacketWriter(32);w.WriteByte((byte)MsgId.CombatAttack);w.WriteFloat(X);w.WriteFloat(Y);w.WriteFloat(Damage);w.WriteByte(Facing);w.WriteByte(AttackType);return w.ToArray();}
+        public static bool TryDecode(PacketReader r,out CombatAttackMsg m){m=null;if(!r.TryReadFloat(out var x)||!r.TryReadFloat(out var y)||!r.TryReadFloat(out var d)||!r.TryReadByte(out var f)||!r.TryReadByte(out var t)||!r.IsAtEnd)return false;m=new CombatAttackMsg{X=x,Y=y,Damage=d,Facing=f,AttackType=t};return true;}
+    }
+
+    /// <summary>房主→单个客人：房主权威世界中的怪物/BOSS 攻击命中该客人，客人本地对主角施加受击/扣血/击退/死亡。</summary>
+    public sealed class PlayerHurtMsg
+    {
+        public float Damage, KnockbackPower, KnockbackDuration, DirectionX, SourceX, SourceY;
+        public byte AttackType;
+        public byte[] Encode()
+        {
+            var w = new PacketWriter(32);
+            w.WriteByte((byte)MsgId.PlayerHurt);
+            w.WriteFloat(Damage); w.WriteFloat(KnockbackPower); w.WriteFloat(KnockbackDuration);
+            w.WriteFloat(DirectionX); w.WriteFloat(SourceX); w.WriteFloat(SourceY); w.WriteByte(AttackType);
+            return w.ToArray();
+        }
+        public static bool TryDecode(PacketReader r, out PlayerHurtMsg m)
+        {
+            m = null;
+            if (!r.TryReadFloat(out var dmg) || !r.TryReadFloat(out var kp) || !r.TryReadFloat(out var kd) ||
+                !r.TryReadFloat(out var dir) || !r.TryReadFloat(out var sx) || !r.TryReadFloat(out var sy) ||
+                !r.TryReadByte(out var at) || !r.IsAtEnd) return false;
+            m = new PlayerHurtMsg { Damage = dmg, KnockbackPower = kp, KnockbackDuration = kd, DirectionX = dir, SourceX = sx, SourceY = sy, AttackType = at };
+            return true;
+        }
     }
 
     public static class SimpleExtraMessages

@@ -69,6 +69,12 @@ namespace InariOnline.Game.Patches
             new Descriptor { Name = "PlayerDeadState.Enter coop death rules (optional)", PatchType = typeof(Patch_PlayerDeadState_Enter_CoopDeathRules), Required = false },
             new Descriptor { Name = "SaveTriggerAction respawn point event (optional)", PatchType = typeof(Patch_SaveTriggerAction_CoopRespawnPoint), Required = false },
             new Descriptor { Name = "TimelineSaveMoudle respawn point event (optional)", PatchType = typeof(Patch_TimelineSaveMoudle_CoopRespawnPoint), Required = false },
+            new Descriptor { Name = "WindowLifetime.TryTick combat hurt probe (optional)", PatchType = typeof(Patch_WindowLifetime_TryTick_CoopCombat), Required = false },
+            new Descriptor { Name = "OneShotLifetime.TryTick combat hurt probe (optional)", PatchType = typeof(Patch_OneShotLifetime_TryTick_CoopCombat), Required = false },
+            new Descriptor { Name = "PersistentLifetime.TryTick combat hurt probe (optional)", PatchType = typeof(Patch_PersistentLifetime_TryTick_CoopCombat), Required = false },
+            new Descriptor { Name = "ExternalLifetime.TryTick combat hurt probe (optional)", PatchType = typeof(Patch_ExternalLifetime_TryTick_CoopCombat), Required = false },
+            new Descriptor { Name = "InlineLifetime.TryTick combat hurt probe (optional)", PatchType = typeof(Patch_InlineLifetime_TryTick_CoopCombat), Required = false },
+            new Descriptor { Name = "HitInstance.Tick monster-hits-guest (optional)", PatchType = typeof(Patch_HitInstance_Tick_CoopCombat), Required = false },
         };
 
         public static PatchReport ApplyAll(Harmony harmony)

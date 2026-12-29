@@ -456,6 +456,7 @@ namespace InariOnline.Game.Coop
                 if (sceneHash == 0) return msg; // 标题/加载中：不上报可见姿态（房主隐藏代理）
                 AvatarStateUtil.CapturePose(gm.PlayerStateMachine, out var px, out var py, out var vx, out var vy,
                     out var facing, out var state, out var climbMode);
+                var machine = gm.PlayerStateMachine;
                 msg.Flags = AvatarStateUtil.FlagVisible;
                 try
                 {
@@ -466,6 +467,12 @@ namespace InariOnline.Game.Coop
                 msg.SceneName = AvatarStateUtil.GetCurrentSceneName(gm) ?? string.Empty;
                 msg.PosX = px; msg.PosY = py; msg.VelX = vx; msg.VelY = vy;
                 msg.Facing = facing; msg.State = state; msg.ClimbMode = climbMode;
+                try
+                {
+                    // 真实上报本地血量（房主据此跳过已死亡/不可受击的客人，避免对尸体重复下发受击）
+                    msg.Hp = machine.Entity.IsDead ? (byte)0 : (byte)Mathf.Clamp(gm.PlayerStateMachine.PlayerRunTimeData.Hp, 1, 255);
+                }
+                catch (Exception) { msg.Hp = 100; }
             }
             catch (Exception) { msg.Flags = 0; msg.SceneHash = 0; }
             return msg;

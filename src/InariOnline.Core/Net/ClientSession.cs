@@ -87,6 +87,7 @@ namespace InariOnline.Core.Net
         public event Action<CatchUpStateMsg> CatchUpStateReceived;
         public event Action<CatchUpTeleportMsg> CatchUpTeleportReceived;
         public event Action<SessionRules> RulesUpdated;
+        public event Action<PlayerHurtMsg> PlayerHurtReceived;
 
         public ClientSession(IPacketTransport transport, IClientGame game, ClientOptions options)
         {
@@ -273,6 +274,9 @@ namespace InariOnline.Core.Net
                         RulesUpdated?.Invoke(Rules);
                     }
                     else InvalidPackets++;
+                    break;
+                case MsgId.PlayerHurt:
+                    if (PlayerHurtMsg.TryDecode(r, out var ph)) PlayerHurtReceived?.Invoke(ph); else InvalidPackets++;
                     break;
                 case MsgId.ChatBroadcast:
                     if (ChatBroadcastMsg.TryDecode(r, out var cb)) ChatBroadcastReceived?.Invoke(cb); else InvalidPackets++;

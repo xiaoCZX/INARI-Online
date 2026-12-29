@@ -465,3 +465,19 @@ Start-Process "D:\project\INARI-Online\.tools\game-run\Inari.exe" -WorkingDirect
 ```
 
 游戏内：`F9` 诊断面板，`F8` 联机大厅面板；`Debug.AutoHostLobby=true` 可自动创建大厅（仅测试）。日志：`.tools/game-run/BepInEx/LogOutput.log`。
+
+## 3.40 协作攻击同步第二版：怪物/BOSS 命中客人回传受击 + 客人攻击多目标/攻击类型/场景校验（2026-12-29，协议 v12）
+
+- 协议 v12：
+  - `CombatAttack(0x73)` 增加 `AttackType` 字段（客人上报的服务端攻击类型：普通攻击/冲刺攻击/跳跃攻击/蓄力吸取/投掷苦无等），房主按类型选择判定框范围（近战约 2.5 单位高 1.5；冲刺 3.4；投掷 7.0 等）并放宽 BOSS 体型。
+  - 新增 `PlayerHurt(0x74)`（房主→单个客人，Control 可靠有序）：伤害、击退力度/时长/方向、攻击类型、来源坐标。
+- 房主端怪物/BOSS → 客人：
+  - 新增 `CombatHitPatches`（6 个补丁 + 接入 `PatchRegistry`）：对 `WindowLifetime / OneShotLifetime / PersistentLifetime / ExternalLifetime / InlineLifetime` 的 `TryTick` 做后置记录“本帧命中框有效”，并在 `HitInstance.Tick` 后置调用 `CombatSyncRuntime.OnHitInstanceTick`。
+  - 仅当 `Source` 为 `EnemyInGameEntity` / `BossInGameEntity` 且本帧处于有效攻击窗口时，用游戏原生 `IHitShapeQuery.OverlapsAabb`（支持盒子/圆/射线/盒投射/多盒）判定是否与客人显示代理的受击框（代理碰撞体 bounds，回退为约 0.8×2.1 单位）重叠；每次命中框每个客人只命中一次（按 `HitInstance.Generation` 去重，复用池对象自动重置）；要求客人代理可见且与房主同场景、客人生存（`AvatarStateMsg.Hp > 0`）。
+  - 伤害/击退优先取 `HitInstance.SenderTemplate.DamageProfile`（BOSS/远程怪均走此路径）；敌人近战 InlineDispatch 无 SenderTemplate 时回退取 `EnemyStateMachine.AttackInfo.Damage`。命中后通过 `OnlineRuntime` 注入的 `OnHostSendHurt → HostSession.SendControl(pid, …)` 下发该客人。
+  - 客人 `ClientSession.PlayerHurtReceived → CombatSyncRuntime.ApplyGuestHurt`：本地对主角 `PlayerInGameEntity.RequestDamage(DamageSender)`（带 `KnockbackInfo`、`AttackType=EnemyAttack` 等），走游戏原生流程：扣血（PlayerRunTimeData.Hp）、受击无敌帧、受击硬直、击退曲线、死亡进入 `PlayerDeadState`（自动衔接死亡模式/惩罚/观战/复活规则）。房主端不会对同一客人重复结算死亡。
+- 客人端 `BuildAvatarState` 改为上报真实 `PlayerRunTimeData.Hp`（死亡上报 0），房主据此跳过已死亡客人的受击判定。
+- 客人攻击转发改进：`ApplyGuestAttack` 由单目标改为攻击框内可多目标（敌人/BOSS 各自最多一次），并在客人代理与房主场景哈希不一致时忽略本次攻击，避免跨场景误伤房主世界敌人。
+- 新增日志：`[Combat] 房主怪物 xxx 命中客人 P1：伤害 … 击退 … 类型=…`、`[Combat] 客人本地受到怪物攻击：伤害 … 方向 … 当前血量=…`、`[Combat] 客人 P1 攻击（…）结算到 …`、`[Combat] 客人 P1 与房主不在同一场景…忽略本次攻击`。
+- 单测 105 通过 / 0 失败（新增 CombatAttack 编解码/截断、PlayerHurt 编解码/截断、会话路由与客人伪造受击包被忽略）；协议升至 **v12**（两端必须同时更新）。
+- 限制：怪物 AI 索敌仍以房主主角为目标，客人只有在房主世界敌人攻击判定框覆盖到客人代理时才会受击（敌人不会主动追打客人）；客人本地傀儡暂无攻击动画；客人攻击判定仍按状态映射近似范围，未接入投射物独立飞行/命中归属（下一步）。

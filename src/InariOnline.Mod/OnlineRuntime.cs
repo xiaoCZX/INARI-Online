@@ -1865,6 +1865,11 @@ namespace InariOnline.Mod
             };
             _hostSession.CatchUpRequested += pid => HostHandleCatchUpRequest(pid);
             _hostSession.CombatAttackReceived += (pid, msg) => InariOnline.Game.Coop.CombatSyncRuntime.ApplyGuestAttack(pid, msg);
+            InariOnline.Game.Coop.CombatSyncRuntime.OnHostSendHurt = (pid, hurt) =>
+            {
+                try { _hostSession?.SendControl(pid, hurt.Encode()); }
+                catch (Exception ex) { InariOnlinePlugin.Log.LogWarning($"[Combat] 下发客人 P{pid} 受击失败：{ex.Message}"); }
+            };
             _hostSession.AvatarStateReceived += (pid, msg) =>
             {
                 try { PlayerCloneService.ApplyAvatarState(pid, msg); }
@@ -2065,6 +2070,7 @@ namespace InariOnline.Mod
             {
                 try { _clientSession?.SendControl(msg.Encode()); } catch (Exception) { }
             };
+            _clientSession.PlayerHurtReceived += msg => InariOnline.Game.Coop.CombatSyncRuntime.ApplyGuestHurt(msg);
             InariOnline.Game.Coop.CombatSyncRuntime.ResetGuestSeq();
             _clientSession.RulesUpdated += rules =>
             {
@@ -2243,6 +2249,7 @@ namespace InariOnline.Mod
         private static void DisposeHostTunnel()
         {
             ResetGatherState();
+            InariOnline.Game.Coop.CombatSyncRuntime.OnHostSendHurt = null;
             CutsceneSync.LocalCutscenePlayed = null;
             try { _hostSession?.Dispose(); } catch { }
             _hostSession = null;
@@ -2260,6 +2267,7 @@ namespace InariOnline.Mod
         private static void DisposeClientTunnel()
         {
             ResetGatherState();
+            InariOnline.Game.Coop.CombatSyncRuntime.OnGuestAttack = null;
             CutsceneSync.LocalCutscenePlayed = null;
             try { _clientSession?.Dispose(); } catch { }
             _clientSession = null;
