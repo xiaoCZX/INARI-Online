@@ -283,6 +283,9 @@ namespace InariOnline.Steam
                 host = SteamMatchmaking.GetLobbyOwner(lobby).m_SteamID;
             }
             ulong owner = SteamMatchmaking.GetLobbyOwner(lobby).m_SteamID;
+            // Steam 在“搜索结果（尚未加入大厅）”上调用 GetLobbyOwner 经常返回 0（属正常行为，仅大厅成员可稳定查询）；
+            // owner=0 时不能当作僵尸大厅，否则同版本公开房会被误判为“房主已离开”而无法加入。
+            if (owner == 0) owner = host;
             string tag = SteamMatchmaking.GetLobbyData(lobby, KeyGame);
             string protoStr = SteamMatchmaking.GetLobbyData(lobby, KeyProto);
             string mode = SteamMatchmaking.GetLobbyData(lobby, KeyMode);
@@ -427,6 +430,7 @@ namespace InariOnline.Steam
             string hostStr = SteamMatchmaking.GetLobbyData(lobby, KeyHost);
             string nonceStr = SteamMatchmaking.GetLobbyData(lobby, KeyNonce);
             string ownerStr = SteamMatchmaking.GetLobbyOwner(lobby).m_SteamID.ToString(CultureInfo.InvariantCulture);
+            if (ownerStr == "0" && !string.IsNullOrEmpty(hostStr)) ownerStr = hostStr; // 极少数情况刚进大厅查不到 owner：以 io_host 为准
 
             string reason = null;
             ulong nonce = 0;
