@@ -345,6 +345,15 @@ namespace InariOnline.Core.Net
 
         public void SetRules(SessionRules rules) => _options.Rules = rules ?? new SessionRules();
 
+        /// <summary>把最新房间规则立即广播给所有已加入客人。</summary>
+        public void BroadcastRulesUpdate(SessionRules rules)
+        {
+            if (rules != null) _options.Rules = rules;
+            if (State == SessionState.Closed) return;
+            var bytes = new RulesUpdateMsg { Rules = _options.Rules }.Encode();
+            Broadcast(PacketChannel.Control, PacketDelivery.ReliableOrdered, bytes);
+        }
+
         public void SetRequiredPasswordProof(byte[] proof) => _options.RequiredPasswordProof = proof ?? Array.Empty<byte>();
 
         /// <summary>开始加载场景：Lobby → Loading，广播 BeginLoad；所有已加入客人 LoadComplete 后自动 StartSession。</summary>

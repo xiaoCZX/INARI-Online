@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using System.Linq;
 using InariOnline.Core.Net;
 using InariOnline.Core.Protocol;
+using InariOnline.Core.Rules;
 using Xunit;
 
 namespace InariOnline.Tests
@@ -143,5 +144,28 @@ namespace InariOnline.Tests
             Assert.True(CatchUpTeleportMsg.TryDecode(new PacketReader(ctb, 1, ctb.Length - 1), out var ctd));
             Assert.Equal(5f, ctd.X); Assert.Equal((byte)1, ctd.Forced); Assert.Equal("S2", ctd.SceneName);
         }
+        [Fact]
+        public void RulesUpdateMsg_Codec_And_Client_Rules_Updated()
+        {
+            using var h = new SessionHarness(maxPlayers: 2);
+            var c = h.AddClient(1);
+            c.Session.SetReady(true);
+            h.Network.DeliverAll();
+            Assert.True(h.Host.BeginLoad("SceneX"));
+            h.Network.DeliverAll();
+            SessionRules got = null;
+            c.Session.RulesUpdated += r => got = r;
+            var rules = new SessionRules { DeathMode = DeathMode.SpectateUntilNextRespawnPoint, BalanceEnabled = true, BalanceHealthPerAdditionalPlayer = 75f, CatchUpGapThreshold = 3, CoopCutsceneAllPlayers = true };
+            h.Host.BroadcastRulesUpdate(rules);
+            h.Network.DeliverAll();
+            Assert.NotNull(got);
+            Assert.Equal(DeathMode.SpectateUntilNextRespawnPoint, got.DeathMode);
+            Assert.True(got.BalanceEnabled);
+            Assert.Equal(75f, got.BalanceHealthPerAdditionalPlayer);
+            Assert.Equal(3, got.CatchUpGapThreshold);
+            Assert.True(got.CoopCutsceneAllPlayers);
+            Assert.Equal(rules.DeathMode, c.Session.Rules.DeathMode);
+        }
+
     }
 }

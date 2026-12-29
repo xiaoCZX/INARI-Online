@@ -374,6 +374,16 @@
 - 单测更新 `RespawnActivatedMsg` + `CatchUpStateMsg/CatchUpTeleportMsg` 编解码与会话路由，**101 通过 / 0 失败**；协议版本升至 **v9**（两端必须同时更新）。
 - 说明：死亡状态未同步到房主规则引擎（追赶传送的存活判定暂以本地世界为准）。
 
+## 3.34 房间规则实时下发客人 + 追赶引擎热重建（2026-12-29，协议 v10）
+
+- 之前房主在设置页修改规则只更新房主本地与 HostSession 内部规则，客人端仍用加入时的旧 `SessionRules`（平衡/死亡模式/惩罚/追赶/全员共同剧情需重进房间才生效）。
+- 本批：
+  - 新增控制消息 `RulesUpdate(0x72)`（`RulesUpdateMsg` 内含完整 `SessionRules`）；`HostSession.BroadcastRulesUpdate(rules)` 广播给所有已加入客人；`ClientSession` 解码后更新自身 `Rules` 并触发 `RulesUpdated`。
+  - 房主 `UpdateHostRulesFromUi`：构建新规则 → `SetRules` → `BroadcastRulesUpdate` → `CoopRuntime.Rules = newRules` → `RebuildCatchUpEngine(newRules)`（`RespawnRuleEngine.CopyProgressFrom` 保留玩家重生点序号、传送次数、强制倒计时进度）→ `CoopBalanceRuntime.RefreshAllInScene()`。
+  - 客人 `RulesUpdated`：更新 `CoopRuntime.Rules` 并刷新本地世界敌人/BOSS 联机平衡；死亡模式/惩罚下一次死亡即按新规则执行；追赶传送由房主引擎按新规则计算并下发 `CatchUpStateMsg`；全员共同剧情规则随 `ClientSession.Rules` 更新。
+  - 日志：`[Session] 房主更新房间规则并已实时下发给客人…`、`[Session] 客人收到房主更新的房间规则：…`、`[CatchUp] 规则更新后重建追赶引擎：…`。
+- 单测新增 `RulesUpdateMsg_Codec_And_Client_Rules_Updated`，**102 通过 / 0 失败**；协议版本升至 **v10**（两端必须同时更新）。
+
 ## 4. 尚未实现 / 下一步（按优先级）
 
 1. **E1/E2/E3：双人角色同场与输入接管（最大工作项）**

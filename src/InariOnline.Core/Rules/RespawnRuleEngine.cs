@@ -229,6 +229,23 @@ namespace InariOnline.Core.Rules
 
         public void RefreshForceCountdowns(float nowSeconds) => UpdateForceCountdowns(nowSeconds);
 
+        /// <summary>复制进度（重生点序号/传送次数/倒计时），用于房主修改规则后重建引擎而不丢进度。</summary>
+        public void CopyProgressFrom(RespawnRuleEngine other)
+        {
+            if (other == null) return;
+            if (other.ActiveRespawnPointIndex > ActiveRespawnPointIndex) ActiveRespawnPointIndex = other.ActiveRespawnPointIndex;
+            foreach (var os in other.States)
+            {
+                if (!_states.TryGetValue(os.Player, out var s)) _states[os.Player] = s = new PlayerLifeState { Player = os.Player };
+                if (os.RespawnPointIndex > s.RespawnPointIndex) s.RespawnPointIndex = os.RespawnPointIndex;
+                s.TeleportUsesSinceSave = os.TeleportUsesSinceSave;
+                s.TeleportUseTimes.Clear();
+                for (int i = 0; i < os.TeleportUseTimes.Count; i++) s.TeleportUseTimes.Add(os.TeleportUseTimes[i]);
+                s.ForceTeleportAtSeconds = os.ForceTeleportAtSeconds;
+                if (os.DeathCountSinceRespawnPoint > s.DeathCountSinceRespawnPoint) s.DeathCountSinceRespawnPoint = os.DeathCountSinceRespawnPoint;
+            }
+        }
+
         // ------------------------------------------------------------------ 死亡 / 复活
 
         public DeathOutcome OnPlayerDied(PlayerId player, float nowSeconds)

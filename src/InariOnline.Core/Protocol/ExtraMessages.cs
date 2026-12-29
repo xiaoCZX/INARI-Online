@@ -174,6 +174,26 @@ namespace InariOnline.Core.Protocol
         }
     }
 
+    /// <summary>房主→所有客人：房间规则实时更新（平衡/死亡模式/惩罚/追赶/全员共同剧情）。</summary>
+    public sealed class RulesUpdateMsg
+    {
+        public SessionRules Rules;
+        public byte[] Encode()
+        {
+            var w = new PacketWriter(128);
+            w.WriteByte((byte)MsgId.RulesUpdate);
+            (Rules ?? new SessionRules()).Write(w);
+            return w.ToArray();
+        }
+        public static bool TryDecode(PacketReader r, out RulesUpdateMsg msg)
+        {
+            msg = null;
+            if (!SessionRules.TryRead(ref r, out var rules) || !r.IsAtEnd) return false;
+            msg = new RulesUpdateMsg { Rules = rules };
+            return true;
+        }
+    }
+
     public static class SimpleExtraMessages
     {
         public static byte[] GatherRequest() => new[] { (byte)MsgId.GatherRequest };

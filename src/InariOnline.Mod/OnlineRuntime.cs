@@ -598,6 +598,24 @@ namespace InariOnline.Mod
 
         // ---- 追赶传送（房主权威） ----
 
+        private static void RebuildCatchUpEngine(SessionRules rules)
+        {
+            if (_hostSession == null || rules == null) return;
+            try
+            {
+                var old = _catchUpEngine;
+                var players = new List<PlayerId> { PlayerId.Host };
+                _hostSession.GetJoinedPlayerIds(_joinedScratch);
+                foreach (var pid in _joinedScratch) if (pid != 0) players.Add(new PlayerId(pid));
+                var eng = new RespawnRuleEngine(rules.DeathMode, rules.ToPenalty(), players, rules.ToCatchUp());
+                if (old != null) eng.CopyProgressFrom(old);
+                _catchUpEngine = eng;
+                UpdateHostCatchUpUi(Time.unscaledTime);
+                InariOnlinePlugin.Log.LogInfo($"[CatchUp] 规则更新后重建追赶引擎：enabled={eng.CatchUp.Enabled} gap>={eng.CatchUp.GapThreshold} limit={eng.CatchUp.LimitMode} force={eng.CatchUp.ForceTeleportEnabled} forceGap>{eng.CatchUp.ForceGapThreshold}");
+            }
+            catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[CatchUp] 重建引擎异常：" + ex.Message); }
+        }
+
         private static void InitCatchUpEngine()
         {
             _latestRespawnIndex = 0;
@@ -1311,10 +1329,13 @@ namespace InariOnline.Mod
         {
             if (Role == LobbyRole.Host && _hostSession != null)
             {
-                _hostSession.SetRules(BuildRules());
-                CoopRuntime.Rules = BuildRules();
+                var newRules = BuildRules();
+                _hostSession.SetRules(newRules);
+                _hostSession.BroadcastRulesUpdate(newRules);
+                CoopRuntime.Rules = newRules;
+                RebuildCatchUpEngine(newRules);
                 try { InariOnline.Game.Coop.CoopBalanceRuntime.RefreshAllInScene(); } catch (Exception) { }
-                InariOnlinePlugin.Log.LogInfo("[Session] 房主更新房间规则（全员共同剧情=" + (InariOnlinePlugin.Cfg.CoopCutsceneAllPlayers.Value ? "开" : "关") + "）");
+                InariOnlinePlugin.Log.LogInfo("[Session] 房主更新房间规则并已实时下发给客人（全员共同剧情=" + (InariOnlinePlugin.Cfg.CoopCutsceneAllPlayers.Value ? "开" : "关") + "）");
             }
         }
 
@@ -2020,6 +2041,13 @@ namespace InariOnline.Mod
                 RespawnRuleRuntime.OnRemoteCheckpointActivated(pid);
             };
             _clientSession.CatchUpStateReceived += st => ApplyCatchUpUiState(st);
+            _clientSession.RulesUpdated += rules =>
+            {
+                if (rules == null) return;
+                CoopRuntime.Rules = rules;
+                try { InariOnline.Game.Coop.CoopBalanceRuntime.RefreshAllInScene(); } catch (Exception) { }
+                InariOnlinePlugin.Log.LogInfo($"[Session] 客人收到房主更新的房间规则：死亡模式={rules.DeathMode} 惩罚={rules.DeathPenaltyEnabled} 追赶={rules.CatchUpEnabled} 平衡={rules.BalanceEnabled}");
+            };
             _clientSession.CatchUpTeleportReceived += msg =>
             {
                 if (msg == null) return;

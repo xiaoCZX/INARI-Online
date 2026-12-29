@@ -86,6 +86,7 @@ namespace InariOnline.Core.Net
         public event Action<byte> RespawnPointActivatedReceived;
         public event Action<CatchUpStateMsg> CatchUpStateReceived;
         public event Action<CatchUpTeleportMsg> CatchUpTeleportReceived;
+        public event Action<SessionRules> RulesUpdated;
 
         public ClientSession(IPacketTransport transport, IClientGame game, ClientOptions options)
         {
@@ -264,6 +265,14 @@ namespace InariOnline.Core.Net
                     break;
                 case MsgId.CatchUpTeleport:
                     if (CatchUpTeleportMsg.TryDecode(r, out var cut)) CatchUpTeleportReceived?.Invoke(cut); else InvalidPackets++;
+                    break;
+                case MsgId.RulesUpdate:
+                    if (RulesUpdateMsg.TryDecode(r, out var ru))
+                    {
+                        if (ru.Rules != null) Rules = ru.Rules;
+                        RulesUpdated?.Invoke(Rules);
+                    }
+                    else InvalidPackets++;
                     break;
                 case MsgId.ChatBroadcast:
                     if (ChatBroadcastMsg.TryDecode(r, out var cb)) ChatBroadcastReceived?.Invoke(cb); else InvalidPackets++;
