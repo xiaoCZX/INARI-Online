@@ -10,15 +10,28 @@ namespace InariOnline.Tests
         [Fact]
         public void CombatAttackMsg_Codec_RoundTrip_With_AttackType_And_Truncation_Fails()
         {
-            var msg = new CombatAttackMsg { X = 12.5f, Y = -3.25f, Damage = 17.5f, Facing = 0, AttackType = 1 };
+            var msg = new CombatAttackMsg
+            {
+                Shape = 1, X = 12.5f, Y = -3.25f, Damage = 17.5f, Facing = 0, AttackType = 1,
+                P1 = 0.5f, P2 = -0.25f, P3 = 2.5f, P4 = 1.75f, P5 = 15f, P6 = 0.1f, P7 = 0.2f, P8 = 6f
+            };
             var bytes = msg.Encode();
             Assert.Equal((byte)MsgId.CombatAttack, bytes[0]);
             Assert.True(CombatAttackMsg.TryDecode(new PacketReader(bytes, 1, bytes.Length - 1), out var d));
+            Assert.Equal((byte)1, d.Shape);
             Assert.Equal(12.5f, d.X);
             Assert.Equal(-3.25f, d.Y);
             Assert.Equal(17.5f, d.Damage);
             Assert.Equal((byte)0, d.Facing);
             Assert.Equal(1, d.AttackType);
+            Assert.Equal(0.5f, d.P1);
+            Assert.Equal(-0.25f, d.P2);
+            Assert.Equal(2.5f, d.P3);
+            Assert.Equal(1.75f, d.P4);
+            Assert.Equal(15f, d.P5);
+            Assert.Equal(0.1f, d.P6);
+            Assert.Equal(0.2f, d.P7);
+            Assert.Equal(6f, d.P8);
             for (int cut = 0; cut < bytes.Length - 1; cut++)
             {
                 var slice = bytes.Take(cut + 1).ToArray();

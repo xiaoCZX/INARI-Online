@@ -195,11 +195,44 @@ namespace InariOnline.Core.Protocol
     }
 
     /// <summary>客人→房主：客人本地主角发起攻击（位置/朝向/伤害），由房主在权威世界对附近敌人结算伤害。</summary>
+    /// <summary>
+    /// 客人→房主：客人本地主角的攻击命中框快照。
+    /// Shape: 0=按状态估算范围（投掷等兜底），1=BoxOverlap（P1..P5=offsetX,offsetY,sizeX,sizeY,angle），
+    /// 2=CircleOverlap（P1..P3=offsetX,offsetY,radius），3=Raycast（P1..P5=offsetX,offsetY,dirX,dirY,distance），
+    /// 4=BoxCast（P1..P8=offsetX,offsetY,sizeX,sizeY,angle,dirX,dirY,distance）。
+    /// Facing 为 1/0 表示右/左，房主端按 facing 镜像 offset.x 与 dir.x（与游戏 HitInstance 判定一致）。
+    /// </summary>
     public sealed class CombatAttackMsg
     {
-        public float X, Y, Damage; public byte Facing; public byte AttackType;
-        public byte[] Encode(){var w=new PacketWriter(32);w.WriteByte((byte)MsgId.CombatAttack);w.WriteFloat(X);w.WriteFloat(Y);w.WriteFloat(Damage);w.WriteByte(Facing);w.WriteByte(AttackType);return w.ToArray();}
-        public static bool TryDecode(PacketReader r,out CombatAttackMsg m){m=null;if(!r.TryReadFloat(out var x)||!r.TryReadFloat(out var y)||!r.TryReadFloat(out var d)||!r.TryReadByte(out var f)||!r.TryReadByte(out var t)||!r.IsAtEnd)return false;m=new CombatAttackMsg{X=x,Y=y,Damage=d,Facing=f,AttackType=t};return true;}
+        public byte Shape;
+        public float X, Y, Damage;
+        public byte Facing, AttackType;
+        public float P1, P2, P3, P4, P5, P6, P7, P8;
+        public byte[] Encode()
+        {
+            var w = new PacketWriter(64);
+            w.WriteByte((byte)MsgId.CombatAttack);
+            w.WriteByte(Shape); w.WriteFloat(X); w.WriteFloat(Y); w.WriteFloat(Damage);
+            w.WriteByte(Facing); w.WriteByte(AttackType);
+            w.WriteFloat(P1); w.WriteFloat(P2); w.WriteFloat(P3); w.WriteFloat(P4);
+            w.WriteFloat(P5); w.WriteFloat(P6); w.WriteFloat(P7); w.WriteFloat(P8);
+            return w.ToArray();
+        }
+        public static bool TryDecode(PacketReader r, out CombatAttackMsg m)
+        {
+            m = null;
+            if (!r.TryReadByte(out var shape) || !r.TryReadFloat(out var x) || !r.TryReadFloat(out var y) ||
+                !r.TryReadFloat(out var dmg) || !r.TryReadByte(out var facing) || !r.TryReadByte(out var at) ||
+                !r.TryReadFloat(out var p1) || !r.TryReadFloat(out var p2) || !r.TryReadFloat(out var p3) || !r.TryReadFloat(out var p4) ||
+                !r.TryReadFloat(out var p5) || !r.TryReadFloat(out var p6) || !r.TryReadFloat(out var p7) || !r.TryReadFloat(out var p8) ||
+                !r.IsAtEnd) return false;
+            m = new CombatAttackMsg
+            {
+                Shape = shape, X = x, Y = y, Damage = dmg, Facing = facing, AttackType = at,
+                P1 = p1, P2 = p2, P3 = p3, P4 = p4, P5 = p5, P6 = p6, P7 = p7, P8 = p8
+            };
+            return true;
+        }
     }
 
     /// <summary>房主→单个客人：房主权威世界中的怪物/BOSS 攻击命中该客人，客人本地对主角施加受击/扣血/击退/死亡。</summary>

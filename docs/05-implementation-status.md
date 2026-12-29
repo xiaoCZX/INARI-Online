@@ -481,3 +481,18 @@ Start-Process "D:\project\INARI-Online\.tools\game-run\Inari.exe" -WorkingDirect
 - 新增日志：`[Combat] 房主怪物 xxx 命中客人 P1：伤害 … 击退 … 类型=…`、`[Combat] 客人本地受到怪物攻击：伤害 … 方向 … 当前血量=…`、`[Combat] 客人 P1 攻击（…）结算到 …`、`[Combat] 客人 P1 与房主不在同一场景…忽略本次攻击`。
 - 单测 105 通过 / 0 失败（新增 CombatAttack 编解码/截断、PlayerHurt 编解码/截断、会话路由与客人伪造受击包被忽略）；协议升至 **v12**（两端必须同时更新）。
 - 限制：怪物 AI 索敌仍以房主主角为目标，客人只有在房主世界敌人攻击判定框覆盖到客人代理时才会受击（敌人不会主动追打客人）；客人本地傀儡暂无攻击动画；客人攻击判定仍按状态映射近似范围，未接入投射物独立飞行/命中归属（下一步）。
+
+## 3.41 协作攻击同步第三版：客人原生攻击命中框精确转发（协议 v13）
+
+- `CombatAttackMsg(0x73)` 升级为“命中框快照”：`Shape`（0=状态近似框，1=BoxOverlap，2=CircleOverlap，3=Raycast，4=BoxCast）+ 原点 `X/Y` + 朝向 + 伤害 + `AttackType` + 参数 `P1..P8`（offset/size/radius/angle/dir/distance）。
+- 客人端（`CombatSyncRuntime.OnHitInstanceTick` 客人分支）：
+  - 游戏 `HitInstance.Tick` 后置补丁在客人本地同样生效：当命中框 `Source == 本地主角 Entity`、本帧处于有效判定窗口（由 5 个 `IHitLifetime.TryTick` 探针记录）且本次 `Generation` 尚未上报时，提取 `SenderTemplate.DamageProfile` 的真实伤害、`AttackType`、原点、朝向和 `Lifetime.Detector` 形状（`BoxOverlapDetector / CircleOverlapDetector / RaycastDetector / BoxCastDetector`）生成一次 `CombatAttack` 上报房主。
+  - 因此近战连击每一段（各自 HitInstance）、冲刺攻击 BoxOneShot、苦无冲刺 RaycastOneShot、爆炸苦无冲击波等均以客人本地真实攻击判定盒上报，伤害使用客人本地真实配装后的 DamageProfile。
+  - 普通投掷苦无（飞行投射物无本地傀儡碰撞）暂由 `ObserveGuestAttack` 在进入 `Throw` 状态时用朝向侧近似范围兜底；其它攻击状态不再使用近似框，避免双重结算。
+- 房主端（`ApplyGuestAttack`）：
+  - 按 `Shape` 用游戏原生 `HitShapeMath`（BoxOverlapsAabb / CircleOverlapsAabb / SegmentIntersectsAabb）与房主世界敌人/BOSS 的碰撞体 bounds（`TryGetEntityBounds` 合并所有启用 Collider2D，回退约 1.0×2.0 单位）做精确相交判定；每个敌人/BOSS 每次攻击只结算一次；不再需要朝向侧最近目标限制，支持一次攻击命中范围内多个目标。
+  - `Shape=StateBox` 时仍按攻击类型估算范围（投掷约 7.0 单位）。
+  - 保留场景一致性校验：客人代理场景哈希与房主不一致时忽略本次攻击。
+- 日志：`[Combat] 客人 P1 攻击（…）结算到 …`、`[Combat] 客人 P1 攻击（…，形状 N）未命中任何存活敌人/BOSS`。
+- 协议升至 **v13**（两端必须同时更新）；单测 105 通过 / 0 失败（CombatAttack 编解码覆盖 Shape/P1..P8 及截断）。
+- 限制：怪物 AI 索敌仍以房主主角为目标（客人需进入敌人攻击框才会受击）；苦无飞行命中/爆炸特殊机制未逐帧同步，普通苦无投掷仍为近似范围；客人本地傀儡暂无攻击动画状态同步。
