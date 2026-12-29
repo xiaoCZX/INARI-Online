@@ -40,12 +40,16 @@ namespace InariOnline.Game.Coop
             _joined.Add(playerId);
             _present.Add(playerId);
             CoopLog.I($"[NetGame] 客人 P{playerId} 通过会话校验加入房间");
+            CoopRuntime.PlayerCount = Math.Max(1, _joined.Count + 1);
+            try { CoopBalanceRuntime.RefreshAllInScene(); } catch (Exception) { }
         }
 
         public void OnPlayerLeft(byte playerId, DisconnectReasonCode reason)
         {
             _joined.Remove(playerId);
             _present.Remove(playerId);
+            CoopRuntime.PlayerCount = Math.Max(1, _joined.Count + 1);
+            try { CoopBalanceRuntime.RefreshAllInScene(); } catch (Exception) { }
             bool transient = reason == DisconnectReasonCode.Timeout || reason == DisconnectReasonCode.TransportClosed;
             var clone = PlayerCloneService.Find(playerId);
             if (clone != null)
@@ -337,6 +341,7 @@ namespace InariOnline.Game.Coop
         public void ResetRound()
         {
             _inGame = false;
+            CoopRuntime.PlayerCount = Math.Max(1, _joined.Count + 1);
             foreach (var p in new List<byte>(_spawned))
             {
                 _lastPos.Remove(p);
@@ -356,8 +361,10 @@ namespace InariOnline.Game.Coop
         {
             Rules = rules ?? new SessionRules();
             CoopRuntime.Rules = Rules;
+            CoopRuntime.PlayerCount = Math.Max(1, _joined.Count + 1);
             _lastCollectTime = -1f;
             _inGame = true;
+            try { CoopBalanceRuntime.RefreshAllInScene(); } catch (Exception) { }
             foreach (var p in _joined)
             {
                 if (_spawned.Contains(p)) continue;
@@ -419,6 +426,8 @@ namespace InariOnline.Game.Coop
         {
             _localPlayerId = localPlayerId;
             CoopRuntime.Rules = rules;
+            CoopRuntime.PlayerCount = Math.Max(2, CoopRuntime.PlayerCount);
+            try { CoopBalanceRuntime.RefreshAllInScene(); } catch (Exception) { }
             CoopLog.I($"[NetGame] 客人会话开始：本地 P{localPlayerId}，规则 死亡模式={(rules != null ? rules.DeathMode.ToString() : "?")}");
         }
 
@@ -475,6 +484,13 @@ namespace InariOnline.Game.Coop
                     if (CoopWorldQuery.GetLocalPlayerBossFightState(out _)) msg.Flags |= AvatarStateUtil.FlagInBossFight;
                 }
                 catch (Exception) { }
+                try
+                {
+                    if (machine.CurrentStateType == PlayerStateType.Dead ||
+                        (RespawnRuleRuntime.WaitingRespawn && RespawnRuleRuntime.Spectating))
+                        msg.Flags |= AvatarStateUtil.FlagDead;
+                }
+                catch (Exception) { }
                 msg.SceneHash = sceneHash;
                 msg.SceneName = AvatarStateUtil.GetCurrentSceneName(gm) ?? string.Empty;
                 msg.PosX = px; msg.PosY = py; msg.VelX = vx; msg.VelY = vy;
@@ -482,7 +498,8 @@ namespace InariOnline.Game.Coop
                 try
                 {
                     // 真实上报本地血量（房主据此跳过已死亡/不可受击的客人，避免对尸体重复下发受击）
-                    msg.Hp = machine.Entity.IsDead ? (byte)0 : (byte)Mathf.Clamp(gm.PlayerStateMachine.PlayerRunTimeData.Hp, 1, 255);
+                    bool dead = machine.Entity.IsDead || machine.CurrentStateType == PlayerStateType.Dead;
+                    msg.Hp = dead ? (byte)0 : (byte)Mathf.Clamp(gm.PlayerStateMachine.PlayerRunTimeData.Hp, 1, 255);
                 }
                 catch (Exception) { msg.Hp = 100; }
             }
@@ -952,17 +969,32 @@ namespace InariOnline.Game.Coop
             AutoEnterGame(sceneId);
         }
 
+        /// <summary>反射读取公开/私有字段或属性（兼容 Unity 序列化字段与 Eflatun SceneReference.Name 属性）。</summary>
+        private static object GetMemberValue(object obj, string name)
+        {
+            if (obj == null) return null;
+            try
+            {
+                var t = obj.GetType();
+                var f = t.GetField(name, System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                if (f != null) return f.GetValue(obj);
+                var p = t.GetProperty(name, System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                return p != null ? p.GetValue(obj) : null;
+            }
+            catch (Exception) { return null; }
+        }
+
         private static string ResolveConfiguredSceneName(GameManager gm, string fieldName)
         {
             try
             {
                 var gsm = gm != null ? gm.GameSettingManager : null;
                 if (gsm == null) return string.Empty;
-                object data = gsm.GetType().GetField(fieldName)?.GetValue(gsm);
+                object data = GetMemberValue(gsm, fieldName);
                 if (data == null) return string.Empty;
-                object sceneRef = data.GetType().GetProperty("SceneReference")?.GetValue(data);
+                object sceneRef = GetMemberValue(data, "SceneReference");
                 if (sceneRef == null) return string.Empty;
-                string name = sceneRef.GetType().GetProperty("Name")?.GetValue(sceneRef) as string;
+                string name = GetMemberValue(sceneRef, "Name") as string;
                 return AvatarStateUtil.IsValidGameplaySceneName(name) ? name : string.Empty;
             }
             catch (Exception) { return string.Empty; }
@@ -974,26 +1006,21 @@ namespace InariOnline.Game.Coop
             if (gm.PlayMode == PlayMode.MenuMode) return true;
             try
             {
-                string menuScene = null;
-                try
-                {
-                    var gsm = gm.GameSettingManager;
-                    if (gsm != null)
-                    {
-                        object menuObj = gsm.GetType().GetProperty("MainMenuScene")?.GetValue(gsm);
-                        if (menuObj != null)
-                        {
-                            object sceneRef = menuObj.GetType().GetProperty("SceneReference")?.GetValue(menuObj);
-                            if (sceneRef != null) menuScene = sceneRef.GetType().GetProperty("Name")?.GetValue(sceneRef) as string;
-                        }
-                    }
-                }
-                catch (Exception) { }
+                var gsm = gm.GameSettingManager;
+                object menuObj = GetMemberValue(gsm, "MainMenuScene");
+                object sceneRef = GetMemberValue(menuObj, "SceneReference");
+                string menuScene = GetMemberValue(sceneRef, "Name") as string;
                 if (!string.IsNullOrEmpty(menuScene))
                 {
                     var sc = SceneManager.GetSceneByName(menuScene);
                     if (sc.IsValid() && sc.isLoaded) return true;
                 }
+            }
+            catch (Exception) { }
+            // 标题页玩家对象通常不存在或未激活：也视为已在主菜单（避免反射字段差异导致永远进不去）
+            try
+            {
+                if (gm.PlayerStateMachine == null) return true;
             }
             catch (Exception) { }
             return false;

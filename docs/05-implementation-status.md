@@ -609,3 +609,20 @@ Start-Process "D:\project\INARI-Online\.tools\game-run\Inari.exe" -WorkingDirect
   - 重连次数耗尽同样转 `HandleHostGone` 而不是永远停留在旧存档。
 - 单测 117 通过 / 0 失败（新增 MigrationTests：HostMigratingMsg 编解码与截断、房主通知所有客人且不直接关闭客人会话）。
 - 协议升至 **v15**（两端必须同时更新）。
+
+## 3.51 修复名牌在场景切换显示 / 客人进入存档不同步 / 联机平衡未生效 / 模式1 全灭复活（2026-12-29，协议 v16）
+
+- **场景切换时出现名牌**：`NetRunner.DrawNameplates` 改为严格守卫：必须 `PlayMode == GameMode`、非主菜单场景、`SceneTranslationManager` 不在 `IsLoadingScene/IsTransitionInProgress/IsWorldSuspended`、且 `PlayerStateMachine` 存在且激活；加载简报/过场/自由过场画面不再绘制名牌。
+- **房主进入存档后客人不同步进入、甚至无“进入游戏”按钮**：
+  - `CoopClientGame.IsAtMainMenu/ResolveConfiguredSceneName` 使用反射读取 `GameSettingManager.MainMenuScene/FirstGameScene` 与 `SceneReferenceData.SceneReference`（这些是 **public 字段**不是属性，旧版 `GetProperty` 恒为 null，导致 `IsAtMainMenu` 只能依赖 `PlayMode==MenuMode`，标题页状态稍异就等不到进入；同时也让 FirstGameScene 兜底失效）。改为兼容字段+属性的 `GetMemberValue`，并把 `PlayerStateMachine == null` 也视为主菜单。
+  - `OnlineRuntime.IsLocalInGameMode` 在 `IsMainMenuSceneLoaded()` 为真时返回 false，使标题页上 `CanEnterGameFromPanel` 正确为真并显示“进入游戏”按钮。
+- **怪物血量/韧性增幅未生效**：
+  - 根因 1：`HostSession.StartSession` 先 `SetState(InGame)` 触发房主的 `RefreshAllInScene()`，之后才调用 `_game.OnSessionStarted(rules)` 设置 `CoopRuntime.Rules`——场景加载阶段已生成的怪物在规则生效前被跳过，之后不再刷新；现在 `CoopHostGame.OnSessionStarted`/`CoopClientGame.OnSessionStarted` 设置规则后立即调用 `RefreshAllInScene()`。
+  - 根因 2：`CoopBalanceRuntime` 用 `rules.MaxPlayers`（房间槽位上限）而不是实际玩家数，且客人加入/离开后不刷新；新增 `CoopRuntime.PlayerCount`（房主随 `_joined` 人数变化更新，客人按 2 人起），`CoopHostGame.OnPlayerJoined/OnPlayerLeft` 更新并刷新场景敌人。
+  - 应用后主动通知 HUD：写入 `Health` 并触发 `OnHealthChanged/OnHealthRatioChanged` 与 `EnemyRunTimeData.NotifyMaxHpChanged/NotifyHpChanged`，血条/韧性条立即按新上限显示。
+- **死亡模式1（观战）全体阵亡统一在上一重生点复活**：
+  - 新增 `TeamRespawn(0x76)`（房主→所有客人，可靠控制）；`HostSession.BroadcastTeamRespawn`、`ClientSession.TeamRespawnReceived`。
+  - 客人 `AvatarStateMsg.Flags` 新增 bit2 `FlagDead`（阵亡/观战中），房主记录每位客人的 `FlagDead` 与 `PlayerPresence`；`HostPollTeamWipe` 在模式1 下检查：房主本人处于观战等待 + 所有仍在关卡中的客人均为阵亡 → 房主发布 `RespawnRuleRuntime.OnTeamWipeRespawn()`（本地在上一重生点复活）并广播 `TeamRespawn`，客人收到后执行本地上一重生点复活。
+  - 在标题页等待的客人不计入“全体阵亡”；不再出现全体阵亡后仍无限等待新重生点。
+- 单测 118 通过 / 0 失败（新增 TeamRespawn 广播路由测试）。
+- 协议升至 **v16**（两端必须同时更新）。

@@ -683,8 +683,16 @@ namespace InariOnline.Mod
             try
             {
                 var gm = Singleton<GameManager>.Instance;
-                // 只在真正处于关卡游戏模式时显示名牌：IsGameMode() 同时排除加载中；主菜单场景已加载时强制隐藏（标题页绝不显示）
-                if (gm == null || !gm.IsGameMode() || OnlineRuntime.IsMainMenuSceneLoaded()) return;
+                // 只在真正处于关卡游戏模式（GameMode）且不在场景切换/加载/过场时显示名牌；标题、CutScene/FreeCutScene/加载简报画面一律隐藏
+                if (gm == null || OnlineRuntime.IsMainMenuSceneLoaded()) return;
+                if (gm.PlayMode != PlayMode.GameMode) return;
+                try
+                {
+                    var stm = gm.SceneTranslationManager;
+                    if (stm != null && (stm.IsLoadingScene || stm.IsTransitionInProgress || stm.IsWorldSuspended)) return;
+                }
+                catch (Exception) { return; }
+                if (gm.PlayerStateMachine == null || !gm.PlayerStateMachine.gameObject.activeInHierarchy) return;
                 Camera cam = gm.MainCamera != null ? gm.MainCamera : Camera.main;
                 if (cam == null) return;
                 if (role == LobbyRole.Host)

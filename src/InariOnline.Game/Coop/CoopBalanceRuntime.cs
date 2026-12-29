@@ -58,7 +58,7 @@ namespace InariOnline.Game.Coop
         {
             var rules = CoopRuntime.Rules;
             bool enabled = CoopRuntime.InSession && rules != null && rules.BalanceEnabled;
-            int players = rules != null ? Math.Max(2, (int)rules.MaxPlayers) : 2;
+            int players = Math.Max(1, CoopRuntime.PlayerCount);
             CoopBalanceOptions opts = enabled ? rules.ToBalance() : null;
             float targetHp = enabled ? opts.ApplyHealth(orig.BaseHp, players) : orig.BaseHp;
             float targetDef = enabled ? opts.ApplyPoise(orig.BaseDef, players) : orig.BaseDef;
@@ -68,7 +68,18 @@ namespace InariOnline.Game.Coop
             entity.StatComponent.SetBaseStat(StatType.MaxHealth, targetHp);
             entity.StatComponent.SetBaseStat(StatType.MaxDefense, targetDef);
             try { entity.DefenceComponent.SetMaxDefence(targetDef); } catch (Exception) { }
-            try { if (fromInitialize || entity.Health <= 0f || entity.Health > targetHp) entity.Health = targetHp; else if (targetHp > curHp && entity.Health >= curHp - 0.01f) entity.Health = targetHp; } catch (Exception) { }
+            try
+            {
+                if (fromInitialize || entity.Health <= 0f || entity.Health > targetHp) entity.Health = targetHp;
+                else if (targetHp > curHp && entity.Health >= curHp - 0.01f) entity.Health = targetHp;
+                if (entity.IsDead && entity.Health > 0f) entity.IsDead = false;
+                try { entity.OnHealthChanged?.Invoke(entity.Health); entity.OnHealthRatioChanged?.Invoke(entity.Health); } catch (Exception) { }
+                if (entity is EnemyInGameEntity enemy)
+                {
+                    try { enemy.RunTimeData.NotifyMaxHpChanged(); enemy.RunTimeData.NotifyHpChanged(); } catch (Exception) { }
+                }
+            }
+            catch (Exception) { }
             if (enabled)
                 CoopLog.I($"[Balance] {kind} 应用联机平衡（{players} 人）：血量 {orig.BaseHp:0.#} -> {targetHp:0.#}，韧性 {orig.BaseDef:0.#} -> {targetDef:0.#}");
             else

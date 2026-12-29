@@ -284,6 +284,8 @@ namespace InariOnline.Core.Protocol
         public static byte[] GatherRequest() => new[] { (byte)MsgId.GatherRequest };
         public static byte[] BossGoRequest() => new[] { (byte)MsgId.BossGoRequest };
         public static byte[] CatchUpRequest() => new[] { (byte)MsgId.CatchUpRequest };
+        /// <summary>房主→所有客人：模式1 全体阵亡，统一在上一重生点复活。</summary>
+        public static byte[] TeamRespawn() => new[] { (byte)MsgId.TeamRespawn };
     }
 
     /// <summary>剧情同步事件（供“剧情与房主同步 / 全员共同剧情”使用）：action 0=开始 1=结束 2=手动跳过。</summary>

@@ -24,6 +24,25 @@ namespace InariOnline.Tests
         }
 
         [Fact]
+        public void Host_BroadcastTeamRespawn_Reaches_All_Guests()
+        {
+            using var h = new SessionHarness(maxPlayers: 3);
+            var c1 = h.AddClient(1);
+            var c2 = h.AddClient(2);
+            c1.Session.SetReady(true);
+            c2.Session.SetReady(true);
+            h.Network.DeliverAll();
+            h.StartGame("WipeScene");
+            int n1 = 0, n2 = 0;
+            c1.Session.TeamRespawnReceived += () => n1++;
+            c2.Session.TeamRespawnReceived += () => n2++;
+            h.Host.BroadcastTeamRespawn();
+            h.Network.DeliverAll();
+            Assert.Equal(1, n1);
+            Assert.Equal(1, n2);
+        }
+
+        [Fact]
         public void Host_NotifyHostMigrating_Reaches_All_Guests_With_Next_Host()
         {
             using var h = new SessionHarness(maxPlayers: 3);

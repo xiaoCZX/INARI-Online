@@ -124,6 +124,14 @@ namespace InariOnline.Game.Coop
             }
         }
 
+        /// <summary>模式1 全体阵亡：统一在上一重生点（本地最近保存的重生点）复活。</summary>
+        public static void OnTeamWipeRespawn()
+        {
+            if (!CoopRuntime.InSession) return;
+            CoopLog.I($"[Rules] 全体阵亡：统一在上一重生点复活（当前{(WaitingRespawn ? (Spectating ? "观战中" : "等待复活") : "存活")}）");
+            if (WaitingRespawn) RestartNow();
+        }
+
         /// <summary>远端（队友/房主）激活新重生点：重置惩罚计数并唤醒等待中的本地死亡玩家。</summary>
         public static void OnRemoteCheckpointActivated(byte sourcePid = 255)
         {

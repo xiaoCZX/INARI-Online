@@ -130,6 +130,10 @@ namespace InariOnline.Mod
         private static float _pendingRemoteCutsceneUntil;
         private static HostMigratingMsg _pendingHostMigrating;
         private static string _pendingHostGoneReason;
+        private static readonly Dictionary<byte, bool> _guestDead = new Dictionary<byte, bool>();
+        private static readonly Dictionary<byte, bool> _guestPresent = new Dictionary<byte, bool>();
+        private static readonly Dictionary<byte, float> _guestAvatarAt = new Dictionary<byte, float>();
+        private static bool _teamWipeTriggered;
         private static bool _migrationWaiting;
         private static ulong _migrationOldHost;
         private static float _migrationDeadline;
@@ -434,6 +438,7 @@ namespace InariOnline.Mod
         {
             try
             {
+                if (IsMainMenuSceneLoaded()) return false; // 标题/主菜单场景已加载时不算在关卡内（修复“进入游戏”按钮不出现）
                 var gm = Singleton<GameManager>.Instance;
                 return gm != null && gm.IsGameMode();
             }
@@ -887,6 +892,42 @@ namespace InariOnline.Mod
         {
             return a != null && b != null && a.SelfIndex == b.SelfIndex && a.ActiveIndex == b.ActiveIndex && a.Gap == b.Gap &&
                    a.RemainingUses == b.RemainingUses && a.ForceRemainingMs == b.ForceRemainingMs && a.Flags == b.Flags;
+        }
+
+        /// <summary>
+        /// 模式1（观战到新重生点激活）：如果全体在场玩家都阵亡，则不再无限等待新重生点，
+        /// 由房主统一触发全体在上一重生点复活并通知所有客人。
+        /// </summary>
+        private static void HostPollTeamWipe()
+        {
+            try
+            {
+                if (_hostSession == null || _hostSession.State != SessionState.InGame) { _teamWipeTriggered = false; return; }
+                var rules = CoopRuntime.Rules;
+                if (rules == null || rules.DeathMode != DeathMode.SpectateUntilNextRespawnPoint) { _teamWipeTriggered = false; return; }
+                if (!IsLocalInGameMode()) { _teamWipeTriggered = false; return; }
+                bool allDead = RespawnRuleRuntime.WaitingRespawn && RespawnRuleRuntime.Spectating;
+                if (allDead)
+                {
+                    float now = Time.unscaledTime;
+                    _hostSession.GetJoinedPlayerIds(_joinedScratch);
+                    for (int i = 0; i < _joinedScratch.Count; i++)
+                    {
+                        byte pid = _joinedScratch[i];
+                        // 仅统计仍在关卡游戏中的客人（标题页/未进入游戏的客人不计入“全体阵亡”）
+                        if (!_guestPresent.TryGetValue(pid, out bool present) || !present) continue;
+                        if (!_guestAvatarAt.TryGetValue(pid, out float at) || now - at > 2f) continue;
+                        if (!_guestDead.TryGetValue(pid, out bool dead) || !dead) { allDead = false; break; }
+                    }
+                }
+                if (!allDead) { _teamWipeTriggered = false; return; }
+                if (_teamWipeTriggered) return;
+                _teamWipeTriggered = true;
+                InariOnlinePlugin.Log.LogInfo("[Rules] 死亡模式1：全体玩家均已阵亡，统一在上一重生点复活");
+                RespawnRuleRuntime.OnTeamWipeRespawn();
+                try { _hostSession.BroadcastTeamRespawn(); } catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[Rules] 广播全体复活失败：" + ex.Message); }
+            }
+            catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[Rules] 全体阵亡检测异常：" + ex.Message); }
         }
 
         private static void HostPollCatchUp(float now)
@@ -1577,6 +1618,7 @@ namespace InariOnline.Mod
                 RegisterHostPlayerIfNeeded();
                 HostPollGather();
                 HostPollCatchUp(Time.unscaledTime);
+                HostPollTeamWipe();
                 TickPendingHostTeleport(Time.unscaledTime);
                 bool inGame = IsHostInGameScene(out var sceneName);
                 if (inGame && !_hostWasInGameMode)
@@ -2206,6 +2248,9 @@ namespace InariOnline.Mod
                 _hostStorySyncedPeers.Remove(pid);
                 _guestBossFight.Remove(pid);
                 _guestSceneNames.Remove(pid);
+                _guestDead.Remove(pid);
+                _guestPresent.Remove(pid);
+                _guestAvatarAt.Remove(pid);
                 InariOnlinePlugin.Log.LogInfo($"[Session] 客人 P{pid} 离开会话：{reason}（状态 {_hostSession.State}）");
                 HostBroadcastSystemChat($"{GetPlayerDisplayName(pid)} 离开了房间");
                 Status = _hostSession.JoinedPlayerCount > 0 ? $"房间内还有 {_hostSession.JoinedPlayerCount} 位好友" : "等待好友加入……";
@@ -2247,6 +2292,7 @@ namespace InariOnline.Mod
             _hostSession.PlayerPresenceReceived += (pid, inGame) =>
             {
                 InariOnlinePlugin.Log.LogInfo($"[Presence] 客人 P{pid} {(inGame ? "进入游戏" : "退出存档回到标题")}");
+                _guestPresent[pid] = inGame;
                 try { _hostGame?.SetPlayerPresent(pid, inGame); } catch (Exception) { }
             };
             _hostSession.RespawnPointActivatedReceived += (pid, msg) =>
@@ -2273,6 +2319,12 @@ namespace InariOnline.Mod
             {
                 try { PlayerCloneService.ApplyAvatarState(pid, msg); }
                 catch (Exception ex) { InariOnlinePlugin.Log.LogWarning($"[Avatar] 应用客人 P{pid} 姿态异常：{ex.Message}"); }
+                if (msg != null && msg.Flags != 0)
+                {
+                    // 只看非标题/加载中的有效姿态包；阵亡观战/等待复活期间即使场景哈希暂时为 0 也保留 FlagDead，由 FlagDead 位单独维护
+                    _guestDead[pid] = (msg.Flags & AvatarStateUtil.FlagDead) != 0;
+                    _guestAvatarAt[pid] = Time.unscaledTime;
+                }
                 bool inBoss = msg != null && (msg.Flags & AvatarStateUtil.FlagInBossFight) != 0;
                 if (!_guestBossFight.TryGetValue(pid, out var prevBoss) || prevBoss != inBoss)
                 {
@@ -2498,6 +2550,7 @@ namespace InariOnline.Mod
                 try { _clientSession?.SendControl(msg.Encode()); } catch (Exception) { }
             };
             _clientSession.PlayerHurtReceived += msg => InariOnline.Game.Coop.CombatSyncRuntime.ApplyGuestHurt(msg);
+            _clientSession.TeamRespawnReceived += () => InariOnline.Game.Coop.RespawnRuleRuntime.OnTeamWipeRespawn();
             _clientSession.VoiceReceived += data => VoiceEngine.OnClientVoice(data);
             VoiceEngine.SetHooks((data, len) =>
             {
@@ -2734,6 +2787,10 @@ namespace InariOnline.Mod
             _pendingHostMigrating = null;
             _pendingHostGoneReason = null;
             _migrationWaiting = false;
+            _guestDead.Clear();
+            _guestPresent.Clear();
+            _guestAvatarAt.Clear();
+            _teamWipeTriggered = false;
             _hostStorySyncedPeers.Clear();
             _clientConnectAttempts = 0;
             _clientRetryAt = 0f;

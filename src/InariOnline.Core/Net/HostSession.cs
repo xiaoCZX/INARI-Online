@@ -579,6 +579,18 @@ namespace InariOnline.Core.Net
             return true;
         }
 
+        /// <summary>房主→所有客人：模式1 全体阵亡，通知所有客人统一在上一重生点复活。</summary>
+        public void BroadcastTeamRespawn()
+        {
+            if (State == SessionState.Closed) return;
+            var bytes = SimpleExtraMessages.TeamRespawn();
+            foreach (var p in _peers.Values)
+            {
+                if (!p.Joined) continue;
+                Send(p.PlayerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, bytes);
+            }
+        }
+
         /// <summary>房主离开房间但房间移交下一位客人时，向所有已加入客人发送 HostMigrating（可靠有序）；返回发送人数。</summary>
         public int NotifyHostMigrating(ulong nextHostSteamId, string reason)
         {

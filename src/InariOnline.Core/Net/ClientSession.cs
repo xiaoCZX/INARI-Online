@@ -89,6 +89,7 @@ namespace InariOnline.Core.Net
         public event Action<SessionRules> RulesUpdated;
         public event Action<PlayerHurtMsg> PlayerHurtReceived;
         public event Action<HostMigratingMsg> HostMigratingReceived;
+        public event Action TeamRespawnReceived;
         public event Action<byte[]> VoiceReceived;
         public long VoicePacketsSent { get; private set; }
 
@@ -264,6 +265,9 @@ namespace InariOnline.Core.Net
                     break;
                 case MsgId.HostMigrating:
                     if (HostMigratingMsg.TryDecode(r, out var hm)) HostMigratingReceived?.Invoke(hm); else InvalidPackets++;
+                    break;
+                case MsgId.TeamRespawn:
+                    TeamRespawnReceived?.Invoke();
                     break;
                 case MsgId.Pong:
                     if (!PingMsg.TryDecodePong(r, out var clientTime, out _)) { InvalidPackets++; break; }
