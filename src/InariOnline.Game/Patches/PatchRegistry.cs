@@ -64,6 +64,8 @@ namespace InariOnline.Game.Patches
             new Descriptor { Name = "CustomUIInputModule scroll hijack (optional)", PatchType = typeof(Patch_CustomUIInputModule_ScrollHijack), Required = false },
             new Descriptor { Name = "InputSystemUIInputModule process hijack (optional)", PatchType = typeof(Patch_InputSystemUIInputModule_ProcessHijack), Required = false },
             new Descriptor { Name = "PlayerStateMachine InputActionEvent mouse hijack (optional)", PatchType = typeof(Patch_PlayerStateMachine_InputActionEventMouseHijack), Required = false },
+            new Descriptor { Name = "EnemyInGameEntity.Initialize coop balance (optional)", PatchType = typeof(Patch_EnemyInGameEntity_Initialize_CoopBalance), Required = false },
+            new Descriptor { Name = "BossInGameEntity.Initialize coop balance (optional)", PatchType = typeof(Patch_BossInGameEntity_Initialize_CoopBalance), Required = false },
         };
 
         public static PatchReport ApplyAll(Harmony harmony)

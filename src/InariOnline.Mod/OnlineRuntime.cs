@@ -1088,6 +1088,8 @@ namespace InariOnline.Mod
             if (Role == LobbyRole.Host && _hostSession != null)
             {
                 _hostSession.SetRules(BuildRules());
+                CoopRuntime.Rules = BuildRules();
+                try { InariOnline.Game.Coop.CoopBalanceRuntime.RefreshAllInScene(); } catch (Exception) { }
                 InariOnlinePlugin.Log.LogInfo("[Session] 房主更新房间规则（全员共同剧情=" + (InariOnlinePlugin.Cfg.CoopCutsceneAllPlayers.Value ? "开" : "关") + "）");
             }
         }
@@ -1539,7 +1541,7 @@ namespace InariOnline.Mod
                 InariOnlinePlugin.Log.LogInfo($"[Session] 房主会话状态 -> {st}");
                 if (st == SessionState.Loading || st == SessionState.Lobby) _hostStorySyncedPeers.Clear(); // 新一轮/回到房间：允许重新发送一次剧情同步
                 if (st == SessionState.Loading) { Status = "游戏已开始，等待好友进入游戏……"; HostBroadcastSystemChat("房主开始了游戏"); }
-                else if (st == SessionState.InGame) { Status = "游戏进行中：好友角色已进入你的世界（输入同步）"; HostBroadcastSystemChat("全员已进入游戏，合作开始！"); }
+                else if (st == SessionState.InGame) { Status = "游戏进行中：好友角色已进入你的世界（输入同步）"; HostBroadcastSystemChat("全员已进入游戏，合作开始！"); try { InariOnline.Game.Coop.CoopBalanceRuntime.RefreshAllInScene(); } catch (Exception) { } }
                 else if (st == SessionState.Lobby) { Status = "房间开放中：等待房主再次开始游戏，好友仍在房间内"; }
             };
             _hostSession.BaselineSent += (pid, id) =>
@@ -1753,6 +1755,7 @@ namespace InariOnline.Mod
                     _guestRejoinPending = false;
                     Status = rejoin ? "已重新连接房主，继续游戏" : "已进入游戏：你的操作正在同步给房主";
                     AddLocalSystemChat(rejoin ? "已重新连接房主，继续游戏" : "已进入游戏，你的操作正在同步给房主");
+                    try { InariOnline.Game.Coop.CoopBalanceRuntime.RefreshAllInScene(); } catch (Exception) { }
                 }
             };
             _clientSession.BaselineApplied += bytes => InariOnlinePlugin.Log.LogInfo($"[Session] 客人收到基线 {bytes.Length} 字节");

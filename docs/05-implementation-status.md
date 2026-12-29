@@ -333,6 +333,21 @@
 - 日志：`[Gather] 房主/客人跨场景传送已排队：目标场景=…（等待场景加载完成后传送）`、`[Gather] 开始切换场景：旧 -> 新`、`[Gather] 跨场景传送完成…`、`[Gather] 已处于目标场景…`、`[Gather] 传送失败：…`。
 - 单测更新 `AvatarStateTests`/`GatherRuleTests` 的 SceneName 编解码，共 **100 通过 / 0 失败**；协议版本升至 **v7**（两端必须同时更新）。
 
+## 3.31 联机平衡在游戏内生效（怪物血量/韧性条增幅）（2026-12-29，协议仍 v7）
+
+- 之前联机平衡只有规则层/配置/设置页，没有真正改怪物；本批接入游戏执行：
+  - 新增 `CoopBalanceRuntime`（Game 层）：
+    - 记录每只敌人/BOSS 的原始基础属性（`ConditionalWeakTable<WeaktableCharacterInGameEntity, Origin>`），重复应用不会叠加放大；
+    - 按房间规则 `SessionRules.ToBalance()` + 实际房间人数（`Math.Max(2, MaxPlayers)`）调用 `ApplyHealth/ApplyPoise`，把结果写入 `StatComponent.SetBaseStat(MaxHealth/MaxDefense)`、`DefenceComponent.SetMaxDefence` 并同步当前 `Health`；
+    - 关闭/恢复时还原原始基础属性。
+  - 新增可选 Harmony 补丁（补丁总数 14：5 必需 + 9 可选）：
+    - `EnemyInGameEntity.Initialize` 后置：敌人初始化（Profile 写入基础属性后）立即应用；
+    - `BossInGameEntity.Initialize` 后置：BOSS 初始化立即应用。
+  - 会话开始/规则更新时调用 `CoopBalanceRuntime.RefreshAllInScene()` 扫描场景中已存在的 `EnemyInGameEntity` / `BossInGameEntity` 应用一次（房主已进入关卡后开平衡或中途在设置页切换也能生效）；客人端在会话进入 InGame 时同样刷新（规则来自房主 `SessionRules`，两端各自本地世界的怪物增幅一致）。
+  - 日志：`[Balance] 敌人/BOSS 应用联机平衡（2 人）：血量 100 -> 150，韧性 40 -> 50`；关闭时 `[Balance] … 恢复原始属性`。
+- 单机（`CoopRuntime.InSession == false`）不生效，全部放行；协议保持 v7（复用既有 SessionRules 平衡字段）。
+- 单测仍为 **100 通过 / 0 失败**（规则层 `CoopBalanceOptions` 测试已有）。
+
 ## 4. 尚未实现 / 下一步（按优先级）
 
 1. **E1/E2/E3：双人角色同场与输入接管（最大工作项）**
