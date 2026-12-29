@@ -33,6 +33,7 @@ namespace InariOnline.Core.Net
         public ushort LastConsumedInputSeq;
         public uint LastBaselineId;
         public int KickedOrLeft;
+        internal float KickedDisconnectAt = -1f;
     }
 
     /// <summary>
@@ -133,6 +134,7 @@ namespace InariOnline.Core.Net
             }
             peer.Connected = true;
             peer.KickedOrLeft = 0;
+            peer.KickedDisconnectAt = -1f;
             _rates.Remove(peerId);
         }
 
@@ -547,7 +549,9 @@ namespace InariOnline.Core.Net
             peer.Joined = false;
             peer.Connected = false;
             peer.KickedOrLeft = 1;
-            _transport.DisconnectPeer(peer.PlayerId, DisconnectReasonCode.Kicked);
+            // 不立即断开底层连接：让可靠有序的 Kick 消息先送达客人（否则客人可能先收到 RemoteClosed，误以为房主退出）；
+            // Tick 中延迟 0.4 秒再断开连接。
+            peer.KickedDisconnectAt = _clock + 0.4f;
             _game.OnPlayerLeft(peer.PlayerId, DisconnectReasonCode.Kicked);
             PlayerLeft?.Invoke(peer.PlayerId, DisconnectReasonCode.Kicked);
             if (State == SessionState.Loading && AllJoinedLoaded()) StartSession();
@@ -633,6 +637,15 @@ namespace InariOnline.Core.Net
         {
             if (_disposed || dtSeconds <= 0f) return;
             _clock += dtSeconds;
+            foreach (var kv in _peers)
+            {
+                var kp = kv.Value;
+                if (kp.KickedDisconnectAt >= 0f && _clock >= kp.KickedDisconnectAt)
+                {
+                    kp.KickedDisconnectAt = -1f;
+                    try { _transport.DisconnectPeer(kp.PlayerId, DisconnectReasonCode.Kicked); } catch (Exception) { }
+                }
+            }
 
             if (State == SessionState.Loading && _clock - _loadStartedAt > _options.LoadTimeoutSeconds)
             {

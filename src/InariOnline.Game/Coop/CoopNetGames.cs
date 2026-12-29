@@ -1048,7 +1048,28 @@ namespace InariOnline.Game.Coop
             catch (Exception ex) { CoopLog.W("[Session] 进入新一轮游戏异常：" + ex.Message); }
         }
 
-        /// <summary>房主开始游戏后，客人自动进入游戏：优先续玩本地已有存档；没有存档则开始新游戏（创建 0 号存档）。</summary>
+        /// <summary>客人联机专用临时存档槽位（隐藏槽位，不占用菜单 0–3 号存档，也不会覆盖客人本地已有存档）。</summary>
+        public const int GuestTempSaveSlot = 99;
+
+        /// <summary>删除客人联机临时存档（退出存档/离开房间/被踢/房主关闭时调用）。</summary>
+        public static void DeleteGuestTempSave()
+        {
+            try
+            {
+                var gm = Singleton<GameManager>.Instance;
+                if (gm == null || gm.DataManager == null) return;
+                bool existed = false;
+                try { existed = gm.DataManager.HasSaveDataFile(GuestTempSaveSlot); } catch (Exception) { }
+                gm.DataManager.DeleteSaveDataFile(GuestTempSaveSlot);
+                if (existed) CoopLog.I($"[Session] 已删除客人联机临时存档 #{GuestTempSaveSlot}");
+            }
+            catch (Exception ex) { CoopLog.W("[Session] 删除客人临时存档异常：" + ex.Message); }
+        }
+
+        /// <summary>
+        /// 房主开始游戏后，客人自动进入游戏：每次都用全新临时存档槽位 #99，由房主 StorySync 写入进度/解锁数据后直接进入房主场景；
+        /// 客人自己的 0–3 号本地存档不会被读取或覆盖，退出时删除临时存档。
+        /// </summary>
         public void AutoEnterGame(string hostSceneId)
         {
             AutoEnterAttempted = true;
@@ -1058,47 +1079,41 @@ namespace InariOnline.Game.Coop
                 if (gm == null) { LastAutoEnterInfo = "GameManager 未就绪"; return; }
                 if (gm.PlayMode == PlayMode.GameMode) { LastAutoEnterInfo = "已在游戏中"; CoopLog.I("[NetGame] 客人已在游戏中，忽略自动进入"); return; }
 
-                int slot = -1;
-                for (int i = 0; i < 4; i++)
+                string targetScene = PendingStorySync != null && AvatarStateUtil.IsValidGameplaySceneName(PendingStorySync.Scene) ? PendingStorySync.Scene
+                    : (AvatarStateUtil.IsValidGameplaySceneName(_hostSceneName) ? _hostSceneName
+                    : (AvatarStateUtil.IsValidGameplaySceneName(hostSceneId) ? hostSceneId : string.Empty));
+                if (string.IsNullOrEmpty(targetScene)) targetScene = ResolveConfiguredSceneName(gm, "FirstGameScene");
+                if (string.IsNullOrEmpty(targetScene))
                 {
-                    if (gm.DataManager != null && gm.DataManager.HasSaveDataFile(i)) { slot = i; break; }
-                }
-
-                // 剧情同步（仅在客人加入房间/开局时执行一次）：载入客人存档 → 写入房主已过的剧情记录与重生点 → 直接进入房主的场景
-                if (PendingStorySync != null && SyncStoryEnabled)
-                {
-                    int useSlot = slot >= 0 ? slot : 0;
-                    string targetScene = AvatarStateUtil.IsValidGameplaySceneName(PendingStorySync.Scene) ? PendingStorySync.Scene
-                        : (AvatarStateUtil.IsValidGameplaySceneName(_hostSceneName) ? _hostSceneName
-                        : (AvatarStateUtil.IsValidGameplaySceneName(hostSceneId) ? hostSceneId : string.Empty));
-                    if (string.IsNullOrEmpty(targetScene)) targetScene = ResolveConfiguredSceneName(gm, "FirstGameScene");
-                    gm.LoadSlot(useSlot);
-                    ApplyStoryDataToLocalSave(gm, PendingStorySync);
-                    _storySyncApplied = true;
-                    // 立即用内存里已同步的解锁数据重绑技能（不要立刻 LoadSlot：SaveOutGameData 是异步写盘，立刻读盘会读回旧数据）
-                    RehydrateRuntimeSkills(gm);
-                    _lastRequestedHostScene = targetScene;
-                    _hostSceneName = targetScene;
-                    try { Singleton<BGMManager>.Instance.BeginLoadRestore(gm.DataManager.OutGameData); } catch (Exception) { }
-                    LastAutoEnterInfo = $"剧情同步进入房主场景 {targetScene}（存档 #{useSlot}）";
-                    CoopLog.I($"[StorySync] 客人加入同步：跳过房主已过的剧情，直接进入房主场景 {(string.IsNullOrEmpty(targetScene) ? "(默认首场景)" : targetScene)}（使用本地存档 #{useSlot}），随后传送到房主位置");
-                    if (!string.IsNullOrEmpty(targetScene)) gm.MoveScene(targetScene, skipTransition: false, isLoad: true);
-                    else { LastAutoEnterInfo = "自动进入异常：无法解析房主关卡场景名"; CoopLog.W("[StorySync] 无法解析房主场景名且 FirstGameScene 为空，取消进入"); }
+                    LastAutoEnterInfo = "自动进入异常：无法解析房主关卡场景名";
+                    CoopLog.W("[StorySync] 无法解析房主场景名且 FirstGameScene 为空，取消进入");
                     return;
                 }
 
-                if (slot >= 0)
+                // 每次加入/开局都重建临时存档：先删除上一次残留的临时存档，再加载全新默认 OutGameData（SaveDataIndex=99）
+                try { gm.DataManager.DeleteSaveDataFile(GuestTempSaveSlot); } catch (Exception) { }
+                gm.LoadSlot(GuestTempSaveSlot);
+                bool storyApplied = false;
+                if (PendingStorySync != null && SyncStoryEnabled)
                 {
-                    LastAutoEnterInfo = $"续玩本地存档 {slot}";
-                    CoopLog.I($"[NetGame] 房主已开始游戏（场景 {hostSceneId}），客人自动续玩本地存档 #{slot}");
-                    gm.MainMenu2MoveScene(slot);
+                    ApplyStoryDataToLocalSave(gm, PendingStorySync);
+                    _storySyncApplied = true;
+                    storyApplied = true;
                 }
-                else
+                var og = gm.DataManager != null ? gm.DataManager.OutGameData : null;
+                if (og != null && (!storyApplied || !AvatarStateUtil.IsValidGameplaySceneName(og.CurrentSceneName)))
                 {
-                    LastAutoEnterInfo = "开始新游戏（0 号存档）";
-                    CoopLog.I($"[NetGame] 房主已开始游戏（场景 {hostSceneId}），客人无本地存档，自动开始新游戏");
-                    EventBus.Publish(new DHUtil.Scenario.GameStartScenarioEvent(0, DifficultyLevel.Normal));
+                    og.CurrentSceneName = targetScene;
+                    try { gm.DataManager.SaveOutGameData(); } catch (Exception) { }
                 }
+                // 立即用内存里已同步的解锁数据重绑技能（不要立刻 LoadSlot：SaveOutGameData 是异步写盘，立刻读盘会读回旧数据）
+                RehydrateRuntimeSkills(gm);
+                _lastRequestedHostScene = targetScene;
+                _hostSceneName = targetScene;
+                try { Singleton<BGMManager>.Instance.BeginLoadRestore(gm.DataManager.OutGameData); } catch (Exception) { }
+                LastAutoEnterInfo = $"临时存档 #{GuestTempSaveSlot} 进入房主场景 {targetScene}";
+                CoopLog.I($"[StorySync] 客人使用临时存档 #{GuestTempSaveSlot}（每次加入重建，退出时删除，不覆盖本地存档）：进入房主场景 {targetScene}（剧情同步={(storyApplied ? "已应用" : "关闭/无数据")}）");
+                gm.MoveScene(targetScene, skipTransition: false, isLoad: true);
             }
             catch (Exception ex)
             {

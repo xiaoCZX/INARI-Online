@@ -79,6 +79,12 @@ namespace InariOnline.Game.Coop
         public static void Tick(float now)
         {
             if (!WaitingRespawn || Spectating) return;
+            try
+            {
+                var gm = Singleton<GameManager>.Instance;
+                if (gm != null && gm.PlayMode == PlayMode.PauseMode) return; // 观战/死亡等待期间打开暂停菜单时不触发复活，关闭菜单后继续
+            }
+            catch (Exception) { }
             if (now >= RespawnAt)
             {
                 CoopLog.I("[Rules] 死亡惩罚倒计时结束，开始复活");

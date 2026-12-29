@@ -626,3 +626,18 @@ Start-Process "D:\project\INARI-Online\.tools\game-run\Inari.exe" -WorkingDirect
   - 在标题页等待的客人不计入“全体阵亡”；不再出现全体阵亡后仍无限等待新重生点。
 - 单测 118 通过 / 0 失败（新增 TeamRespawn 广播路由测试）。
 - 协议升至 **v16**（两端必须同时更新）。
+
+## 3.52 观战死亡卡死 Esc 修复 / 客人临时存档隔离 / 被踢客人重复加入拦截（2026-12-30，协议仍 v16）
+
+- **观战/死亡等待时 Esc 无法打开菜单卡死**：
+  - 原版 `UIManager.CanOpenPauseMenu` 在 `PlayerStateType.Dead` 时直接禁止暂停菜单；我们在模式1 接管重开流程后玩家长时间停留在 Dead 状态，导致 Esc 按了无反应、退不出去。
+  - 新增补丁 `Patch_UIManager_CanOpenPauseMenu_CoopSpectate`：联机会话中处于 `RespawnRuleRuntime.WaitingRespawn`（模式1 观战或模式2 惩罚等待）且 InputMap 可用、非场景切换时放行 `CanOpenPauseMenu`；`RespawnRuleRuntime.Tick` 在 `PlayMode.PauseMode` 时暂停倒计时/复活，关闭暂停菜单后继续。
+  - 补丁登记至 `PatchRegistry`（当前 24 项）。
+- **客人临时存档隔离（不覆盖客人已有存档）**：
+  - `CoopClientGame.AutoEnterGame` 不再读取/覆盖客人 0–3 号本地存档：每次加入/开局先删除并使用隐藏临时存档槽位 `GuestTempSaveSlot=99`，`LoadSlot(99)` 得到全新默认存档 → 应用房主 StorySync 进度/解锁数据 → 进入房主场景；客人自己的存档完全不动。
+  - 新增 `CoopClientGame.DeleteGuestTempSave()`；在客人收到 `ReturnToLobby`（房主退出存档）、离开房间/被踢/会话结束、房主离开迁移、插件退出等路径调度清理（退出游戏模式后约 2 秒删除 `GameSaveData99` 及 Zone 快照，若已进入下一轮则自动推迟，下一轮进入前也会先删旧临时存档）。
+  - 初始化 `SaveDataIndex=99` 的临时存档不显示在原生 0–3 存档菜单中。
+- **被踢客人再次加入被重复踢出**：
+  - `HostSession.KickInternal` 改为先发送可靠 `Kick` 消息，延迟 0.4 秒（Tick 中）再断开底层传输，避免客人先收到 `RemoteClosed` 而误判为“房主退出”。
+  - 客人收到 Kicked 或隧道握手 `NotMember(kicked by host)` 时记录 `_kickedLobbyId`；`JoinFromUi` 对同一大厅直接拦截并提示“你已被该房间房主移出，无法再次加入”，公开列表该房间显示“已被踢出”且禁用加入，不再反复加入大厅/握手；房主在好友列表重新主动邀请该好友时（`InviteFriend` 清除黑名单）或客人收到该房间新邀请时解除拦截；加入其他新大厅自动清除。
+- 单测仍为 118 通过 / 0 失败（协议仍 v16）。

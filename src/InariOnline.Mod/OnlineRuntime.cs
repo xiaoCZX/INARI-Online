@@ -126,6 +126,8 @@ namespace InariOnline.Mod
         private static readonly Dictionary<byte, byte> _lastGatherStateSent = new Dictionary<byte, byte>();
         private static readonly Dictionary<byte, CatchUpStateMsg> _lastCatchUpStateSent = new Dictionary<byte, CatchUpStateMsg>();
         private static float _guestLobbyExitRetryAt;
+        private static float _deleteGuestTempAt;
+        private static ulong _kickedLobbyId;
         private static string _pendingRemoteCutsceneKey;
         private static float _pendingRemoteCutsceneUntil;
         private static HostMigratingMsg _pendingHostMigrating;
@@ -196,6 +198,9 @@ namespace InariOnline.Mod
         private static readonly HashSet<ulong> _kickedSteamIds = new HashSet<ulong>();
         public static Action<ulong, string> JoinPasswordPrompt;
         public static bool RoomIsPublic => _roomIsPublic;
+        /// <summary>本机是否被该大厅的房主踢出过（在加入前直接拦截，避免反复加入大厅再被隧道握手拒绝）。</summary>
+        public static bool IsKickedFromLobby(ulong lobbyId) => _kickedLobbyId != 0 && lobbyId == _kickedLobbyId;
+        private static void ScheduleGuestTempCleanup(float delay = 2f) { _deleteGuestTempAt = Time.unscaledTime + Mathf.Max(0.2f, delay); }
         public static bool RoomPasswordSet => !string.IsNullOrEmpty(_roomPassword) || (Role == LobbyRole.Host && Lobby != null && Lobby.HasPassword);
         public static bool SelfInBossFight { get; private set; }
         public static bool BossFightActive { get; private set; }
@@ -369,6 +374,8 @@ namespace InariOnline.Mod
             }
             try
             {
+                // 房主重新主动邀请某位曾被踢出的好友时，解除其黑名单允许重新加入
+                _kickedSteamIds.Remove(steamId);
                 string connect = "+connect_lobby " + Lobby.CurrentLobbyId.ToString(CultureInfo.InvariantCulture);
                 bool ok = SteamFriends.InviteUserToGame(new CSteamID(steamId), connect);
                 string name = SteamFriends.GetFriendPersonaName(new CSteamID(steamId));
@@ -1571,6 +1578,16 @@ namespace InariOnline.Mod
             }
 
             SteamGateway.Pump();
+            if (_deleteGuestTempAt > 0f && Time.unscaledTime >= _deleteGuestTempAt)
+            {
+                // 客人临时存档清理：仍在关卡中则推迟，回到标题/离开房间后删除
+                if (IsLocalInGameMode()) _deleteGuestTempAt = Time.unscaledTime + 1f;
+                else
+                {
+                    _deleteGuestTempAt = 0f;
+                    try { InariOnline.Game.Coop.CoopClientGame.DeleteGuestTempSave(); } catch (Exception) { }
+                }
+            }
             CoopRemotePlayerView.Tick(); // 客人端房主镜像位置插值（每帧平滑）
             RespawnRuleRuntime.Tick(Time.unscaledTime); // 死亡惩罚倒计时
             try { VoiceEngine.ResolveSenderKey = ResolveVoiceSenderKey; VoiceEngine.Tick(); } catch (Exception) { } // M8 语音采集/转发/解码播放
@@ -1832,6 +1849,12 @@ namespace InariOnline.Mod
 
         private static void OnInviteJoinRequested(ulong lobbyId)
         {
+            if (_kickedLobbyId != 0 && lobbyId == _kickedLobbyId)
+            {
+                // 房主重新邀请：解除本地“已踢出”拦截
+                _kickedLobbyId = 0;
+                InariOnlinePlugin.Log.LogInfo($"[Lobby] 收到该房间房主的新邀请，解除踢出拦截 lobby={lobbyId}");
+            }
             if (Busy) return;
             if (Lobby != null && Lobby.Role != LobbyRole.None)
             {
@@ -1930,6 +1953,12 @@ namespace InariOnline.Mod
                 Status = "已在会话中，请先离开";
                 return;
             }
+            if (_kickedLobbyId != 0 && lobbyId == _kickedLobbyId)
+            {
+                Status = "你已被该房间房主移出，无法再次加入（等待房主重新邀请或新建房间）";
+                InariOnlinePlugin.Log.LogWarning($"[Lobby] 本地记录显示已被大厅 {lobbyId} 踢出，拒绝重复加入");
+                return;
+            }
             Busy = true;
             try
             {
@@ -1938,6 +1967,7 @@ namespace InariOnline.Mod
                 await Lobby.JoinAsync(lobbyId, password);
                 if (Lobby.Role == LobbyRole.Guest)
                 {
+                    if (_kickedLobbyId != 0 && lobbyId != _kickedLobbyId) _kickedLobbyId = 0;
                     StartClientTunnel();
                     Status = "已进入大厅，正在与房主建立 P2P 隧道…";
                 }
@@ -1985,8 +2015,9 @@ namespace InariOnline.Mod
             }
             else if (Role == LobbyRole.Guest)
             {
-                // 客人离开房间（无论被踢/房主离开/主动离开）时若还在存档内，先退出存档回到主菜单
+                // 客人离开房间（无论被踢/房主离开/主动离开）时若还在存档内，先退出存档回到主菜单，并清理临时存档
                 try { _clientGame?.ExitSaveToMainMenu(); } catch (Exception) { }
+                ScheduleGuestTempCleanup();
             }
             try
             {
@@ -2086,6 +2117,7 @@ namespace InariOnline.Mod
         {
             if (Role != LobbyRole.Guest || Lobby == null || Lobby.CurrentLobbyId == 0) return false;
             try { _clientGame?.ExitSaveToMainMenu(); } catch (Exception) { }
+            ScheduleGuestTempCleanup();
             ulong oldHost = Lobby.HostSteamId;
             List<LobbyMemberInfo> members;
             try { members = Lobby.GetMembers(); } catch (Exception) { members = null; }
@@ -2120,6 +2152,7 @@ namespace InariOnline.Mod
         private static void BeginGuestMigration(ulong nextHostSteamId, string reason)
         {
             try { _clientGame?.ExitSaveToMainMenu(); } catch (Exception) { }
+            ScheduleGuestTempCleanup();
             _migrationOldHost = Lobby != null ? Lobby.HostSteamId : 0;
             _migrationWaiting = true;
             _migrationDeadline = Time.unscaledTime + 15f;
@@ -2490,10 +2523,12 @@ namespace InariOnline.Mod
                     return;
                 }
                 bool kicked = reason == DisconnectReasonCode.Kicked || tip.Contains("移出") || tip.Contains("踢");
+                if (kicked && Lobby != null && Lobby.CurrentLobbyId != 0) _kickedLobbyId = Lobby.CurrentLobbyId;
                 _guestAutoLeaveStatus = kicked ? "你已被房主移出房间" : "房主已退出，已离开房间";
                 Status = kicked ? _guestAutoLeaveStatus : "房主已退出或会话已结束：" + tip;
                 InariOnlinePlugin.Log.LogWarning("[Session] 客人会话结束：" + tip + (kicked ? "（被房主踢出）" : string.Empty));
                 try { _clientGame?.ExitSaveToMainMenu(); } catch (Exception) { }
+                ScheduleGuestTempCleanup();
                 _guestAutoLeaveAt = Time.unscaledTime + 0.6f; // 下一帧起自动离开房间
             };
             _clientSession = new ClientSession(_clientAdapter, _clientGame, new ClientOptions
@@ -2592,6 +2627,7 @@ namespace InariOnline.Mod
             {
                 InariOnlinePlugin.Log.LogInfo("[Session] 房主结束了本轮游戏：客人退出存档回到标题页，但保留在房间内");
                 try { _clientGame?.ExitSaveToMainMenu(); } catch (Exception) { }
+                ScheduleGuestTempCleanup();
                 try { _clientGame?.ResetForNextRound(); } catch (Exception) { }
                 PendingInvite = null; PendingInviteDeadline = 0f;
                 _guestPresenceInGame = false;
@@ -2707,9 +2743,10 @@ namespace InariOnline.Mod
                 bool kicked = reason == PumpRejectReason.NotMember && !string.IsNullOrEmpty(message) && message.Contains("kicked");
                 if (kicked)
                 {
+                    if (Lobby != null && Lobby.CurrentLobbyId != 0) _kickedLobbyId = Lobby.CurrentLobbyId;
                     _guestAutoLeaveStatus = "你已被房主移出房间";
                     Status = _guestAutoLeaveStatus;
-                    _guestAutoLeaveAt = Time.unscaledTime + 1.2f;
+                    _guestAutoLeaveAt = Time.unscaledTime + 0.5f;
                     return;
                 }
                 Status = $"无法加入：{reason}（{message}）";
@@ -2806,12 +2843,17 @@ namespace InariOnline.Mod
 
         public static void Shutdown()
         {
+            bool wasGuest = Role == LobbyRole.Guest;
             if (Role == LobbyRole.Host)
             {
                 if (!TryHostMigrationOnLeave()) HostNotifyClose("房主关闭了游戏");
             }
             try { Lobby?.Leave(); } catch { }
             LeaveLocalSession();
+            if (wasGuest)
+            {
+                try { InariOnline.Game.Coop.CoopClientGame.DeleteGuestTempSave(); } catch (Exception) { }
+            }
             try { Lobby?.Dispose(); } catch { }
             Lobby = null;
             Attached = false;

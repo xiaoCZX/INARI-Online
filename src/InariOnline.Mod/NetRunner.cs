@@ -1103,9 +1103,10 @@ namespace InariOnline.Mod
                         else if (inc.Contains("房主")) reasonShort = "房主已离开";
                         else if (!string.IsNullOrEmpty(inc)) reasonShort = inc;
                     }
-                    string compat = s.Compatible ? Success("可加入") : Danger(reasonShort);
+                    bool kickedHere = OnlineRuntime.IsKickedFromLobby(s.LobbyId);
+                    string compat = kickedHere ? Danger("已被踢出") : (s.Compatible ? Success("可加入") : Danger(reasonShort));
                     t.Text.DrawSingle(12f * U, y + 12f * U, $"{s.HostName} · {s.Members}/{s.MaxPlayers} 人 · {stateText} · {lockText} · {compat}", PanelScale, PixelTheme.ColText, W - 140f * U);
-                    if (Button(new Rect(W - 116f * U, y + 6f * U, 108f * U, BtnH - 10f * U), "加入", s.Compatible && !OnlineRuntime.Busy))
+                    if (Button(new Rect(W - 116f * U, y + 6f * U, 108f * U, BtnH - 10f * U), "加入", s.Compatible && !kickedHere && !OnlineRuntime.Busy))
                     {
                         if (s.HasPassword)
                         {
