@@ -259,6 +259,26 @@ namespace InariOnline.Core.Protocol
         }
     }
 
+    /// <summary>房主→所有客人：房主离开房间且仍有 2 位及以上客人时，顺延新房主（NextHostSteamId 为新房主 SteamID；0 表示不迁移、房间关闭）。</summary>
+    public sealed class HostMigratingMsg
+    {
+        public ulong NextHostSteamId;
+        public string Reason = string.Empty;
+        public byte[] Encode()
+        {
+            var w = new PacketWriter(64);
+            w.WriteByte((byte)MsgId.HostMigrating); w.WriteULong(NextHostSteamId); w.WriteString(Reason ?? string.Empty, ProtocolConstants.MaxStringBytes);
+            return w.ToArray();
+        }
+        public static bool TryDecode(PacketReader r, out HostMigratingMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadULong(out var next) || !r.TryReadString(ProtocolConstants.MaxStringBytes, out var reason) || !r.IsAtEnd) return false;
+            msg = new HostMigratingMsg { NextHostSteamId = next, Reason = reason ?? string.Empty };
+            return true;
+        }
+    }
+
     public static class SimpleExtraMessages
     {
         public static byte[] GatherRequest() => new[] { (byte)MsgId.GatherRequest };

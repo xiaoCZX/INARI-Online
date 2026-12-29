@@ -88,6 +88,7 @@ namespace InariOnline.Core.Net
         public event Action<CatchUpTeleportMsg> CatchUpTeleportReceived;
         public event Action<SessionRules> RulesUpdated;
         public event Action<PlayerHurtMsg> PlayerHurtReceived;
+        public event Action<HostMigratingMsg> HostMigratingReceived;
         public event Action<byte[]> VoiceReceived;
         public long VoicePacketsSent { get; private set; }
 
@@ -260,6 +261,9 @@ namespace InariOnline.Core.Net
                 case MsgId.SessionEnd:
                     if (!SessionEndMsg.TryDecode(r, out var end)) { InvalidPackets++; break; }
                     CloseWith((DisconnectReasonCode)end.Reason, end.Message ?? "session ended");
+                    break;
+                case MsgId.HostMigrating:
+                    if (HostMigratingMsg.TryDecode(r, out var hm)) HostMigratingReceived?.Invoke(hm); else InvalidPackets++;
                     break;
                 case MsgId.Pong:
                     if (!PingMsg.TryDecodePong(r, out var clientTime, out _)) { InvalidPackets++; break; }

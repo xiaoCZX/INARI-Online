@@ -128,6 +128,11 @@ namespace InariOnline.Mod
         private static float _guestLobbyExitRetryAt;
         private static string _pendingRemoteCutsceneKey;
         private static float _pendingRemoteCutsceneUntil;
+        private static HostMigratingMsg _pendingHostMigrating;
+        private static string _pendingHostGoneReason;
+        private static bool _migrationWaiting;
+        private static ulong _migrationOldHost;
+        private static float _migrationDeadline;
         private static float _nextLobbyMetaMaintain;
         private static readonly Dictionary<byte, bool> _guestBossFight = new Dictionary<byte, bool>(); // 客人本机上报的“在 BOSS 战中”状态
         private static readonly Dictionary<byte, string> _guestSceneNames = new Dictionary<byte, string>(); // 客人本机上报的当前关卡场景名
@@ -1608,7 +1613,40 @@ namespace InariOnline.Mod
             }
             else if (Role == LobbyRole.Guest)
             {
-                if (_clientRetryAt > 0f && Time.unscaledTime >= _clientRetryAt && Lobby != null && Lobby.Role == LobbyRole.Guest)
+                if (_pendingHostMigrating != null)
+                {
+                    var hm = _pendingHostMigrating;
+                    _pendingHostMigrating = null;
+                    _pendingHostGoneReason = null;
+                    HandleHostMigratingMessage(hm);
+                }
+                if (_pendingHostGoneReason != null && !_migrationWaiting)
+                {
+                    string why = _pendingHostGoneReason;
+                    _pendingHostGoneReason = null;
+                    HandleHostGone(why);
+                }
+                if (_migrationWaiting && Lobby != null && Lobby.Role == LobbyRole.Guest)
+                {
+                    if (Time.unscaledTime > _migrationDeadline)
+                    {
+                        _migrationWaiting = false;
+                        InariOnlinePlugin.Log.LogWarning("[Migration] 等待新房主超时，离开房间");
+                        try { _clientGame?.ExitSaveToMainMenu(); } catch (Exception) { }
+                        LeaveFromUi("等待新房主超时，已离开房间");
+                    }
+                    else if (_clientSession == null && Lobby.TryRefreshHostFromMetadata(_migrationOldHost, out ulong newHostId, out _))
+                    {
+                        _migrationWaiting = false;
+                        _clientConnectAttempts = 0;
+                        _clientRetryAt = 0f;
+                        _clientRetryScheduled = false;
+                        InariOnlinePlugin.Log.LogInfo($"[Migration] 发现新房主 {newHostId}，开始重新连接…");
+                        Status = "正在连接新房主…";
+                        StartClientTunnel();
+                    }
+                }
+                if (!_migrationWaiting && _clientRetryAt > 0f && Time.unscaledTime >= _clientRetryAt && Lobby != null && Lobby.Role == LobbyRole.Guest)
                 {
                     _clientRetryAt = 0f;
                     InariOnlinePlugin.Log.LogInfo($"[Tunnel] 自动重试连接房主（第 {_clientConnectAttempts + 1}/{MaxClientConnectAttempts} 次尝试）");
@@ -1673,7 +1711,7 @@ namespace InariOnline.Mod
                     _guestAutoLeaveAt = 0f;
                     LeaveFromUi(_guestAutoLeaveStatus);
                 }
-                if (now >= _nextOwnerCheck && Lobby != null && Lobby.CurrentLobbyId != 0)
+                if (!_migrationWaiting && now >= _nextOwnerCheck && Lobby != null && Lobby.CurrentLobbyId != 0)
                 {
                     _nextOwnerCheck = now + 2f;
                     bool hostPresent = Lobby.IsHostStillOwner() && Lobby.IsHostInLobby();
@@ -1686,10 +1724,8 @@ namespace InariOnline.Mod
                         _hostLostChecks++;
                         if (_hostLostChecks >= 2)
                         {
-                            InariOnlinePlugin.Log.LogWarning("[Online] 连续两次检测到房主已离开（不在大厅/所有权变化），退出存档并结束会话");
-                            _guestAutoLeaveStatus = "房主已离开，会话结束";
-                            try { _clientGame?.ExitSaveToMainMenu(); } catch (Exception) { }
-                            LeaveFromUi("房主已离开，会话结束");
+                            InariOnlinePlugin.Log.LogWarning("[Online] 连续两次检测到房主已离开（不在大厅/所有权变化），退出存档并处理房主迁移");
+                            HandleHostGone("房主不在大厅/所有权变化");
                         }
                         else
                         {
@@ -1893,11 +1929,21 @@ namespace InariOnline.Mod
 
         public static void LeaveFromUi(string statusOverride = null)
         {
-            // 房主关闭房间/退出前先向所有客人发送 SessionEnd（可靠），让客人立刻退出存档回主菜单而不是等到超时
-            if (Role == LobbyRole.Host) HostNotifyClose("房主关闭了房间");
-            // 客人离开房间（无论被踢/房主离开/主动离开）时若还在存档内，先退出存档回到主菜单
-            if (Role == LobbyRole.Guest)
+            if (Role == LobbyRole.Host)
             {
+                // 房主离开房间：若房间中还有 2 位及以上客人，则把房主顺延给下一位客人（P1→P2→P3）并保留房间；
+                // 否则关闭房间，向所有客人发送 SessionEnd。
+                if (TryHostMigrationOnLeave())
+                {
+                    LeaveLocalSession();
+                    Status = statusOverride ?? "已离开房间（房主已顺延给下一位客人）";
+                    return;
+                }
+                HostNotifyClose("房主关闭了房间");
+            }
+            else if (Role == LobbyRole.Guest)
+            {
+                // 客人离开房间（无论被踢/房主离开/主动离开）时若还在存档内，先退出存档回到主菜单
                 try { _clientGame?.ExitSaveToMainMenu(); } catch (Exception) { }
             }
             try
@@ -1910,6 +1956,34 @@ namespace InariOnline.Mod
             }
             LeaveLocalSession();
             Status = statusOverride ?? "已离开大厅";
+        }
+
+        /// <summary>房主离开前判断并执行顺延：剩余客人 ≥2 时选下一位客人（最小槽位）并转交大厅所有权、通知所有客人。返回是否已执行迁移。</summary>
+        private static bool TryHostMigrationOnLeave()
+        {
+            try
+            {
+                if (Role != LobbyRole.Host || Lobby == null || Lobby.CurrentLobbyId == 0) return false;
+                var members = Lobby.GetMembers();
+                ulong self = SteamGateway.LocalSteamId;
+                int otherCount = 0;
+                for (int i = 0; i < members.Count; i++) if (members[i].SteamId != self) otherCount++;
+                if (otherCount < 2) return false; // 少于 2 位客人：不迁移，直接关闭房间
+                if (!Lobby.TryGetNextGuestCandidate(out ulong nextHost, out byte nextSlot)) return false;
+                int sent = 0;
+                try { sent = _hostSession != null ? _hostSession.NotifyHostMigrating(nextHost, "房主离开，房主顺延给下一位客人") : 0; } catch (Exception) { }
+                bool ownerOk = Lobby.TransferLobbyOwnership(nextHost);
+                _hostTransport?.Poll();
+                _hostTransport?.Poll();
+                Lobby.LeaveForMigration();
+                InariOnlinePlugin.Log.LogInfo($"[Migration] 房主离开房间：剩余客人 {otherCount} 位，房主顺延给下一位客人 P{nextSlot}（SteamID={nextHost}），已通知 {sent} 位客人，转交owner={ownerOk}");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                InariOnlinePlugin.Log.LogWarning("[Migration] 房主迁移处理异常：" + ex.Message);
+                return false;
+            }
         }
 
         private static void HostNotifyClose(string message)
@@ -1925,6 +1999,145 @@ namespace InariOnline.Mod
                 }
             }
             catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[Session] 发送 SessionEnd 失败：" + ex.Message); }
+        }
+
+        // ------------------------------------------------------------------ 房主迁移（客人侧 / 新房主侧）
+
+        private static void HandleHostMigratingMessage(HostMigratingMsg m)
+        {
+            if (m == null || Role != LobbyRole.Guest) return;
+            InariOnlinePlugin.Log.LogInfo($"[Migration] 收到房主迁移通知：下任房主 SteamID={m.NextHostSteamId}（{m.Reason}）");
+            if (m.NextHostSteamId == 0)
+            {
+                try { _clientGame?.ExitSaveToMainMenu(); } catch (Exception) { }
+                _guestAutoLeaveStatus = "房主已离开，房间已关闭";
+                _guestAutoLeaveAt = Time.unscaledTime + 0.4f;
+                return;
+            }
+            BeginGuestMigration(m.NextHostSteamId, m.Reason);
+        }
+
+        private static ulong ChooseNextHostFromRemaining(List<LobbyMemberInfo> remaining)
+        {
+            if (remaining == null || remaining.Count == 0) return 0;
+            // 若 Steam 已将大厅所有权转交给某位剩余成员（或强杀场景下自动转移），以实际 owner 为准（只有 owner 能写大厅元数据）
+            ulong owner = Lobby != null ? Lobby.GetCurrentOwnerSteamId() : 0;
+            if (owner != 0)
+            {
+                for (int i = 0; i < remaining.Count; i++) if (remaining[i].SteamId == owner) return owner;
+            }
+            ulong best = 0; int bestRank = int.MaxValue;
+            for (int i = 0; i < remaining.Count; i++)
+            {
+                int s = 0; int.TryParse(remaining[i].Slot, out s);
+                int rank = s > 0 ? s : 100;
+                if (rank < bestRank || (rank == bestRank && (best == 0 || remaining[i].SteamId < best)))
+                {
+                    bestRank = rank; best = remaining[i].SteamId;
+                }
+            }
+            return best;
+        }
+
+        /// <summary>房主已离开（收到迁移通知丢失/房主强杀）：本地客人根据大厅剩余成员决定顺延或离开。返回是否已处理。</summary>
+        private static bool HandleHostGone(string reason)
+        {
+            if (Role != LobbyRole.Guest || Lobby == null || Lobby.CurrentLobbyId == 0) return false;
+            try { _clientGame?.ExitSaveToMainMenu(); } catch (Exception) { }
+            ulong oldHost = Lobby.HostSteamId;
+            List<LobbyMemberInfo> members;
+            try { members = Lobby.GetMembers(); } catch (Exception) { members = null; }
+            var remaining = new List<LobbyMemberInfo>();
+            if (members != null)
+            {
+                for (int i = 0; i < members.Count; i++)
+                {
+                    if (members[i].SteamId == 0 || members[i].SteamId == oldHost) continue;
+                    remaining.Add(members[i]);
+                }
+            }
+            InariOnlinePlugin.Log.LogInfo($"[Migration] 房主已离开（{reason}）：剩余成员 {remaining.Count} 位");
+            if (remaining.Count < 2)
+            {
+                _migrationWaiting = false;
+                _guestAutoLeaveStatus = "房主已离开，会话结束";
+                LeaveFromUi(_guestAutoLeaveStatus);
+                return true;
+            }
+            ulong nextHost = ChooseNextHostFromRemaining(remaining);
+            if (nextHost == 0)
+            {
+                _migrationWaiting = false;
+                LeaveFromUi("房主已离开，会话结束");
+                return true;
+            }
+            BeginGuestMigration(nextHost, reason);
+            return true;
+        }
+
+        private static void BeginGuestMigration(ulong nextHostSteamId, string reason)
+        {
+            try { _clientGame?.ExitSaveToMainMenu(); } catch (Exception) { }
+            _migrationOldHost = Lobby != null ? Lobby.HostSteamId : 0;
+            _migrationWaiting = true;
+            _migrationDeadline = Time.unscaledTime + 15f;
+            _pendingHostMigrating = null;
+            _pendingRemoteCutsceneKey = null;
+            _guestAutoLeaveAt = 0f;
+            _clientRetryAt = 0f;
+            _clientRetryScheduled = false;
+            _clientConnectAttempts = 0;
+            _hostLostChecks = 0;
+            _guestPresenceInGame = false;
+            _guestStorySyncDone = false;
+            _guestRejoinPending = false;
+            ulong local = SteamGateway.LocalSteamId;
+            bool becomeHost = local == nextHostSteamId;
+            InariOnlinePlugin.Log.LogInfo($"[Migration] 开始房主迁移：本地 SteamID={local}，下任房主={nextHostSteamId}，本地{(becomeHost ? "成为新房主" : "等待重连新房主")}（{reason}）");
+            DisposeClientTunnel();
+            RespawnRuleRuntime.ClearPending();
+            RespawnRuleRuntime.LocalCheckpointActivated = null;
+            CoopRuntime.ResetSession();
+            ClearCatchUpUi();
+            CanGoToBoss = false; SelfInBossFight = false; BossFightActive = false;
+            if (becomeHost) BecomeMigratedHost();
+            else
+            {
+                Status = "房主已离开，正在等待新房主就绪…";
+                AddLocalSystemChat("房主已离开，已退出存档；房间已移交给下一位客人，正在重新连接…");
+            }
+        }
+
+        private static void BecomeMigratedHost()
+        {
+            _migrationWaiting = false;
+            try
+            {
+                if (Lobby == null || !Lobby.PromoteToHostAfterMigration(out var err))
+                {
+                    InariOnlinePlugin.Log.LogError("[Migration] 成为新房主失败：" + (Lobby == null ? "lobby null" : "see log"));
+                    try { _clientGame?.ExitSaveToMainMenu(); } catch (Exception) { }
+                    try { Lobby?.Leave(); } catch (Exception) { }
+                    LeaveLocalSession();
+                    Status = "房主迁移失败，已离开房间";
+                    return;
+                }
+                _kickedSteamIds.Clear();
+                _roomIsPublic = Lobby.IsPublicLobby;
+                _roomPassword = string.Empty;
+                StartHostTunnel();
+                Status = "原房主已离开，你已成为新房主，等待其他客人重新连接…";
+                AddLocalSystemChat("你已成为新房主，等待其他客人重新连接…");
+                InariOnlinePlugin.Log.LogInfo("[Migration] 已顺延成为新房主并启动房主隧道");
+            }
+            catch (Exception ex)
+            {
+                InariOnlinePlugin.Log.LogError("[Migration] 成为新房主异常：" + ex.Message);
+                try { _clientGame?.ExitSaveToMainMenu(); } catch (Exception) { }
+                try { Lobby?.Leave(); } catch (Exception) { }
+                LeaveLocalSession();
+                Status = "房主迁移失败，已离开房间";
+            }
         }
 
         // ------------------------------------------------------------------ 房主隧道
@@ -2126,15 +2339,12 @@ namespace InariOnline.Mod
             if (_clientRetryScheduled || Lobby == null || Lobby.Role != LobbyRole.Guest) return;
             if (_clientConnectAttempts >= MaxClientConnectAttempts)
             {
-                if (Lobby != null && Lobby.Role == LobbyRole.Guest)
+                if (Lobby != null && Lobby.Role == LobbyRole.Guest && !_migrationWaiting)
                 {
-                    // 房主进程被关闭/拔线等情况：多次重连失败后判定房主已离开，退出存档并离开房间，避免客人永远停留在旧存档里
+                    InariOnlinePlugin.Log.LogWarning($"[Tunnel] 已连续 {_clientConnectAttempts} 次连接失败（{reason}），判定房主已离开，按房间剩余人数处理顺延或离开");
                     bool wasInGame = _clientGame != null && IsLocalInGameMode();
-                    Status = wasInGame ? "与房主的连接已断开，房主可能已退出，正在返回主菜单…" : "多次连接房主失败，已离开房间。";
-                    InariOnlinePlugin.Log.LogWarning($"[Tunnel] 已连续 {_clientConnectAttempts} 次连接失败（{reason}），判定房主已离开，退出存档并离开房间");
-                    _guestAutoLeaveStatus = "房主已离开，会话结束";
-                    try { _clientGame?.ExitSaveToMainMenu(); } catch (Exception) { }
-                    _guestAutoLeaveAt = Time.unscaledTime + 1.0f;
+                    if (wasInGame) Status = "与房主的连接已断开，房主可能已退出，正在返回主菜单…";
+                    HandleHostGone("重连房主失败");
                     return;
                 }
                 Status = "多次连接房主失败：请稍等片刻后点“进入游戏”，或离开房间重新加入。";
@@ -2212,6 +2422,15 @@ namespace InariOnline.Mod
                 // 不退出存档、不离开房间，交给自动重连恢复（重连后按迟到加入重新建立会话）。
                 if (reason == DisconnectReasonCode.Timeout || reason == DisconnectReasonCode.TransportClosed)
                 {
+                    bool hostInLobby = false;
+                    try { hostInLobby = Lobby != null && Lobby.Role == LobbyRole.Guest && Lobby.IsHostInLobby() && Lobby.IsHostStillOwner(); } catch (Exception) { }
+                    if (!hostInLobby)
+                    {
+                        InariOnlinePlugin.Log.LogWarning($"[Session] 与房主连接断开（{reason}: {tip}）且房主已不在大厅，判定房主离开并处理迁移/退出");
+                        _pendingHostMigrating = null;
+                        _pendingHostGoneReason = "连接断开且房主已离开";
+                        return;
+                    }
                     _guestRejoinPending = _guestPresenceInGame || IsLocalInGameMode();
                     Status = "与房主的连接暂时中断，正在自动重连……";
                     InariOnlinePlugin.Log.LogWarning($"[Session] 客人传输层断开（{reason}: {tip}），保持房间与当前游戏，自动重连");
@@ -2315,6 +2534,7 @@ namespace InariOnline.Mod
                 if (_clientGame != null && !_clientGame.IsRejoin && InariOnlinePlugin.Cfg.SyncStoryWithHost.Value) _guestStorySyncDone = true;
                 InariOnlinePlugin.Log.LogInfo($"[StorySync] 客人收到剧情同步数据：场景={msg.Scene} 记录={msg.PlayedKeys.Length} 条，开关={(InariOnlinePlugin.Cfg.SyncStoryWithHost.Value ? "开" : "关")}");
             };
+            _clientSession.HostMigratingReceived += msg => { if (msg != null) _pendingHostMigrating = msg; };
             _clientSession.ReturnedToLobbyReceived += msg =>
             {
                 InariOnlinePlugin.Log.LogInfo("[Session] 房主结束了本轮游戏：客人退出存档回到标题页，但保留在房间内");
@@ -2511,6 +2731,9 @@ namespace InariOnline.Mod
             ClearCatchUpUi();
             _guestRejoinPending = false;
             _guestStorySyncDone = false;
+            _pendingHostMigrating = null;
+            _pendingHostGoneReason = null;
+            _migrationWaiting = false;
             _hostStorySyncedPeers.Clear();
             _clientConnectAttempts = 0;
             _clientRetryAt = 0f;
@@ -2526,7 +2749,10 @@ namespace InariOnline.Mod
 
         public static void Shutdown()
         {
-            if (Role == LobbyRole.Host) HostNotifyClose("房主关闭了游戏");
+            if (Role == LobbyRole.Host)
+            {
+                if (!TryHostMigrationOnLeave()) HostNotifyClose("房主关闭了游戏");
+            }
             try { Lobby?.Leave(); } catch { }
             LeaveLocalSession();
             try { Lobby?.Dispose(); } catch { }

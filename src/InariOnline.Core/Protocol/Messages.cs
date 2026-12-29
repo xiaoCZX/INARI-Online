@@ -65,6 +65,7 @@ namespace InariOnline.Core.Protocol
         RulesUpdate = 0x72,
         CombatAttack = 0x73,
         PlayerHurt = 0x74,
+        HostMigrating = 0x75,
         RejoinRequest = 0x50,
         RejoinAccepted = 0x51,
         RejoinRejected = 0x52

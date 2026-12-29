@@ -592,3 +592,20 @@ Start-Process "D:\project\INARI-Online\.tools\game-run\Inari.exe" -WorkingDirect
   - 根因 2：传输层断开被统一视为临时断线，重连 6 次失败后也只是提示，不退出存档；且客人离开房间（`LeaveFromUi`）不调用退出存档逻辑。
   - 修复：`LeaveFromUi` 在客人端先 `ExitSaveToMainMenu`；重连次数耗尽时判定房主已离开，退出存档并 1 秒后离开房间；房主成员检测新增 `SteamLobbyService.IsHostInLobby()`，客人每 2 秒同时检查“房主仍在成员列表且仍是 owner”，连续 2 次不满足即退出存档并结束会话（覆盖房主强杀/直接关闭进程场景）。
 - 单测 115 通过 / 0 失败。
+
+## 3.50 房主迁移（多客人顺延新房主）+ 房主离开时所有客人退出存档（2026-12-29，协议 v15）
+
+- 需求：房主退出存档或退出房间时，所有客人先退出存档回到主菜单；若房主退出房间时房间中仍有 **2 位及以上客人**，把房主顺延给下一位客人（按槽位 P1→P2→P3）并保留房间，其余客人重连到新房主。
+- 协议 v15：新增 `HostMigrating(0x75)`（`NextHostSteamId` + `Reason`），房主离开且有 ≥2 客人时发给所有已加入客人；`HostSession.NotifyHostMigrating`、`ClientSession.HostMigratingReceived`。
+- 房主端（`LeaveFromUi` / `Shutdown`）：
+  - 统计大厅内除自己外成员数；≥2 且可选出下一位客人时：发送 `HostMigrating` → `SteamMatchmaking.SetLobbyOwner` 把大厅所有权转给下一位客人（`SteamLobbyService.TransferLobbyOwnership`）→ 泵出消息 → `LeaveForMigration`（只离开大厅，不写 closed/joinable=0，避免关掉正在移交的房间）→ 本地清理。
+  - 少于 2 位客人时维持原逻辑：发送 `SessionEnd` 关闭房间。
+- 新房主（被顺延的客人）：`PromoteToHostAfterMigration` 校验/接管大厅 owner、生成新 `SessionNonce`、写回全部大厅元数据（`io_host/io_nonce/io_join=1/io_state=lobby/io_vis` 等）、把自己槽位设为 0；随后 `StartHostTunnel` 以新房主身份开房，等待其他客人重连。房主退出存档（回标题但不关房间）时所有客人通过既有 `ReturnToLobby` 退出存档回主菜单并留在房间，不触发迁移。
+- 其余客人：收到 `HostMigrating` 后立即 `ExitSaveToMainMenu`、关闭旧隧道但**保留大厅成员身份**；若自己是新房主则晋升，否则等待新房主更新大厅元数据（`TryRefreshHostFromMetadata`，15 秒超时兜底离开）并自动 `StartClientTunnel` 重新连接新房主会话。
+- 容错（房主强杀/通知丢失）：
+  - 传输层断开时先检查 `Lobby.IsHostInLobby() && IsHostStillOwner()`：若房主仍在则按临时断线自动重连；若已不在则延迟到主线程 `HandleHostGone`：
+    - 大厅剩余成员（含自己）< 2 → 退出存档并离开房间；
+    - ≥2 → 选新房主（优先当前大厅 owner，其次最小槽位）并走同一迁移流程（本地晋升或等待重连）。
+  - 重连次数耗尽同样转 `HandleHostGone` 而不是永远停留在旧存档。
+- 单测 117 通过 / 0 失败（新增 MigrationTests：HostMigratingMsg 编解码与截断、房主通知所有客人且不直接关闭客人会话）。
+- 协议升至 **v15**（两端必须同时更新）。

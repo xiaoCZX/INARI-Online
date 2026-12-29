@@ -579,6 +579,21 @@ namespace InariOnline.Core.Net
             return true;
         }
 
+        /// <summary>房主离开房间但房间移交下一位客人时，向所有已加入客人发送 HostMigrating（可靠有序）；返回发送人数。</summary>
+        public int NotifyHostMigrating(ulong nextHostSteamId, string reason)
+        {
+            if (State == SessionState.Closed) return 0;
+            var bytes = new HostMigratingMsg { NextHostSteamId = nextHostSteamId, Reason = reason ?? string.Empty }.Encode();
+            int sent = 0;
+            foreach (var p in _peers.Values)
+            {
+                if (!p.Joined) continue;
+                _transport.Send(p.PlayerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, bytes);
+                sent++;
+            }
+            return sent;
+        }
+
         public void EndSession(string message = "host ended session")
         {
             if (State == SessionState.Closed) return;
