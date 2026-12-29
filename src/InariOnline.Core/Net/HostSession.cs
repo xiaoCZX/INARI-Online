@@ -88,6 +88,7 @@ namespace InariOnline.Core.Net
         public event Action<byte, CutsceneTriggerMsg> CutsceneTriggerReceived;
         public event Action<byte, bool> PlayerPresenceReceived;
         public event Action<byte, AvatarStateMsg> AvatarStateReceived;
+        public event Action<byte> RespawnPointActivatedReceived;
 
         public HostSession(IPacketTransport transport, IHostGame game, HostOptions options)
         {
@@ -222,6 +223,13 @@ namespace InariOnline.Core.Net
                     if (PlayerPresenceMsg.TryDecode(r, out var pp))
                     {
                         if (_peers.TryGetValue(peerId, out var ppr) && ppr.Joined) PlayerPresenceReceived?.Invoke(peerId, pp.InGame);
+                    }
+                    else InvalidPackets++;
+                    break;
+                case MsgId.RespawnPointActivated:
+                    if (RespawnActivatedMsg.TryDecode(r, out var rp))
+                    {
+                        if (_peers.TryGetValue(peerId, out var prp) && prp.Joined) RespawnPointActivatedReceived?.Invoke(peerId);
                     }
                     else InvalidPackets++;
                     break;

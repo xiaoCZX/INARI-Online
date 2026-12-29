@@ -58,6 +58,7 @@ namespace InariOnline.Core.Protocol
         ReturnToLobby = 0x6B,
         PlayerPresence = 0x6C,
         AvatarState = 0x6D,
+        RespawnPointActivated = 0x6E,
         RejoinRequest = 0x50,
         RejoinAccepted = 0x51,
         RejoinRejected = 0x52

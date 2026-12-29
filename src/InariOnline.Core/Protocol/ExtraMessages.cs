@@ -38,6 +38,25 @@ namespace InariOnline.Core.Protocol
         }
     }
 
+    /// <summary>重生点（存档点）被激活：房主/客人本地首次触发新重生点时广播，用于重置死亡惩罚计数并唤醒模式1观战中的死亡玩家。</summary>
+    public sealed class RespawnActivatedMsg
+    {
+        public byte PlayerId;
+        public byte[] Encode()
+        {
+            var w = new PacketWriter(4);
+            w.WriteByte((byte)MsgId.RespawnPointActivated); w.WriteByte(PlayerId);
+            return w.ToArray();
+        }
+        public static bool TryDecode(PacketReader r, out RespawnActivatedMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadByte(out var pid) || !r.IsAtEnd) return false;
+            msg = new RespawnActivatedMsg { PlayerId = pid };
+            return true;
+        }
+    }
+
     public static class GatherResolveReason
     {
         public const byte Accepted = 0;

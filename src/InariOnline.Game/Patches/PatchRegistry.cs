@@ -66,6 +66,9 @@ namespace InariOnline.Game.Patches
             new Descriptor { Name = "PlayerStateMachine InputActionEvent mouse hijack (optional)", PatchType = typeof(Patch_PlayerStateMachine_InputActionEventMouseHijack), Required = false },
             new Descriptor { Name = "EnemyInGameEntity.Initialize coop balance (optional)", PatchType = typeof(Patch_EnemyInGameEntity_Initialize_CoopBalance), Required = false },
             new Descriptor { Name = "BossInGameEntity.Initialize coop balance (optional)", PatchType = typeof(Patch_BossInGameEntity_Initialize_CoopBalance), Required = false },
+            new Descriptor { Name = "PlayerDeadState.Enter coop death rules (optional)", PatchType = typeof(Patch_PlayerDeadState_Enter_CoopDeathRules), Required = false },
+            new Descriptor { Name = "SaveTriggerAction respawn point event (optional)", PatchType = typeof(Patch_SaveTriggerAction_CoopRespawnPoint), Required = false },
+            new Descriptor { Name = "TimelineSaveMoudle respawn point event (optional)", PatchType = typeof(Patch_TimelineSaveMoudle_CoopRespawnPoint), Required = false },
         };
 
         public static PatchReport ApplyAll(Harmony harmony)

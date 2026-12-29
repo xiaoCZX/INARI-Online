@@ -350,6 +350,7 @@ namespace InariOnline.Mod
             DrawChatBoard();
             DrawLauncherButton();
             DrawGatherHud();
+            DrawRespawnHud();
             float winW = WinW;
             if (_showOverlay)
             {
@@ -835,6 +836,27 @@ namespace InariOnline.Mod
                 _gatherHitRects.Add(nr);
                 t.Text.DrawWrapped(x + 12f * u, y + 8f * u, OnlineRuntime.GatherNotice, PanelScale, innerW, PixelTheme.ColText);
             }
+        }
+
+        private void DrawRespawnHud()
+        {
+            if (!RespawnRuleRuntime.WaitingRespawn) return;
+            if (OnlineRuntime.Role == LobbyRole.None) return;
+            var t = _theme;
+            float u = U;
+            string text = RespawnRuleRuntime.Spectating
+                ? "你已阵亡：观战中，等待新重生点被激活后复活（任意玩家首次激活新重生点即可）"
+                : $"你已阵亡：{RespawnRuleRuntime.Remaining:0.0} 秒后在上一个重生点复活（本重生点周期第 {RespawnRuleRuntime.DeathCount} 次死亡；激活新重生点可重置）";
+            float w = Mathf.Min(640f * u, Mathf.Max(220f, Screen.width - 40f));
+            float innerW = w - 24f * u;
+            float th = t.Text.MeasureHeight(text, PanelScale, innerW);
+            float h = th + 20f * u;
+            float x = (Screen.width - w) * 0.5f;
+            float y = 96f;
+            var r = new Rect(x, y, w, h);
+            GUI.Box(r, GUIContent.none, t.Box);
+            _gatherHitRects.Add(r);
+            t.Text.DrawWrapped(x + 12f * u, y + 10f * u, text, PanelScale, innerW, PixelTheme.ColText);
         }
 
         private void ToggleStorySetting(BepInEx.Configuration.ConfigEntry<bool> entry, bool isRoomRule)

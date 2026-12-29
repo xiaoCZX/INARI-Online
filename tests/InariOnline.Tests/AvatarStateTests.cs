@@ -99,5 +99,35 @@ namespace InariOnline.Tests
             Assert.Equal((byte)5, got[0].Msg.ClimbMode);
             Assert.Equal(1, c.Session.AvatarStatesSent);
         }
+        [Fact]
+        public void RespawnActivatedMsg_Codec_And_Session_Routing()
+        {
+            var msg = new RespawnActivatedMsg { PlayerId = 2 };
+            var bytes = msg.Encode();
+            Assert.Equal((byte)MsgId.RespawnPointActivated, bytes[0]);
+            Assert.True(RespawnActivatedMsg.TryDecode(new PacketReader(bytes, 1, bytes.Length - 1), out var d));
+            Assert.Equal((byte)2, d.PlayerId);
+            Assert.False(RespawnActivatedMsg.TryDecode(new PacketReader(new byte[] { 1 }, 1, 0), out _));
+
+            using var h = new SessionHarness(maxPlayers: 2);
+            byte hostGot = 255;
+            h.Host.RespawnPointActivatedReceived += pid => hostGot = pid;
+            var c = h.AddClient(1);
+            c.Session.SetReady(true);
+            h.Network.DeliverAll();
+            Assert.True(h.Host.BeginLoad("SceneX"));
+            h.Network.DeliverAll();
+
+            c.Session.SendControl(new RespawnActivatedMsg { PlayerId = 5 }.Encode());
+            h.Network.DeliverAll();
+            Assert.Equal((byte)1, hostGot); // 身份以隧道分配的 peerId 为准
+
+            byte clientGot = 255;
+            c.Session.RespawnPointActivatedReceived += pid => clientGot = pid;
+            h.Host.SendControl(1, new RespawnActivatedMsg { PlayerId = 0 }.Encode());
+            h.Network.DeliverAll();
+            Assert.Equal((byte)0, clientGot);
+        }
+
     }
 }

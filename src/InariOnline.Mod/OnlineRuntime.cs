@@ -565,6 +565,22 @@ namespace InariOnline.Mod
             foreach (var id in _joinedScratch) _hostSession.SendControl(id, bytes);
         }
 
+        private static void HostBroadcastRespawnActivated(byte sourcePid, byte skipPid = 255)
+        {
+            if (_hostSession == null) return;
+            try
+            {
+                var bytes = new RespawnActivatedMsg { PlayerId = sourcePid }.Encode();
+                _hostSession.GetJoinedPlayerIds(_joinedScratch);
+                foreach (var id in _joinedScratch)
+                {
+                    if (id == skipPid) continue;
+                    _hostSession.SendControl(id, bytes);
+                }
+            }
+            catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[Rules] 广播重生点激活失败：" + ex.Message); }
+        }
+
         // ---- 房间可见性 / 密码 / 踢人 ----
 
         public static void ToggleRoomVisibilityFromUi()
@@ -1158,6 +1174,7 @@ namespace InariOnline.Mod
 
             SteamGateway.Pump();
             CoopRemotePlayerView.Tick(); // 客人端房主镜像位置插值（每帧平滑）
+            RespawnRuleRuntime.Tick(Time.unscaledTime); // 死亡惩罚倒计时
 
             float now = Time.unscaledTime;
             if (now >= _nextRelayPoll)
@@ -1504,6 +1521,12 @@ namespace InariOnline.Mod
 
             CoopRuntime.ResetSession();
             CoopRuntime.Role = CoopNetRole.Host;
+            RespawnRuleRuntime.ResetForSession();
+            RespawnRuleRuntime.LocalCheckpointActivated = pid =>
+            {
+                InariOnlinePlugin.Log.LogInfo($"[Rules] 房主本地激活新重生点，广播给客人");
+                HostBroadcastRespawnActivated(0);
+            };
 
             // 会话层（M4）：隧道之上跑 Join/Ready/Load/StartSession + 输入/快照/事件/基线
             _hostAdapter = new HostPacketAdapter(_hostTransport, _hostPump);
@@ -1574,6 +1597,12 @@ namespace InariOnline.Mod
             {
                 InariOnlinePlugin.Log.LogInfo($"[Presence] 客人 P{pid} {(inGame ? "进入游戏" : "退出存档回到标题")}");
                 try { _hostGame?.SetPlayerPresent(pid, inGame); } catch (Exception) { }
+            };
+            _hostSession.RespawnPointActivatedReceived += pid =>
+            {
+                InariOnlinePlugin.Log.LogInfo($"[Rules] 房主收到客人 P{pid} 激活新重生点，重置惩罚计数并转发");
+                RespawnRuleRuntime.OnRemoteCheckpointActivated(pid);
+                HostBroadcastRespawnActivated(pid, skipPid: pid);
             };
             _hostSession.AvatarStateReceived += (pid, msg) =>
             {
@@ -1764,6 +1793,11 @@ namespace InariOnline.Mod
                 if (msg != null && msg.Action == 0) CutsceneSync.PlayRemote(msg.Key);
             };
             CutsceneSync.LocalCutscenePlayed = OnLocalCutscenePlayed;
+            _clientSession.RespawnPointActivatedReceived += pid =>
+            {
+                InariOnlinePlugin.Log.LogInfo($"[Rules] 客人收到远端 P{pid} 激活新重生点");
+                RespawnRuleRuntime.OnRemoteCheckpointActivated(pid);
+            };
             _clientSession.StorySyncReceived += msg =>
             {
                 if (_clientGame != null) _clientGame.ApplyStorySync(msg);
@@ -1844,6 +1878,14 @@ namespace InariOnline.Mod
 
             CoopRuntime.ResetSession();
             CoopRuntime.Role = CoopNetRole.Guest;
+            if (!isRetry) RespawnRuleRuntime.ResetForSession();
+            else RespawnRuleRuntime.ClearPending();
+            RespawnRuleRuntime.LocalCheckpointActivated = pid =>
+            {
+                try { _clientSession?.SendControl(new RespawnActivatedMsg { PlayerId = _clientSession.LocalPlayerId }.Encode()); }
+                catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[Rules] 上报重生点激活失败：" + ex.Message); }
+                InariOnlinePlugin.Log.LogInfo("[Rules] 客人本地激活新重生点，已上报房主");
+            };
             TunnelReady = false;
             TunnelInfo = $"ClientPump 本地端口 {_clientPump.ListenPort} · 正在连接房主 {Lobby.HostSteamId}";
             InariOnlinePlugin.Log.LogInfo($"[Tunnel] 客人隧道已启动：host={Lobby.HostSteamId} lobby={Lobby.CurrentLobbyId} nonce={Lobby.SessionNonce:x16} pumpPort={_clientPump.ListenPort} forceRelay={InariOnlinePlugin.Cfg.ForceRelay.Value}");
@@ -1933,6 +1975,8 @@ namespace InariOnline.Mod
 
         private static void LeaveLocalSession()
         {
+            RespawnRuleRuntime.ClearPending();
+            RespawnRuleRuntime.LocalCheckpointActivated = null;
             _guestRejoinPending = false;
             _guestStorySyncDone = false;
             _hostStorySyncedPeers.Clear();

@@ -348,6 +348,21 @@
 - 单机（`CoopRuntime.InSession == false`）不生效，全部放行；协议保持 v7（复用既有 SessionRules 平衡字段）。
 - 单测仍为 **100 通过 / 0 失败**（规则层 `CoopBalanceOptions` 测试已有）。
 
+## 3.32 死亡模式 / 死亡惩罚倒计时游戏内执行 + 重生点激活事件同步（2026-12-29，协议 v8）
+
+- 新增 `RespawnRuleRuntime`（Game 层，联机会话生效，单机保持原版）：
+  - 拦截本地主角死亡：`PlayerDeadState.Enter` 后置给 `PlayerStateMachine.SetDeathRestartOverride` 挂接覆盖回调（若已有剧情死亡覆盖则保留不动），死亡动画结束后由规则运行时代替原版立刻重开。
+  - **模式2（默认）**：读取 `SessionRules.DeathMode / ToPenalty()`；每次死亡 `DeathCount++`，等待 `base + inc × (count−1)`（上限 max）后发布 `GameRestartScenarioEvent`（原生在上一重生点复活）；`DeathCount` 在新重生点激活时重置。
+  - **模式1**：死亡后进入观战等待，直到新的重生点被激活（本地或远端事件）才发布重开事件复活。
+  - 新增游戏内 HUD（`NetRunner.DrawRespawnHud`，随面板字号缩放）：显示“你已阵亡：X 秒后在上一个重生点复活（本重生点周期第 N 次死亡）”或“观战中，等待新重生点被激活后复活”，并计入鼠标劫持区域。
+  - 存档点（重生点）激活钩子（可选补丁）：`SaveTriggerAction.ExecuteAction` 与 `TimelineSaveMoudle.SaveSpawnPoint` 后置 → 以 `场景|坐标` 去重，首次激活触发 `OnLocalCheckpointActivated`：重置本地死亡计数、立即结束等待/观战，并通过 `RespawnRuleRuntime.LocalCheckpointActivated` 上报网络层。
+- 网络同步（协议 v8）：新增 `RespawnPointActivated(0x6E)` 控制消息：
+  - 房主本地激活新重生点 → 广播给所有客人；客人本地激活 → 发送给房主 → 房主调用 `OnRemoteCheckpointActivated` 重置自身并转发给其他客人；
+  - 收到远端激活事件：`DeathCount = 0`，若本机正等待复活（模式2倒计时/模式1观战）立即重开。
+  - 补丁总数 17（5 必需 + 12 可选）；日志关键字 `[Rules] 死亡模式…`、`[Rules] 本地/远端激活新重生点…`、`[Rules] 死亡惩罚倒计时结束，开始复活`。
+- 说明：由于客人本地世界与房主世界目前仍各自独立，模式1 的“下一个重生点”以任意玩家首次激活的新重生点事件为准，复活位置为本地存档最近激活的重生点（后续世界实体/存档统一后可进一步对齐）。
+- 单测新增 `RespawnActivatedMsg_Codec_And_Session_Routing`（编解码 + 客人→房主/房主→客人路由与身份覆盖），**101 通过 / 0 失败**；协议版本升至 **v8**（两端必须同时更新）。
+
 ## 4. 尚未实现 / 下一步（按优先级）
 
 1. **E1/E2/E3：双人角色同场与输入接管（最大工作项）**
