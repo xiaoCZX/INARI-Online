@@ -73,6 +73,7 @@ namespace InariOnline.Mod
         private ushort _swallowedMouseButtons; // 已被联机 UI 吞掉的鼠标按键位（左/右/中）；按住期间及释放事件一并吞掉
         private ushort _lastMouseButtons;      // 从输入事件跟踪的鼠标按键位（供 DeltaStateEvent 只含变化字节时推算是否按下）
         private bool _loggedFirstMouseEvent;
+        private readonly List<Rect> _gatherHitRects = new List<Rect>(6); // 当前帧召集 HUD 可点击区域（随字号缩放），鼠标劫持命中判定用
 
         private void Start()
         {
@@ -240,6 +241,8 @@ namespace InariOnline.Mod
             if (LauncherRect.Contains(p)) return true;
             if (_promptActive) return true;
             if (_showOverlay && _diagRect.Contains(p)) return true;
+            for (int i = 0; i < _gatherHitRects.Count; i++)
+                if (_gatherHitRects[i].Contains(p)) return true;
             if (_f8Mode == 2) return false; // 留言板穿透：无边框/背景，不拦截鼠标
             if (_f8Mode == 1 && _lobbyRect.Contains(p)) return true;
             if (_f8Mode == 3 && _settingsRect.Contains(p)) return true;
@@ -309,6 +312,8 @@ namespace InariOnline.Mod
                 {
                     if (kb.f8Key.wasPressedThisFrame) CycleF8();
                     if (kb.tKey.wasPressedThisFrame) OpenChatInput();
+                    // Q 快捷键：收到召集时 Q = 同意前往；自己在 BOSS 战中时 Q = 发起召集（F8 面板/设置页/聊天输入时无效）
+                    if (kb.qKey.wasPressedThisFrame && _f8Mode != 1 && _f8Mode != 3) TryQuickGatherKey();
                 }
             }
 
@@ -753,50 +758,82 @@ namespace InariOnline.Mod
 
         // ------------------------------------------------------------------ 游戏内召集 HUD（始终可用，不需要打开大厅）
 
+        private void TryQuickGatherKey()
+        {
+            if (OnlineRuntime.PendingInvite != null && Time.unscaledTime < OnlineRuntime.PendingInviteDeadline)
+            {
+                OnlineRuntime.RespondInviteFromUi(true);
+                return;
+            }
+            if (OnlineRuntime.SelfInBossFight) OnlineRuntime.RequestGatherFromUi();
+        }
+
         private void DrawGatherHud()
         {
+            _gatherHitRects.Clear();
             if (OnlineRuntime.Role == LobbyRole.None) return;
             if (!OnlineRuntime.SelfInBossFight && !OnlineRuntime.CanGoToBoss && OnlineRuntime.PendingInvite == null &&
                 string.IsNullOrEmpty(OnlineRuntime.GatherNotice)) return;
             var t = _theme;
+            float u = U;
             float x = 18f;
             float y = 80f;
-            float w = 600f;
+            float w = Mathf.Min(600f * u, Mathf.Max(220f, Screen.width - x * 2f));
 
             var inv = OnlineRuntime.PendingInvite;
             if (inv != null && Time.unscaledTime < OnlineRuntime.PendingInviteDeadline)
             {
                 float rem = Mathf.Max(0f, OnlineRuntime.PendingInviteDeadline - Time.unscaledTime);
-                float boxH = 172f;
-                GUI.Box(new Rect(x, y, w, boxH), GUIContent.none, t.Box);
-                t.Text.DrawWrapped(x + 12f, y + 8f,
-                    $"{Gold("【召集】")}{OnlineRuntime.GetPlayerDisplayName(inv.Summoner)} 邀请你传送到对方位置（{rem:0} 秒）",
-                    FixedScale, w - 24f, PixelTheme.ColText);
-                if (Button(new Rect(x + 12f, y + boxH - 62f, 220f, 52f), "同意前往")) OnlineRuntime.RespondInviteFromUi(true);
-                if (Button(new Rect(x + 244f, y + boxH - 62f, 140f, 52f), "拒绝", true, true)) OnlineRuntime.RespondInviteFromUi(false);
-                y += boxH + 8f;
+                string prompt = $"{Gold("【召集】")}{OnlineRuntime.GetPlayerDisplayName(inv.Summoner)} 邀请你传送到对方位置（{rem:0} 秒）\n按 <color=#{Hex(PixelTheme.ColGold)}>Q</color> 快速同意";
+                float innerW = w - 24f * u;
+                float textH = t.Text.MeasureHeight(prompt, PanelScale, innerW);
+                float boxH = textH + 12f * u + BtnH + 12f * u;
+                var boxRect = new Rect(x, y, w, boxH);
+                GUI.Box(boxRect, GUIContent.none, t.Box);
+                _gatherHitRects.Add(boxRect);
+                t.Text.DrawWrapped(x + 12f * u, y + 8f * u, prompt, PanelScale, innerW, PixelTheme.ColText);
+                float by = y + boxH - BtnH - 8f * u;
+                float inner = innerW - 8f * u;
+                float okW = Mathf.Min(220f * u, inner * 0.62f);
+                float noW = Mathf.Min(140f * u, inner * 0.34f);
+                var okRect = new Rect(x + 12f * u, by, okW, BtnH);
+                var noRect = new Rect(okRect.xMax + 8f * u, by, noW, BtnH);
+                _gatherHitRects.Add(okRect);
+                _gatherHitRects.Add(noRect);
+                if (Button(okRect, "同意前往 (Q)")) OnlineRuntime.RespondInviteFromUi(true);
+                if (Button(noRect, "拒绝", true, true)) OnlineRuntime.RespondInviteFromUi(false);
+                y += boxH + 8f * u;
             }
 
             float bx = x;
+            float bw = 250f * u;
+            float gap = 12f * u;
             if (OnlineRuntime.SelfInBossFight)
             {
                 float activeRem = OnlineRuntime.ActiveGatherRemaining;
-                string label = activeRem > 0f ? $"召集进行中 {activeRem:0}s" : "召集队友";
-                if (Button(new Rect(bx, y, 250f, 54f), label, activeRem <= 0f)) OnlineRuntime.RequestGatherFromUi();
-                bx += 262f;
+                string label = activeRem > 0f ? $"召集进行中 {activeRem:0}s" : "召集队友 (Q)";
+                var r = new Rect(bx, y, bw, BtnH);
+                _gatherHitRects.Add(r);
+                if (Button(r, label, activeRem <= 0f)) OnlineRuntime.RequestGatherFromUi();
+                bx += bw + gap;
             }
             if (OnlineRuntime.CanGoToBoss)
             {
-                if (Button(new Rect(bx, y, 250f, 54f), "前往 BOSS 战")) OnlineRuntime.GoToBossFromUi();
-                bx += 262f;
+                var r = new Rect(bx, y, bw, BtnH);
+                _gatherHitRects.Add(r);
+                if (Button(r, "前往 BOSS 战")) OnlineRuntime.GoToBossFromUi();
+                bx += bw + gap;
             }
-            if (bx > x) y += 62f;
+            if (bx > x) y += BtnH + 8f * u;
 
             if (!string.IsNullOrEmpty(OnlineRuntime.GatherNotice) && Time.unscaledTime < OnlineRuntime.GatherNoticeUntil)
             {
-                float h = t.Text.MeasureHeight(OnlineRuntime.GatherNotice, FixedScale, w - 24f);
-                GUI.Box(new Rect(x, y, w, h + 16f), GUIContent.none, t.Box);
-                t.Text.DrawWrapped(x + 12f, y + 8f, OnlineRuntime.GatherNotice, FixedScale, w - 24f, PixelTheme.ColText);
+                float innerW = w - 24f * u;
+                float h = t.Text.MeasureHeight(OnlineRuntime.GatherNotice, PanelScale, innerW);
+                var nr = new Rect(x, y, w, h + 16f * u);
+                GUI.Box(nr, GUIContent.none, t.Box);
+                _gatherHitRects.Add(nr);
+                t.Text.DrawWrapped(x + 12f * u, y + 8f * u, OnlineRuntime.GatherNotice, PanelScale, innerW, PixelTheme.ColText);
             }
         }
 

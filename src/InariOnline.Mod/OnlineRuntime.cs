@@ -646,6 +646,46 @@ namespace InariOnline.Mod
             InariOnlinePlugin.Log.LogInfo($"[Cutscene] 全员共同剧情：广播剧情 {key}（触发者 P{triggerFrom}），已通知 {sent} 位客人");
         }
 
+        private static uint GuestSceneHash(byte pid)
+        {
+            var h = PlayerCloneService.Find(pid);
+            if (h != null && h.LastAvatar != null) return h.LastAvatar.SceneHash;
+            return 0u;
+        }
+
+        private static uint PlayerSceneHash(PlayerId id)
+        {
+            if (id.Value == 0)
+            {
+                try { return AvatarStateUtil.GetLocalSceneHash(Singleton<GameManager>.Instance); }
+                catch (Exception) { return 0u; }
+            }
+            return GuestSceneHash(id.Value);
+        }
+
+        /// <summary>双方是否处于同一关卡场景（场景哈希未知时放行，由落地安全性检查兜底）。</summary>
+        private static bool SameSceneForTeleport(PlayerId a, PlayerId b)
+        {
+            uint ha = PlayerSceneHash(a);
+            uint hb = PlayerSceneHash(b);
+            if (ha == 0u || hb == 0u) return true;
+            return ha == hb;
+        }
+
+        private static void NotifyGatherTeleportFailed(byte requesterPid, byte inviteId, byte reason)
+        {
+            if (requesterPid == 0) return;
+            try
+            {
+                _hostSession?.SendControl(requesterPid, new GatherResolvedMsg
+                {
+                    InviteId = inviteId, Responder = requesterPid, Accepted = true, Teleported = false,
+                    X = 0f, Y = 0f, Reason = reason
+                }.Encode());
+            }
+            catch (Exception) { }
+        }
+
         // ---- 房主：BOSS 战状态扫描 + 召集处理 ----
 
         /// <summary>
@@ -792,12 +832,24 @@ namespace InariOnline.Mod
             if (!CoopWorldQuery.GetPlayerPosition(res.TargetPlayer, out var targetPos))
             {
                 SetGatherNotice("找不到召集者的位置，传送失败");
+                NotifyGatherTeleportFailed(pid, msg.InviteId, GatherResolveReason.Failed);
+                return;
+            }
+            if (!SameSceneForTeleport(responder, res.TargetPlayer))
+            {
+                string why = "召集传送失败：双方不在同一场景（对方所在区域可能尚未在本地加载）";
+                InariOnlinePlugin.Log.LogInfo($"[Gather] {why} responder=P{pid} target=P{res.TargetPlayer.Value}");
+                if (pid == 0) SetGatherNotice(why);
+                NotifyGatherTeleportFailed(pid, msg.InviteId, GatherResolveReason.Failed);
                 return;
             }
             bool teleported = CoopWorldQuery.TeleportPlayer(responder, targetPos);
-            if (teleported && pid == 0)
+            if (!teleported)
             {
-                // 房主本地角色已被传送；客人由 GatherResolved 通知本地传送
+                string why = "召集传送失败：目的地没有可站立的地面（对方所在区域可能尚未在本地加载）";
+                if (pid == 0) SetGatherNotice(why);
+                NotifyGatherTeleportFailed(pid, msg.InviteId, GatherResolveReason.Failed);
+                return;
             }
             BroadcastGatherResolved(msg.InviteId, pid, true, teleported, targetPos.x, targetPos.y, GatherResolveReason.Accepted);
             SetGatherNotice($"{GetPlayerDisplayName(pid)} 同意召集，已传送到 {GetPlayerDisplayName(res.TargetPlayer.Value)} 的位置");
@@ -817,9 +869,25 @@ namespace InariOnline.Mod
             if (!CoopWorldQuery.GetPlayerPosition(res.TargetPlayer, out var pos))
             {
                 SetGatherNotice("找不到 BOSS 战中的队友位置");
+                NotifyGatherTeleportFailed(pid, 0, GatherResolveReason.Failed);
+                return;
+            }
+            if (!SameSceneForTeleport(player, res.TargetPlayer))
+            {
+                string why = "无法前往 BOSS 战：双方不在同一场景";
+                InariOnlinePlugin.Log.LogInfo($"[Gather] {why} requester=P{pid} target=P{res.TargetPlayer.Value}");
+                if (pid == 0) SetGatherNotice(why);
+                NotifyGatherTeleportFailed(pid, 0, GatherResolveReason.Failed);
                 return;
             }
             bool tp = CoopWorldQuery.TeleportPlayer(player, pos);
+            if (!tp)
+            {
+                string why = "无法前往 BOSS 战：目的地没有可站立的地面（对方所在区域可能尚未在本地加载）";
+                if (pid == 0) SetGatherNotice(why);
+                NotifyGatherTeleportFailed(pid, 0, GatherResolveReason.Failed);
+                return;
+            }
             if (pid == 0)
             {
                 SetGatherNotice($"已前往 BOSS 战（传送到 {GetPlayerDisplayName(res.TargetPlayer.Value)} 的位置）");
@@ -1553,10 +1621,24 @@ namespace InariOnline.Mod
                 if (PendingInvite != null && PendingInvite.InviteId == msg.InviteId) { PendingInvite = null; PendingInviteDeadline = 0f; }
                 if (msg.Reason == GatherResolveReason.Expired) { SetGatherNotice("召集已过期"); return; }
                 if (msg.Reason == GatherResolveReason.Declined) { SetGatherNotice("有队友拒绝了召集"); return; }
-                if (msg.Teleported && _clientSession != null && msg.Responder == _clientSession.LocalPlayerId)
+                bool self = _clientSession != null && msg.Responder == _clientSession.LocalPlayerId;
+                if (msg.Reason == GatherResolveReason.Failed)
                 {
-                    if (_clientGame != null) _clientGame.TeleportLocalPlayerTo(msg.X, msg.Y);
-                    SetGatherNotice(msg.Reason == GatherResolveReason.GoToBoss ? "已前往 BOSS 战" : "已传送到召集者位置");
+                    if (self) SetGatherNotice("传送失败：双方不在同一场景或目的地不可达");
+                    return;
+                }
+                if (self)
+                {
+                    if (msg.Teleported)
+                    {
+                        bool ok = _clientGame == null || _clientGame.TeleportLocalPlayerTo(msg.X, msg.Y);
+                        if (ok) SetGatherNotice(msg.Reason == GatherResolveReason.GoToBoss ? "已前往 BOSS 战" : "已传送到召集者位置");
+                        else SetGatherNotice("传送失败：目的地没有可站立的地面（对方所在区域可能尚未在本地加载）");
+                    }
+                    else if (msg.Reason == GatherResolveReason.GoToBoss || msg.Reason == GatherResolveReason.Accepted)
+                    {
+                        SetGatherNotice("传送失败：双方不在同一场景或目的地不可达");
+                    }
                 }
             };
             ResetGatherState();

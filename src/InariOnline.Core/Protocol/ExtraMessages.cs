@@ -44,6 +44,7 @@ namespace InariOnline.Core.Protocol
         public const byte Declined = 1;
         public const byte Expired = 2;
         public const byte GoToBoss = 3;
+        public const byte Failed = 4; // 传送失败（双方不在同一场景 / 目的地没有可站立地面）
     }
 
     public sealed class GatherResolvedMsg

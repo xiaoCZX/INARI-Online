@@ -300,6 +300,22 @@
   6. 日志：`[Gather] 房主汇总 BOSS 战状态：active=… hostSelf=… inFight=[…] guestsReported=[…]`（状态变化时输出）。
 - 单测仍为 **100 通过 / 0 失败**；协议保持 v6（字段复用 AvatarStateMsg.Flags 的 bit1，两端需同时更新）。
 
+## 3.29 召集修复：安全传送（不再掉入虚空）、UI 随字号缩放、Q 快捷键（2026-12-29，协议仍 v6）
+
+- **同意召集后房主掉入虚空**：
+  - 根因：客人本地世界与房主世界独立模拟，客人上报的坐标在房主本地世界里可能没有已加载的地面（跨场景/区域流式场景尚未激活/BOSS 房未在房主世界加载），`OnTeleport` 直接把人放到空中后下落。
+  - 修复：新增 `CoopWorldQuery.TeleportLocalPlayerSafe`：`OnTeleport` 后调用 `PlaceOnFloorBelow(64)` / `StickToGround` 吸附地面，并检查 `CollisionInfo.below/climbingWall/climbingCeil`；若目的地没有任何可站立地面则**回滚到原位置**并返回失败原因，绝不留在空中下落。房主本机角色与客人本机角色（`CoopClientGame.TeleportLocalPlayerTo`）都走此安全传送。
+  - 场景校验：房主在同意召集/前往 BOSS 战前比较双方场景哈希（房主本地场景 vs 客人 `AvatarStateMsg.SceneHash`），不在同一场景直接拒绝并提示，不再传送到无意义坐标。
+  - 失败反馈：`GatherResolveReason.Failed = 4`；`NotifyGatherTeleportFailed` 通知发起/响应的客人；客人端收到失败/落地失败显示“传送失败：双方不在同一场景或目的地不可达 / 目的地没有可站立的地面（对方所在区域可能尚未在本地加载）”。日志 `[Gather] 安全传送回滚…`、`[Gather] 房主角色传送失败…`、`[Gather] 召集传送失败…`。
+- **召集 UI 跟随面板字号缩放**：`DrawGatherHud` 全部改用 `U = PanelScale/2`、`BtnH`、`PanelScale` 与 `MeasureHeight/DrawWrapped`（提示框宽高/按钮宽高/文字/间距/公告框都随 1x/2x/3x 缩放）；召集按钮/前往按钮/同意/拒绝/提示框全部加入鼠标劫持命中区域 `_gatherHitRects`（点击不会触发攻击，留言板仍穿透）。
+- **Q 快捷键**：
+  - 收到召集且在 15 秒有效期内按 **Q** = 同意前往（`RespondInviteFromUi(true)`）；
+  - 自己在 BOSS 战中（`SelfInBossFight`）按 **Q** = 发起召集（`RequestGatherFromUi()`）；
+  - 快捷键提示加入按钮/提示文字（`召集队友 (Q)`、`同意前往 (Q)`、邀请框“按 Q 快速同意”）；
+  - 聊天输入（T）、密码输入弹窗、F8 面板/设置页打开时不触发 Q。
+- **打怪同步状态（明确回答）**：**尚未实现**。`CoopHostGame.CollectEntities` 目前为空（M6 未做），敌人/BOSS/机关/投射物/拾取/伤害/血量都没有同步；客人端只是本地单机世界 + 自己角色权威姿态上报/房主端显示代理，客人打怪只作用于客人本地世界，不会同步到房主世界，反之亦然。这是下一个大项（需要实体 ID 对齐、生成/销毁、血量/韧性/状态、伤害归属与房主权威结算）。
+- 单测仍为 **100 通过 / 0 失败**；协议保持 v6（使用既有 `GatherResolvedMsg.Reason` 新增值 4，两端需同时更新）。
+
 ## 4. 尚未实现 / 下一步（按优先级）
 
 1. **E1/E2/E3：双人角色同场与输入接管（最大工作项）**

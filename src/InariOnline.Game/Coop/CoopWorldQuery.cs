@@ -114,7 +114,58 @@ namespace InariOnline.Game.Coop
             }
         }
 
-        /// <summary>把房主世界中的某个玩家（0=房主本人，1..3=客人克隆体）传送到指定位置。</summary>
+        /// <summary>
+        /// 安全传送本地主角到目标坐标：OnTeleport → 吸附到脚下地面/墙面；若目标位置在本地世界里是虚空
+        /// （例如对方所在 BOSS 房/区域在本地尚未加载）找不到任何可站立地面，则回滚到原位置并返回 false，避免掉入虚空。
+        /// </summary>
+        public static bool TeleportLocalPlayerSafe(PlayerStateMachine machine, Vector3 targetPosition, out string reason)
+        {
+            reason = null;
+            if (machine == null) { reason = "玩家不存在"; return false; }
+            Vector3 prev = machine.transform.position;
+            try
+            {
+                targetPosition.z = prev.z;
+                machine.OnTeleport(targetPosition, false);
+                var col = machine.Collision2D;
+                if (col == null) return true;
+                try
+                {
+                    if (col.IsClimb()) col.StickToGround(10f);
+                    else col.PlaceOnFloorBelow(64f);
+                }
+                catch (Exception) { }
+                bool safe = false;
+                try
+                {
+                    var ci = col.CollisionInfo;
+                    safe = ci.below || ci.climbingWall || ci.climbingCeil || col.IsClimb();
+                }
+                catch (Exception) { safe = true; }
+                if (!safe)
+                {
+                    try
+                    {
+                        machine.OnTeleport(prev, false);
+                        if (col.IsClimb()) col.StickToGround(10f); else col.PlaceOnFloorBelow(64f);
+                    }
+                    catch (Exception) { }
+                    reason = "目的地没有可站立的地面（对方所在区域可能尚未在本地加载）";
+                    CoopLog.W($"[Gather] 安全传送回滚：({targetPosition.x:0.0},{targetPosition.y:0.0}) 无地面，保持在 ({prev.x:0.0},{prev.y:0.0})");
+                    return false;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                reason = ex.Message;
+                try { machine.OnTeleport(prev, false); } catch (Exception) { }
+                CoopLog.W("[Gather] 安全传送异常：" + ex.Message);
+                return false;
+            }
+        }
+
+        /// <summary>把房主世界中的某个玩家（0=房主本人，1..3=客人克隆体/显示代理）传送到指定位置。</summary>
         public static bool TeleportPlayer(PlayerId id, Vector3 targetPosition)
         {
             try
@@ -123,9 +174,11 @@ namespace InariOnline.Game.Coop
                 {
                     var gm = Singleton<GameManager>.Instance;
                     if (gm == null || gm.PlayerStateMachine == null) return false;
-                    var cur = gm.PlayerStateMachine.transform.position;
-                    targetPosition.z = cur.z;
-                    gm.PlayerStateMachine.OnTeleport(targetPosition, false);
+                    if (!TeleportLocalPlayerSafe(gm.PlayerStateMachine, targetPosition, out var why))
+                    {
+                        CoopLog.W("[Gather] 房主角色传送失败：" + why);
+                        return false;
+                    }
                     CoopLog.I($"[Gather] 房主角色传送到 ({targetPosition.x:0.0},{targetPosition.y:0.0})");
                     return true;
                 }

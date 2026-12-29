@@ -950,8 +950,12 @@ namespace InariOnline.Game.Coop
                 var gm = Singleton<GameManager>.Instance;
                 if (gm == null || gm.PlayerStateMachine == null) return false;
                 var cur = gm.PlayerStateMachine.transform.position;
+                if (!CoopWorldQuery.TeleportLocalPlayerSafe(gm.PlayerStateMachine, new Vector3(x, y, cur.z), out var why))
+                {
+                    CoopLog.W("[Gather] 客人本地角色传送失败：" + why);
+                    return false;
+                }
                 _nextTeleportAllowed = Time.unscaledTime + 1.5f; // 避免随后的快照对齐立刻再次传送
-                gm.PlayerStateMachine.OnTeleport(new Vector3(x, y, cur.z), false);
                 _teleportCount++;
                 CoopLog.I($"[Gather] 客人本地角色传送到 ({x:0.0},{y:0.0})");
                 return true;
