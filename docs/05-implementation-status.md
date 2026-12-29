@@ -579,3 +579,16 @@ Start-Process "D:\project\INARI-Online\.tools\game-run\Inari.exe" -WorkingDirect
 - 根因（`LogOutput (15).log`）：`[Lobby] 发现不兼容公开大厅 … proto=14(本地 14) mode=coop tag=242d918f09f6c2ed(本地 242d918f09f6c2ed) owner=0 io_host=76561199688824111 原因：房主已离开（owner≠io_host）`。Steam 在“大厅搜索结果（本地玩家尚未加入该大厅）”上调用 `ISteamMatchmaking::GetLobbyOwner` 经常返回 0，`ReadSummary` 把 `owner(0) != host` 误判成僵尸大厅，导致同版本公开房显示“房主已离开/不可加入”。
 - 修复：`ReadSummary` 中 `owner == 0` 时回退为 `io_host`，不再当作僵尸大厅；`OnLobbyEnter` 加入成功后的 owner 校验同样在 `ownerStr == "0"` 时以 `io_host` 为准，避免误拒。
 - 单测 115 通过 / 0 失败。
+
+## 3.49 修复客人开篇 CG 被跳过（原地落体）+ 房主关闭房间/关闭游戏后客人不退出存档（2026-12-29，协议仍 v14）
+
+- **客人端开篇 CG 不播、原地落体**：
+  - 根因：`BuildStorySync` 在房主 `OutGameData.SpawnPoint` 为零（新存档还没存过重生点）时用“房主当前角色坐标”兜底为非零坐标发给客人；客人拿到非零 SpawnPoint 后，原游戏 `TimelineModulePlayer.SkipsAutoPlayForSavedSpawn` 规则（`InGameCutSceneMode` + `StartPoint!=null` + `SpawnPoint!=Vector3.zero`）判定“已存档重生点”，于是跳过开场 CG 自动播放，客人以非剧情状态进入场景并原地下落。
+  - 修复：`BuildStorySync` 只发送房主真实保存的 `OutGameData.SpawnPoint`（新存档未保存时保持 0,0,0），客人进门后可正常自动触发开场 CG；房主已播过时仍由 `PlayedKeys` 跳过（保持“跳过房主已过剧情”规则）。
+  - 增加客人端“待补播剧情”机制：收到 `CutsceneSync`（全员共同剧情）时若客人尚在加载场景找不到对应 Timeline，记录 key 并在场景就绪后重试 `PlayRemote`（20 秒超时），防止错过房主开篇 CG 的同步触发。
+- **房主关闭房间 / 关闭游戏后客人不退出存档回主菜单**：
+  - 根因 1：房主“关闭房间”（`LeaveFromUi`）直接 `Leave`+释放隧道，从未发送 `SessionEnd`；客人只看到传输层 `TransportClosed`，被当作“临时断线”进入自动重连并一直停留在旧存档。
+  - 修复：`LeaveFromUi` 在房主端先 `HostNotifyClose` → `HostSession.EndSession("房主关闭了房间")` 并尝试泵出，再关闭大厅/隧道；`Shutdown`（插件销毁/正常退出游戏）同样广播 `SessionEnd("房主关闭了游戏")`。
+  - 根因 2：传输层断开被统一视为临时断线，重连 6 次失败后也只是提示，不退出存档；且客人离开房间（`LeaveFromUi`）不调用退出存档逻辑。
+  - 修复：`LeaveFromUi` 在客人端先 `ExitSaveToMainMenu`；重连次数耗尽时判定房主已离开，退出存档并 1 秒后离开房间；房主成员检测新增 `SteamLobbyService.IsHostInLobby()`，客人每 2 秒同时检查“房主仍在成员列表且仍是 owner”，连续 2 次不满足即退出存档并结束会话（覆盖房主强杀/直接关闭进程场景）。
+- 单测 115 通过 / 0 失败。

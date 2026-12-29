@@ -206,8 +206,9 @@ namespace InariOnline.Game.Coop
                 var og = gm.DataManager.OutGameData;
                 if (og != null)
                 {
+                    // 只同步房主真实保存的重生点；新存档尚未保存重生点时保持 (0,0,0)，避免客人因 SpawnPoint 非零被原游戏的
+                    // SkipsAutoPlayForSavedSpawn 规则跳过开场 InGameCutSceneMode 剧情（客人会原地落体、看不到开篇 CG）。
                     Vector3 spawn = og.SpawnPoint;
-                    if (spawn == Vector3.zero && gm.PlayerStateMachine != null) spawn = gm.PlayerStateMachine.transform.position;
                     msg.SpawnX = spawn.x; msg.SpawnY = spawn.y; msg.SpawnZ = spawn.z;
                     msg.Scene = AvatarStateUtil.GetCurrentSceneName(gm);
                     if (string.IsNullOrEmpty(msg.Scene)) msg.Scene = og.CurrentSceneName ?? string.Empty;

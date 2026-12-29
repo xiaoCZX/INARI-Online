@@ -676,6 +676,23 @@ namespace InariOnline.Steam
             return list;
         }
 
+        /// <summary>当前大厅成员列表里是否仍有主机（主机退出/关闭房间后很快消失，用于客人判定房主已离开）。</summary>
+        public bool IsHostInLobby()
+        {
+            if (CurrentLobbyId == 0) return false;
+            try
+            {
+                var lobby = new CSteamID(CurrentLobbyId);
+                int n = SteamMatchmaking.GetNumLobbyMembers(lobby);
+                for (int i = 0; i < n; i++)
+                {
+                    if (SteamMatchmaking.GetLobbyMemberByIndex(lobby, i).m_SteamID == HostSteamId) return true;
+                }
+                return false;
+            }
+            catch (Exception) { return true; }
+        }
+
         public bool IsHostStillOwner()
         {
             if (CurrentLobbyId == 0) return false;
