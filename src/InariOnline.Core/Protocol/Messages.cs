@@ -77,7 +77,8 @@ namespace InariOnline.Core.Protocol
         Snapshots = 2,
         Input = 3,
         Baseline = 4,
-        Avatar = 5
+        Avatar = 5,
+        Voice = 6
     }
 
     public enum PacketDelivery : byte

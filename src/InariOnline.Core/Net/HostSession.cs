@@ -91,6 +91,9 @@ namespace InariOnline.Core.Net
         public event Action<byte, RespawnActivatedMsg> RespawnPointActivatedReceived;
         public event Action<byte> CatchUpRequested;
         public event Action<byte, CombatAttackMsg> CombatAttackReceived;
+        /// <summary>房主端：收到某客人发来的语音包（尚未校验/重写 sender；由 VoiceRouter 处理）。</summary>
+        public event Action<byte, byte[]> VoicePacketReceived;
+        public long VoicePacketsSent { get; private set; }
 
         public HostSession(IPacketTransport transport, IHostGame game, HostOptions options)
         {
@@ -150,6 +153,9 @@ namespace InariOnline.Core.Net
                     break;
                 case PacketChannel.Avatar:
                     HandleAvatar(peerId, id, ref r);
+                    break;
+                case PacketChannel.Voice:
+                    HandleVoice(peerId, payload);
                     break;
                 default:
                     UnknownPackets++;
@@ -262,6 +268,14 @@ namespace InariOnline.Core.Net
             if (!_peers.TryGetValue(peerId, out var peer) || !peer.Joined) return;
             if (msg.PlayerId != peerId) msg.PlayerId = peerId; // 身份以隧道分配为准，防止伪造
             AvatarStateReceived?.Invoke(peerId, msg);
+        }
+
+        private void HandleVoice(byte peerId, byte[] payload)
+        {
+            if (payload == null || payload.Length < VoiceConstants.HeaderBytes || payload.Length > VoiceConstants.MaxPacketBytes) { InvalidPackets++; return; }
+            if (State != SessionState.InGame && State != SessionState.Loading) return;
+            if (!_peers.TryGetValue(peerId, out var peer) || !peer.Joined) return;
+            VoicePacketReceived?.Invoke(peerId, payload);
         }
 
         private void HandleInput(byte peerId, MsgId id, ref PacketReader r)
@@ -438,6 +452,25 @@ namespace InariOnline.Core.Net
         public void BroadcastDespawn(EntityDespawnMsg msg)
         {
             if (msg != null) Broadcast(PacketChannel.Events, PacketDelivery.ReliableOrdered, msg.Encode());
+        }
+
+        /// <summary>语音转发：向除 skipPlayerId 外的所有已连接且已加入客人发送语音包（不可靠保序，队列满即丢弃）。</summary>
+        public void BroadcastVoiceExcept(byte skipPlayerId, byte[] data, int offset, int length)
+        {
+            if (State == SessionState.Closed || data == null || offset < 0 || length < VoiceConstants.HeaderBytes ||
+                length > VoiceConstants.MaxPacketBytes || offset + length > data.Length) return;
+            var copy = new byte[length];
+            Buffer.BlockCopy(data, offset, copy, 0, length);
+            foreach (var p in _peers.Values)
+            {
+                if (!p.Joined || !p.Connected || p.PlayerId == skipPlayerId) continue;
+                try
+                {
+                    _transport.Send(p.PlayerId, PacketChannel.Voice, PacketDelivery.UnreliableSequenced, copy);
+                    VoicePacketsSent++;
+                }
+                catch (Exception) { /* 实时语音发送失败直接丢弃 */ }
+            }
         }
 
         public void Kick(byte playerId, string reason = "kicked")

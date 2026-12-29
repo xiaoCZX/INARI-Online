@@ -1276,12 +1276,13 @@ namespace InariOnline.Mod
             Label(0f, ref y, W, Teal("设置"), PanelScale, null, 8f);
 
             float tabGap = 8f * U;
-            float tabW = (W - tabGap * 3f) / 4f;
+            float tabW = (W - tabGap * 4f) / 5f;
             // 注意：不要用 _settingsTab==n 作为 Button 的 enabled 参数（那样未选中的分页会被禁用、点不了）；选中分页用 ◆ 标记
             if (Button(new Rect(0f, y, tabW, BtnH), _settingsTab == 0 ? "◆ 界面/剧情" : "界面/剧情")) _settingsTab = 0;
             if (Button(new Rect(tabW + tabGap, y, tabW, BtnH), _settingsTab == 1 ? "◆ 死亡/追赶" : "死亡/追赶")) _settingsTab = 1;
             if (Button(new Rect((tabW + tabGap) * 2f, y, tabW, BtnH), _settingsTab == 2 ? "◆ 联机平衡" : "联机平衡")) _settingsTab = 2;
             if (Button(new Rect((tabW + tabGap) * 3f, y, tabW, BtnH), _settingsTab == 3 ? "◆ 房间" : "房间")) _settingsTab = 3;
+            if (Button(new Rect((tabW + tabGap) * 4f, y, tabW, BtnH), _settingsTab == 4 ? "◆ 语音" : "语音")) _settingsTab = 4;
             y += RowStep;
             float step = RowStep;
 
@@ -1410,7 +1411,7 @@ namespace InariOnline.Mod
                 }
                 Label(0f, ref y, W, Muted("当前效果：" + cfg.BuildBalanceOptions().Describe(cfg.MaxPlayers.Value)), PanelScale, null, 6f);
             }
-            else
+            else if (_settingsTab == 3)
             {
                 if (OnlineRuntime.Role == LobbyRole.Host && OnlineRuntime.Lobby != null)
                 {
@@ -1438,6 +1439,30 @@ namespace InariOnline.Mod
                         OpenPrompt("设置房间密码（留空则取消加密）", true, pwd => OnlineRuntime.SetRoomPasswordFromUi(pwd));
                     Label(0f, ref y, W, Muted("以上设置在你下次“创建房间”时生效。"), PanelScale, null, 6f);
                 }
+            }
+            else
+            {
+                if (ChoiceRow(0f, ref y, W, $"语音（Steam Voice）：{(cfg.VoiceEnabled.Value ? "开（按住说话）" : "关")} 点击切换", step))
+                {
+                    cfg.VoiceEnabled.Value = !cfg.VoiceEnabled.Value;
+                    SaveSettings();
+                }
+                if (ChoiceRow(0f, ref y, W, $"按键说话：当前 {cfg.VoicePushToTalkKey.Value}（点击切换 V→B→N→G）", step))
+                {
+                    string cur = (cfg.VoicePushToTalkKey.Value ?? "V").ToUpperInvariant();
+                    string next = cur == "V" ? "B" : cur == "B" ? "N" : cur == "N" ? "G" : "V";
+                    cfg.VoicePushToTalkKey.Value = next;
+                    SaveSettings();
+                }
+                StepperRow(0f, ref y, W, step, "语音音量", $"{Mathf.RoundToInt(cfg.VoiceVolume.Value * 100f)}%",
+                    () => { cfg.VoiceVolume.Value = Mathf.Clamp01(cfg.VoiceVolume.Value - 0.1f); SaveSettings(); },
+                    () => { cfg.VoiceVolume.Value = Mathf.Clamp01(cfg.VoiceVolume.Value + 0.1f); SaveSettings(); });
+                StepperRow(0f, ref y, W, step, "抖动缓冲", $"{cfg.VoiceJitterMs.Value}ms",
+                    () => { cfg.VoiceJitterMs.Value = Mathf.Clamp(cfg.VoiceJitterMs.Value - 10, 40, 150); SaveSettings(); },
+                    () => { cfg.VoiceJitterMs.Value = Mathf.Clamp(cfg.VoiceJitterMs.Value + 10, 40, 150); SaveSettings(); });
+                string speaking = VoiceEngine.IsRecording ? Success("说话中") : (VoiceEngine.IsAnyRemoteSpeaking() ? Teal("队友说话中") : Muted("安静"));
+                Label(0f, ref y, W, $"状态：{VoiceEngine.Status} · 本机 {speaking} · 远端 {VoiceEngine.ActivePlaybacks} 人 · 已发 {VoiceEngine.PacketsSent} 包 / 收 {VoiceEngine.PacketsReceived} 包 / 解码 {VoiceEngine.FramesDecoded} 帧", PanelScale, null, 6f);
+                Label(0f, ref y, W, Muted("说明：语音使用系统默认麦克风（Steam Voice 采集/压缩），仅在联机进入游戏后且开启语音时才占用麦克风；同一联机隧道独立语音通道不可靠传输，房主负责转发。默认关闭。"), PanelScale, null, 6f);
             }
 
             Label(0f, ref y, W, Muted("提示：字号、剧情开关为个人设置；其余为房间规则，以房主设置为准。"), PanelScale, null, 6f);

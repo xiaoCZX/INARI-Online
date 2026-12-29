@@ -14,7 +14,8 @@ namespace InariOnline.Transport
         Snapshots = 2,
         Input = 3,
         Baseline = 4,
-        Avatar = 5
+        Avatar = 5,
+        Voice = 6
     }
 
     public enum TransportDelivery : byte
@@ -55,7 +56,7 @@ namespace InariOnline.Transport
     public sealed class LiteNetTransport : INetEventListener, ITransport
     {
         public const int Mtu = 1024;
-        public const byte ChannelCount = 6; // Control/Events/Snapshots/Input/Baseline/Avatar
+        public const byte ChannelCount = 7; // Control/Events/Snapshots/Input/Baseline/Avatar/Voice
 
         private NetManager _net;
         private IPeerTokenSource _tokens;

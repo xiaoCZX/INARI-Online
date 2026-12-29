@@ -198,6 +198,11 @@ namespace InariOnline.Mod
         private static readonly float[] _bubbleUntil = new float[4];
         public static byte LocalPlayerIdValue => Role == LobbyRole.Host ? (byte)0 : (_clientSession != null ? _clientSession.LocalPlayerId : (byte)255);
 
+        /// <summary>语音是否允许收发：联机会话进行中（InGame/Loading）。大厅/单机/关闭时不触碰麦克风。</summary>
+        public static bool VoiceAllowed =>
+            Role == LobbyRole.Host ? (_hostSession != null && (_hostSession.State == SessionState.InGame || _hostSession.State == SessionState.Loading)) :
+            Role == LobbyRole.Guest ? (_clientSession != null && (_clientSession.State == SessionState.InGame || _clientSession.State == SessionState.Loading)) : false;
+
         public static bool RoomCoopCutscene => Role == LobbyRole.Host
             ? InariOnlinePlugin.Cfg.CoopCutsceneAllPlayers.Value
             : (_clientSession != null && _clientSession.Rules != null && _clientSession.Rules.CoopCutsceneAllPlayers);
@@ -1404,6 +1409,7 @@ namespace InariOnline.Mod
             SteamGateway.Pump();
             CoopRemotePlayerView.Tick(); // 客人端房主镜像位置插值（每帧平滑）
             RespawnRuleRuntime.Tick(Time.unscaledTime); // 死亡惩罚倒计时
+            try { VoiceEngine.Tick(); } catch (Exception) { } // M8 语音采集/转发/解码播放
             if (Role == LobbyRole.Guest && CoopRuntime.InSession)
             {
                 try
@@ -1865,6 +1871,11 @@ namespace InariOnline.Mod
             };
             _hostSession.CatchUpRequested += pid => HostHandleCatchUpRequest(pid);
             _hostSession.CombatAttackReceived += (pid, msg) => InariOnline.Game.Coop.CombatSyncRuntime.ApplyGuestAttack(pid, msg);
+            _hostSession.VoicePacketReceived += (pid, data) => VoiceEngine.OnHostVoiceFromGuest(pid, data);
+            VoiceEngine.SetHooks(null, (skip, data, len) =>
+            {
+                try { _hostSession?.BroadcastVoiceExcept(skip, data, 0, len); } catch (Exception) { }
+            });
             InariOnline.Game.Coop.CombatSyncRuntime.OnHostSendHurt = (pid, hurt) =>
             {
                 try { _hostSession?.SendControl(pid, hurt.Encode()); }
@@ -2071,6 +2082,11 @@ namespace InariOnline.Mod
                 try { _clientSession?.SendControl(msg.Encode()); } catch (Exception) { }
             };
             _clientSession.PlayerHurtReceived += msg => InariOnline.Game.Coop.CombatSyncRuntime.ApplyGuestHurt(msg);
+            _clientSession.VoiceReceived += data => VoiceEngine.OnClientVoice(data);
+            VoiceEngine.SetHooks((data, len) =>
+            {
+                try { _clientSession?.SendVoice(data); } catch (Exception) { }
+            }, null);
             InariOnline.Game.Coop.CombatSyncRuntime.ResetGuestSeq();
             _clientSession.RulesUpdated += rules =>
             {
@@ -2249,6 +2265,8 @@ namespace InariOnline.Mod
         private static void DisposeHostTunnel()
         {
             ResetGatherState();
+            VoiceEngine.ClearHooks();
+            VoiceEngine.Reset();
             InariOnline.Game.Coop.CombatSyncRuntime.OnHostSendHurt = null;
             CutsceneSync.LocalCutscenePlayed = null;
             try { _hostSession?.Dispose(); } catch { }
@@ -2267,6 +2285,8 @@ namespace InariOnline.Mod
         private static void DisposeClientTunnel()
         {
             ResetGatherState();
+            VoiceEngine.ClearHooks();
+            VoiceEngine.Reset();
             InariOnline.Game.Coop.CombatSyncRuntime.OnGuestAttack = null;
             CutsceneSync.LocalCutscenePlayed = null;
             try { _clientSession?.Dispose(); } catch { }

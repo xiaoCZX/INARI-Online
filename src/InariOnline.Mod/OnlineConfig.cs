@@ -47,6 +47,11 @@ namespace InariOnline.Mod
         public ConfigEntry<int> ForceTeleportGapThreshold { get; }
         public ConfigEntry<float> ForceTeleportCountdownSeconds { get; }
 
+        public ConfigEntry<bool> VoiceEnabled { get; }
+        public ConfigEntry<float> VoiceVolume { get; }
+        public ConfigEntry<string> VoicePushToTalkKey { get; }
+        public ConfigEntry<int> VoiceJitterMs { get; }
+
         public OnlineConfig(ConfigFile cfg)
         {
             _file = cfg;
@@ -86,6 +91,11 @@ namespace InariOnline.Mod
             ForceTeleportEnabled = cfg.Bind("Rules.CatchUp.ForceTeleport", "Enabled", false, "可选加功能2：落后超过 N 个重生点时强制传送（带倒计时提示）。默认关闭。");
             ForceTeleportGapThreshold = cfg.Bind("Rules.CatchUp.ForceTeleport", "GapThreshold", 3, "相差“超过”多少个重生点时启动强制传送倒计时（严格大于该值）。");
             ForceTeleportCountdownSeconds = cfg.Bind("Rules.CatchUp.ForceTeleport", "CountdownSeconds", 10f, "强制传送倒计时（秒）。");
+
+            VoiceEnabled = cfg.Bind("Voice", "Enabled", false, "M8 语音开关（默认关闭）：开启后按住按键说话，通过联机隧道语音通道传给队友（Steam Voice 采集/解码，使用系统默认麦克风）。");
+            VoiceVolume = cfg.Bind(new ConfigDefinition("Voice", "Volume"), 1f, new ConfigDescription("远端语音播放音量（0–1）。", new AcceptableValueRange<float>(0f, 1f)));
+            VoicePushToTalkKey = cfg.Bind("Voice", "PushToTalkKey", "V", "按住说话按键（Unity InputSystem Key 名称，例如 V / B / N / G）。");
+            VoiceJitterMs = cfg.Bind(new ConfigDefinition("Voice", "JitterTargetMs"), 80, new ConfigDescription("语音抖动缓冲目标深度（毫秒，40–150）。", new AcceptableValueRange<int>(40, 150)));
         }
 
         public void Save() { try { _file.Save(); } catch { } }

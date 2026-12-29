@@ -88,6 +88,8 @@ namespace InariOnline.Core.Net
         public event Action<CatchUpTeleportMsg> CatchUpTeleportReceived;
         public event Action<SessionRules> RulesUpdated;
         public event Action<PlayerHurtMsg> PlayerHurtReceived;
+        public event Action<byte[]> VoiceReceived;
+        public long VoicePacketsSent { get; private set; }
 
         public ClientSession(IPacketTransport transport, IClientGame game, ClientOptions options)
         {
@@ -150,6 +152,15 @@ namespace InariOnline.Core.Net
             if (data != null && State != SessionState.Closed) _transport.Send(HostPeerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, data);
         }
 
+        /// <summary>发送一条语音包（不可靠保序独立通道；仅在 InGame/Loading 时发送）。</summary>
+        public void SendVoice(byte[] data)
+        {
+            if (data == null || data.Length < VoiceConstants.HeaderBytes || data.Length > VoiceConstants.MaxPacketBytes) return;
+            if (State != SessionState.InGame && State != SessionState.Loading) return;
+            _transport.Send(HostPeerId, PacketChannel.Voice, PacketDelivery.UnreliableSequenced, data);
+            VoicePacketsSent++;
+        }
+
         public void SetReady(bool ready)
         {
             if (State != SessionState.Lobby) return;
@@ -175,10 +186,20 @@ namespace InariOnline.Core.Net
                 case PacketChannel.Baseline:
                     HandleBaseline(id, ref r);
                     break;
+                case PacketChannel.Voice:
+                    HandleVoice(payload);
+                    break;
                 default:
                     UnknownPackets++;
                     break;
             }
+        }
+
+        private void HandleVoice(byte[] payload)
+        {
+            if (payload == null || payload.Length < VoiceConstants.HeaderBytes || payload.Length > VoiceConstants.MaxPacketBytes) { InvalidPackets++; return; }
+            if (State != SessionState.InGame && State != SessionState.Loading) return;
+            VoiceReceived?.Invoke(payload);
         }
 
         private void HandleControl(MsgId id, ref PacketReader r)

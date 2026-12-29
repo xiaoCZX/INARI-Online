@@ -496,3 +496,24 @@ Start-Process "D:\project\INARI-Online\.tools\game-run\Inari.exe" -WorkingDirect
 - 日志：`[Combat] 客人 P1 攻击（…）结算到 …`、`[Combat] 客人 P1 攻击（…，形状 N）未命中任何存活敌人/BOSS`。
 - 协议升至 **v13**（两端必须同时更新）；单测 105 通过 / 0 失败（CombatAttack 编解码覆盖 Shape/P1..P8 及截断）。
 - 限制：怪物 AI 索敌仍以房主主角为目标（客人需进入敌人攻击框才会受击）；苦无飞行命中/爆炸特殊机制未逐帧同步，普通苦无投掷仍为近似范围；客人本地傀儡暂无攻击动画状态同步。
+
+## 3.42 M8 语音社交第一阶段：Steam Voice 采集/分片/房主转发/重组抖动缓冲/解码播放（2026-12-29，协议 v14）
+
+- 新增语音协议（`InariOnline.Core/Protocol/VoiceProtocol.cs`）：
+  - `VoicePacket`（version=1, kind 0/1, flags bit0 起始/bit1 结束/bit2 静音, sender, frameId, seq, fragIndex, fragCount, payloadLen≤900；包总长 ≤920 字节）；压缩块 >900B 时 `VoiceCodec.Fragment` 分片（≤32 片），接收端 100ms 内收齐否则整帧丢弃。
+  - `VoiceRouter`（房主端）：校验包格式、按连接身份令牌桶限速（约 120 包/秒/人，超限丢弃不踢人）、**强制把 sender 重写为隧道分配的 peerId**（不信任客人包内 sender）。
+  - `VoiceReceiver`（每个远端说话者独立）：分片重组 + 按 seq 排序抖动缓冲（默认目标提前量 80ms、40–150ms 可配、20ms 节拍输出）、去重/迟到丢弃，丢帧缺口等待 80ms 后跳到下一帧继续播放。
+- 传输通道：新增 `PacketChannel.Voice=6` / `TransportChannel.Voice=6`（LiteNetLib 不可靠保序独立通道，ChannelCount 7），与快照/输入/控制/姿态流互不阻塞（注：与 SOP 原定的 SNS 泳道 1 不同，为降低改动风险先复用现有隧道独立通道，后续可迁移到 SNS 泳道 1）。
+- 会话层：
+  - `ClientSession.SendVoice`（仅 InGame/Loading 发送，超长/过小包拒绝）与 `VoiceReceived` 事件；
+  - `HostSession.VoicePacketReceived` 事件（校验来源 peer 已加入、状态 InGame/Loading、包长范围）与 `BroadcastVoiceExcept(skipPid, data, offset, len)`（转发给除发送者外的所有已连接客人；队列满即丢弃）。
+- Mod 端 `VoiceEngine`（懒初始化，单机/关闭/标题时完全不触碰麦克风）：
+  - 采集：`SteamUser.StartVoiceRecording` / `GetAvailableVoice` / `GetVoice`（压缩数据），按住可配置按键（默认 V，可在设置→语音中循环切换 V/B/N/G）说话；松开后继续轮询尾音并发结束标记空包；按帧分片发送。
+  - 房主：收到客人语音 → `VoiceRouter` 校验/限速/重写 → 转发给其他客人 → 本地交给接收管线播放；房主自己的语音直接广播所有客人（sender=0）。
+  - 客人：收到语音包校验后丢弃自己 sender 的包，其余交给对应 `VoiceReceiver`。
+  - 解码播放：主线程 `SteamUser.DecompressVoice`（采样率取 `GetVoiceOptimalSampleRate`，回退 48000）输出 s16 单声道 PCM；每个远端说话者一个 `VoicePlayback`（`AudioSource` 循环静音 + `OnAudioFilterRead` 环形缓冲 + 线性重采样到设备输出采样率；缓冲欠载补零淡出，避免爆音）。
+- 配置（`inari.online.cfg [Voice]`）：`Enabled`（默认 **false**）、`Volume`（0–1）、`PushToTalkKey`（默认 V）、`JitterTargetMs`（40–150，默认 80）。
+- 设置界面新增第 5 个页签“语音”：语音总开关、按键说话切换、音量、抖动缓冲、实时状态（本机说话中/队友说话中/远端播放人数/发送接收包数/解码帧数）与使用说明。
+- 单测 111 通过 / 0 失败（新增 VoiceTests：包编解码与非法头拒绝、分片/重组/超时丢弃、乱序与抖动缓冲/丢帧跳过、房主 sender 强制重写与限速、会话层语音路由与超长包拒绝）。
+- 协议升至 **v14**（两端必须同时更新）。
+- 后续可继续：HUD 说话指示/队友静音与每玩家音量持久化、语音激活（VAD）、SNS 泳道 1 迁移、语音设置中英双语与正式大厅 UI 打磨。
