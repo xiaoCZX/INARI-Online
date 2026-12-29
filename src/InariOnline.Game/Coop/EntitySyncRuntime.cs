@@ -20,6 +20,12 @@ namespace InariOnline.Game.Coop
         public static int GuestEntityCount => _guestEntities.Count;
         public static long GuestSnapshotsApplied { get; private set; }
         public static Action<string> Log;
+        public static Action<EntitySpawnMsg> OnHostEntitySpawned;
+        public static Action<uint, byte> OnHostEntityDespawned;
+        public static Action<EntitySpawnMsg> OnGuestEntitySpawned;
+        public static Action<uint, byte> OnGuestEntityDespawned;
+        private static readonly Dictionary<uint, EntitySnapshot> _hostEntities = new Dictionary<uint, EntitySnapshot>();
+        private static readonly HashSet<uint> _hostSeenThisTick = new HashSet<uint>();
         private static int _lastLoggedHost = -1;
         private static int _lastLoggedGuest = -1;
         private static readonly Dictionary<uint, EntitySnapshot> _guestEntities = new Dictionary<uint, EntitySnapshot>();
@@ -31,12 +37,14 @@ namespace InariOnline.Game.Coop
             {
                 int before = dst.Count;
                 int enemies = 0, bosses = 0;
+                _hostSeenThisTick.Clear();
                 var enemyList = UnityEngine.Object.FindObjectsByType<EnemyInGameEntity>(FindObjectsSortMode.None);
                 for (int i = 0; i < enemyList.Length && dst.Count < maxEntities; i++)
                 {
                     var e = enemyList[i];
                     if (e == null || !e.gameObject.activeInHierarchy) continue;
-                    dst.Add(MakeEntity(e, e.transform.position, ArchetypeEnemy, e.Health, e.GetMaxHealth(), c: 0));
+                    var snapE = MakeEntity(e, e.transform.position, ArchetypeEnemy, e.Health, e.GetMaxHealth(), c: 0);
+                    dst.Add(snapE); TrackHostEntity(snapE);
                     enemies++;
                 }
                 var bossList = UnityEngine.Object.FindObjectsByType<BossInGameEntity>(FindObjectsSortMode.None);
@@ -44,8 +52,16 @@ namespace InariOnline.Game.Coop
                 {
                     var b = bossList[i];
                     if (b == null || !b.gameObject.activeInHierarchy) continue;
-                    dst.Add(MakeEntity(b, b.transform.position, ArchetypeBoss, b.Health, b.GetMaxHealth(), c: 1));
+                    var snapB = MakeEntity(b, b.transform.position, ArchetypeBoss, b.Health, b.GetMaxHealth(), c: 1);
+                    dst.Add(snapB); TrackHostEntity(snapB);
                     bosses++;
+                }
+                // 与上一轮采集对比：新出现/消失的实体触发 spawn/despawn 事件（由 OnlineRuntime 广播）
+                if (_hostEntities.Count > 0)
+                {
+                    List<uint> gone = null;
+                    foreach (var kv in _hostEntities) if (!_hostSeenThisTick.Contains(kv.Key)) { if (gone == null) gone = new List<uint>(); gone.Add(kv.Key); }
+                    if (gone != null) foreach (var id in gone) { _hostEntities.Remove(id); try { OnHostEntityDespawned?.Invoke(id, 1); } catch (Exception) { } }
                 }
                 HostEnemyCount = enemies; HostBossCount = bosses; HostLastCollected = dst.Count - before;
                 if (HostLastCollected != _lastLoggedHost)
@@ -55,6 +71,35 @@ namespace InariOnline.Game.Coop
                 }
             }
             catch (Exception ex) { CoopLog.W("[EntitySync] 采集异常：" + ex.Message); }
+        }
+
+        private static void TrackHostEntity(EntitySnapshot snap)
+        {
+            _hostSeenThisTick.Add(snap.EntityId);
+            if (_hostEntities.ContainsKey(snap.EntityId)) { _hostEntities[snap.EntityId] = snap; return; }
+            _hostEntities[snap.EntityId] = snap;
+            var spawn = new EntitySpawnMsg
+            {
+                EntityId = snap.EntityId, Archetype = snap.Archetype,
+                PrefabKey = snap.Archetype == ArchetypeBoss ? "enemy_boss" : "enemy",
+                OwnerPlayerId = 0, SceneId = string.Empty, SpawnTick = 0, InitialState = snap.Extra ?? Array.Empty<byte>()
+            };
+            try { OnHostEntitySpawned?.Invoke(spawn); } catch (Exception) { }
+        }
+
+        public static void OnGuestSpawn(EntitySpawnMsg msg)
+        {
+            if (msg == null) return;
+            CoopLog.I($"[EntitySync] 客人收到实体生成：#{msg.EntityId} 原型={msg.Archetype} key={msg.PrefabKey}");
+            try { OnGuestEntitySpawned?.Invoke(msg); } catch (Exception) { }
+        }
+
+        public static void OnGuestDespawn(EntityDespawnMsg msg)
+        {
+            if (msg == null) return;
+            _guestEntities.Remove(msg.EntityId);
+            CoopLog.I($"[EntitySync] 客人收到实体销毁：#{msg.EntityId} 原因={msg.Reason}");
+            try { OnGuestEntityDespawned?.Invoke(msg.EntityId, msg.Reason); } catch (Exception) { }
         }
 
         private static EntitySnapshot MakeEntity(InGameEntity entity, Vector3 pos, ushort archetype, float hp, float maxHp, byte c)
@@ -97,6 +142,8 @@ namespace InariOnline.Game.Coop
         public static void Clear()
         {
             _guestEntities.Clear();
+            _hostEntities.Clear();
+            _hostSeenThisTick.Clear();
             HostEnemyCount = HostBossCount = HostLastCollected = 0;
             _lastLoggedHost = _lastLoggedGuest = -1;
         }

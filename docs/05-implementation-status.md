@@ -394,6 +394,14 @@
 - 本阶段**只做数据采集与登记**，不改变客人本地世界敌人 AI/战斗（傀儡接管、生成/销毁事件、血量/韧性显示、伤害结算与攻击转发在下一阶段接入）。
 - 无协议布局变化（复用既有 `EntitySnapshot`/`Extra`），协议保持 v10；单测仍 **102 通过 / 0 失败**。
 
+## 3.36 M6 世界实体同步第二阶段：生成/销毁事件（EntitySpawn/EntityDespawn）（2026-12-29，协议仍 v10）
+
+- `EntitySyncRuntime` 增加房主实体表与采集对比：每次 `CollectHostEntities` 记录本帧见到的实体 ID，新出现在实体表里的敌人/BOSS 触发 `OnHostEntitySpawned`（`EntitySpawnMsg`，PrefabKey 暂为 `enemy`/`enemy_boss`，InitialState 为当前快照 Extra），上一帧存在但本帧消失的触发 `OnHostEntityDespawned`。
+- `OnlineRuntime` 启动时挂接：房主 `OnHostEntitySpawned/Despawned` → `HostSession.BroadcastSpawn/BroadcastDespawn`（可靠事件通道；`BroadcastDespawn` 对未连接玩家安全忽略）。
+- 客人 `CoopClientGame.OnEntitySpawn/OnEntityDespawn` 接入 `EntitySyncRuntime.OnGuestSpawn/Despawn`：登记/移除远端实体并输出日志（傀儡对象生成与动画接管仍待下一阶段）。
+- 日志：`[EntitySync] 客人收到实体生成：#id 原型=… key=…`、`[EntitySync] 客人收到实体销毁：#id 原因=…`。
+- 单测仍 **102 通过 / 0 失败**；协议保持 v10（复用既有 EntitySpawn/EntityDespawn 消息）。
+
 ## 4. 尚未实现 / 下一步（按优先级）
 
 1. **E1/E2/E3：双人角色同场与输入接管（最大工作项）**

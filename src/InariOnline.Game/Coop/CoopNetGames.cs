@@ -880,8 +880,8 @@ namespace InariOnline.Game.Coop
             EventsReceived++;
         }
 
-        public void OnEntitySpawn(EntitySpawnMsg msg) { }
-        public void OnEntityDespawn(EntityDespawnMsg msg) { }
+        public void OnEntitySpawn(EntitySpawnMsg msg) { EntitySyncRuntime.OnGuestSpawn(msg); }
+        public void OnEntityDespawn(EntityDespawnMsg msg) { EntitySyncRuntime.OnGuestDespawn(msg); }
         public void OnLoadingState(string sceneId, byte progress) { }
 
         public void OnBeginLoad(BeginLoadMsg msg)

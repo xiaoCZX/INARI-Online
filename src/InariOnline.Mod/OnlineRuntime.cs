@@ -1546,6 +1546,14 @@ namespace InariOnline.Mod
             {
                 SteamGateway.LogSink = msg => InariOnlinePlugin.Log.LogInfo(msg);
                 InariOnline.Game.Coop.EntitySyncRuntime.Log = msg => InariOnlinePlugin.Log.LogInfo(msg);
+                InariOnline.Game.Coop.EntitySyncRuntime.OnHostEntitySpawned = spawn =>
+                {
+                    try { _hostSession?.BroadcastSpawn(spawn); } catch (Exception) { }
+                };
+                InariOnline.Game.Coop.EntitySyncRuntime.OnHostEntityDespawned = (id, reason) =>
+                {
+                    try { _hostSession?.BroadcastDespawn(new EntityDespawnMsg { EntityId = id, Reason = reason }); } catch (Exception) { }
+                };
                 Lobby = new SteamLobbyService(state.Fingerprint.ShortTag);
                 Lobby.InviteJoinRequested += OnInviteJoinRequested;
                 Attached = true;
