@@ -238,6 +238,18 @@
 - 回归测试：`PumpTunnelTests.Packets_Flow_BothWays_OnCorrectChannels_AndChunkedReliablePayload` 增加在 `TransportChannel.Avatar` 上发送并校验房主收到的包内容；共 **100 通过 / 0 失败**。
 - 协议版本保持 **v6**（仅修复传输层通道数，协议格式未变；两端仍须同时使用新包）。
 
+## 3.24 鼠标劫持修正：IMGUI 坐标命中 + 鼠标原始按键值 + InputSystemUIInputModule（2026-12-29）
+
+- 反馈：3.22 的鼠标劫持在实机中未生效。排查发现两点薄弱处：
+  1. 命中判定用 `Mouse.current.position` 手工换算 `Screen.height - y`（Input System 左下原点 → IMGUI 左上原点），可能因坐标系/时机与实际 IMGUI 窗口矩形错位；
+  2. `PlayerInputController.HandleAttackPerformed` / `HandleThrowPerformed` 在 Input System 的 action 回调内触发，此时 `ButtonControl.wasPressedThisFrame` 依赖帧内更新计数，可能尚未为 true，导致 `LeftClickHijacked` 为 false 而不拦截。
+- 修复：
+  - `NetRunner.OnGUI` 每帧记录 `Event.current.mousePosition`（IMGUI 坐标系，与 `_lobbyRect/_settingsRect/_diagRect` 完全一致）作为权威指针位置；判定时同时检查 IMGUI 缓存坐标与 Input System 换算坐标，任一命中即劫持。
+  - 鼠标按键判定改用 `ButtonControl.ReadValue()` 原始按下值（`> 0.01`）并保留 `wasPressedThisFrame/isPressed` 兜底，在 action 回调内可靠为真。
+  - 增加可选补丁 `InputSystemUIInputModule.Process`：指针在联机面板上时跳过其点击处理（若游戏 UI 使用该模块也不会点穿）。
+  - 劫持生效时写日志 `[UI] 已劫持鼠标左键/右键：mode=… guiPos=… lobby=… settings=…`（每秒最多一条），便于确认命中区域。
+- 补丁总数 11（5 必需 + 6 可选）；单测仍 **100 通过 / 0 失败**；协议保持 v6。
+
 ## 4. 尚未实现 / 下一步（按优先级）
 
 1. **E1/E2/E3：双人角色同场与输入接管（最大工作项）**

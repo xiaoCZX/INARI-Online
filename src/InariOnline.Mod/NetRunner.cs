@@ -65,6 +65,9 @@ namespace InariOnline.Mod
         private List<OnlineRuntime.FriendEntry> _friends = new List<OnlineRuntime.FriendEntry>();
         private float _nextFriendsRefresh;
         private float _nextSearchRefresh;
+        private Vector2 _lastGuiMousePos;
+        private bool _hasGuiMousePos;
+        private float _nextHijackLogAt;
 
         private void Start()
         {
@@ -89,31 +92,66 @@ namespace InariOnline.Mod
         /// - 联机面板（F8=1）、设置页（F8=3）、诊断面板（F9）、左上“联机 F8”按钮、任意输入弹窗：劫持，避免点击穿透触发游戏攻击/投掷/底层 UI；
         /// - 留言板（F8=2，无边框/背景）：不劫持，鼠标点击直接穿透给游戏。
         /// </summary>
-        private bool IsPointerOverBlockingPanel()
+        private bool HitTestBlocking(Vector2 p)
         {
-            var mouse = Mouse.current;
-            if (mouse == null) return false;
-            Vector2 mp = mouse.position.ReadValue();
-            var p = new Vector2(mp.x, Screen.height - mp.y); // Input System 原点在左下，IMGUI 在左上
             if (LauncherRect.Contains(p)) return true;
             if (_promptActive) return true;
             if (_showOverlay && _diagRect.Contains(p)) return true;
-            if (_f8Mode == 2) return false; // 留言板穿透
+            if (_f8Mode == 2) return false; // 留言板穿透：无边框/背景，不拦截鼠标
             if (_f8Mode == 1 && _lobbyRect.Contains(p)) return true;
             if (_f8Mode == 3 && _settingsRect.Contains(p)) return true;
             return false;
         }
 
+        private bool IsPointerOverBlockingPanel()
+        {
+            // 同时使用 OnGUI 缓存的 IMGUI 坐标（与面板矩形完全同一坐标系的权威值）与 Input System 实时坐标，任一命中即劫持
+            if (_hasGuiMousePos && HitTestBlocking(_lastGuiMousePos)) return true;
+            var mouse = Mouse.current;
+            if (mouse == null) return false;
+            Vector2 mp = mouse.position.ReadValue();
+            var p = new Vector2(mp.x, Screen.height - mp.y); // Input System 原点在左下，IMGUI 在左上
+            return HitTestBlocking(p);
+        }
+
+        private void LogHijackIfNeeded(string kind)
+        {
+            if (Time.unscaledTime < _nextHijackLogAt) return;
+            _nextHijackLogAt = Time.unscaledTime + 1f;
+            InariOnlinePlugin.Log.LogInfo($"[UI] 已劫持鼠标{kind}：mode={_f8Mode} guiPos={_lastGuiMousePos.x:0},{_lastGuiMousePos.y:0} lobby={_lobbyRect} settings={_settingsRect} overlay={_showOverlay}");
+        }
+
+        private static float RawButtonValue(UnityEngine.InputSystem.Controls.ButtonControl button)
+        {
+            if (button == null) return 0f;
+            try
+            {
+                // 直接读设备当前原始状态：action started/performed 回调发生时 wasPressedThisFrame 可能尚未更新为 true，原始值已可靠反映按下
+                return button.ReadValue();
+            }
+            catch (Exception) { return 0f; }
+        }
+
         private bool IsLeftClickHijacked()
         {
             var mouse = Mouse.current;
-            return mouse != null && mouse.leftButton.wasPressedThisFrame && IsPointerOverBlockingPanel();
+            if (mouse == null) return false;
+            bool down = RawButtonValue(mouse.leftButton) > 0.01f || mouse.leftButton.wasPressedThisFrame || mouse.leftButton.isPressed;
+            if (!down) return false;
+            bool hit = IsPointerOverBlockingPanel();
+            if (hit) LogHijackIfNeeded("左键");
+            return hit;
         }
 
         private bool IsRightClickHijacked()
         {
             var mouse = Mouse.current;
-            return mouse != null && mouse.rightButton.wasPressedThisFrame && IsPointerOverBlockingPanel();
+            if (mouse == null) return false;
+            bool down = RawButtonValue(mouse.rightButton) > 0.01f || mouse.rightButton.wasPressedThisFrame || mouse.rightButton.isPressed;
+            if (!down) return false;
+            bool hit = IsPointerOverBlockingPanel();
+            if (hit) LogHijackIfNeeded("右键");
+            return hit;
         }
 
         private void Update()
@@ -153,6 +191,13 @@ namespace InariOnline.Mod
         private void OnGUI()
         {
             if (_theme == null) _theme = PixelTheme.Create();
+            // 记录 IMGUI 坐标系（左上原点，与 _lobbyRect/_settingsRect 同坐标系）下的指针位置，供鼠标劫持命中判定使用
+            try
+            {
+                var ev = Event.current;
+                if (ev != null) { _lastGuiMousePos = ev.mousePosition; _hasGuiMousePos = true; }
+            }
+            catch (Exception) { }
             DrawNameplates();
             DrawChatBoard();
             DrawLauncherButton();

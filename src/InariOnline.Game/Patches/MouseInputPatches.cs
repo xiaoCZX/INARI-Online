@@ -43,4 +43,11 @@ namespace InariOnline.Game.Patches
     {
         private static bool Prefix() => !UiInputGate.PointerOverPanel;
     }
+
+    /// <summary>若场景 UI 使用 InputSystemUIInputModule，指针在联机面板上时同样跳过其点击处理，避免点穿到游戏 UI。</summary>
+    [HarmonyPatch(typeof(UnityEngine.InputSystem.UI.InputSystemUIInputModule), "Process")]
+    internal static class Patch_InputSystemUIInputModule_ProcessHijack
+    {
+        private static bool Prefix() => !UiInputGate.PointerOverPanel;
+    }
 }

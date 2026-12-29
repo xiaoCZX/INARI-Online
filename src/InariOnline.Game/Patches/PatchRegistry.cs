@@ -62,6 +62,7 @@ namespace InariOnline.Game.Patches
             new Descriptor { Name = "InputManager mouse event hijack (optional)", PatchType = typeof(Patch_InputManager_PublishInputEventMouseHijack), Required = false },
             new Descriptor { Name = "CustomUIInputModule mouse buttons hijack (optional)", PatchType = typeof(Patch_CustomUIInputModule_MouseButtonsHijack), Required = false },
             new Descriptor { Name = "CustomUIInputModule scroll hijack (optional)", PatchType = typeof(Patch_CustomUIInputModule_ScrollHijack), Required = false },
+            new Descriptor { Name = "InputSystemUIInputModule process hijack (optional)", PatchType = typeof(Patch_InputSystemUIInputModule_ProcessHijack), Required = false },
         };
 
         public static PatchReport ApplyAll(Harmony harmony)
