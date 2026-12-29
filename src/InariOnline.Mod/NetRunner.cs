@@ -42,6 +42,11 @@ namespace InariOnline.Mod
         private bool _chatInputActive;
         private string _chatInputText = string.Empty;
         private bool _chatDisabledGameInput;
+        private bool _promptActive;
+        private string _promptTitle = string.Empty;
+        private bool _promptMasked;
+        private string _promptText = string.Empty;
+        private System.Action<string> _promptOnSubmit;
         private bool _autoHostTried;
         private bool _autoCloneTried;
         private bool _cloneExperimentActive;
@@ -58,6 +63,7 @@ namespace InariOnline.Mod
         private float _toastUntil;
         private List<OnlineRuntime.FriendEntry> _friends = new List<OnlineRuntime.FriendEntry>();
         private float _nextFriendsRefresh;
+        private float _nextSearchRefresh;
 
         private void Start()
         {
@@ -65,6 +71,9 @@ namespace InariOnline.Mod
             _f8Mode = 0;               // F8 循环：隐藏 → 房间面板 → 留言板 → 隐藏
             _theme = PixelTheme.Create();
             InariOnlinePlugin.Log.LogInfo("[UI] " + _theme.Text.Status);
+            OnlineRuntime.JoinPasswordPrompt = (lobbyId, message) =>
+                OpenPrompt(message + "\n请输入房间密码（Enter 确认，Esc 取消）", true,
+                    pwd => OnlineRuntime.JoinFromUi(lobbyId, pwd));
         }
 
         private void Update()
@@ -73,7 +82,8 @@ namespace InariOnline.Mod
             if (kb != null)
             {
                 if (kb.f9Key.wasPressedThisFrame) _showOverlay = !_showOverlay;
-                if (_chatInputActive) HandleChatInputUpdate(kb);
+                if (_promptActive) HandlePromptUpdate(kb);
+                else if (_chatInputActive) HandleChatInputUpdate(kb);
                 else
                 {
                     if (kb.f8Key.wasPressedThisFrame) CycleF8();
@@ -83,6 +93,14 @@ namespace InariOnline.Mod
 
             OnlineRuntime.Poll();
             UpdateCloneExperiment(kb);
+
+            // 联机面板打开且未在房间中：定时刷新公开房间列表（实时显示人数/密码标记）
+            if (_f8Mode == 1 && OnlineRuntime.Role == LobbyRole.None && OnlineRuntime.Attached
+                && !OnlineRuntime.Busy && Time.unscaledTime >= _nextSearchRefresh)
+            {
+                _nextSearchRefresh = Time.unscaledTime + 6f;
+                OnlineRuntime.SearchFromUi();
+            }
 
             if (InariOnlinePlugin.Cfg.AutoHostLobby.Value && !_autoHostTried && OnlineRuntime.Attached && !OnlineRuntime.Busy && OnlineRuntime.Role == LobbyRole.None)
             {
@@ -118,6 +136,7 @@ namespace InariOnline.Mod
                 _settingsRect = GUI.Window(0x494E4154, _settingsRect, DrawSettings, GUIContent.none, _theme.Window);
                 _settingsRect.height = Mathf.Clamp(_settingsContentHeight + 2f * GroupY + 6f, 120f, Mathf.Max(140f, Screen.height - _settingsRect.y - 8f));
             }
+            if (_promptActive) DrawPrompt();
         }
 
         // ------------------------------------------------------------------ 左上角半透明入口按钮
@@ -159,6 +178,9 @@ namespace InariOnline.Mod
 
         private void OnDisable()
         {
+            _promptActive = false;
+            _promptOnSubmit = null;
+            if (Keyboard.current != null) Keyboard.current.onTextInput -= OnPromptTextInput;
             if (_chatDisabledGameInput) { _chatDisabledGameInput = false; SetGameInputable(true); }
         }
 
@@ -222,6 +244,92 @@ namespace InariOnline.Mod
             CloseChatInput();
             if (!string.IsNullOrWhiteSpace(text)) OnlineRuntime.SendChatFromUi(text);
             _f8Mode = 2; // 发送后停留在留言板查看历史
+        }
+
+        // ------------------------------------------------------------------ 通用输入弹窗（设置房间密码 / 加入加密房间）
+
+        private void OpenPrompt(string title, bool masked, System.Action<string> onSubmit)
+        {
+            if (string.IsNullOrEmpty(title) && onSubmit == null) return;
+            if (_chatInputActive) CloseChatInput();
+            _promptActive = true;
+            _promptTitle = title ?? string.Empty;
+            _promptMasked = masked;
+            _promptText = string.Empty;
+            _promptOnSubmit = onSubmit;
+            if (!_chatDisabledGameInput) { _chatDisabledGameInput = true; SetGameInputable(false); }
+            if (Keyboard.current != null)
+            {
+                Keyboard.current.onTextInput -= OnPromptTextInput;
+                Keyboard.current.onTextInput += OnPromptTextInput;
+            }
+        }
+
+        private void ClosePrompt(bool restoreInput = true)
+        {
+            _promptActive = false;
+            if (Keyboard.current != null) Keyboard.current.onTextInput -= OnPromptTextInput;
+            _promptOnSubmit = null;
+            if (_chatDisabledGameInput && restoreInput) { _chatDisabledGameInput = false; SetGameInputable(true); }
+        }
+
+        private void OnPromptTextInput(char c)
+        {
+            if (!_promptActive) return;
+            if (c < 32 || c == 127) return;
+            int max = _promptMasked ? 32 : 60;
+            if (_promptText.Length >= max) return;
+            _promptText += c;
+        }
+
+        private void HandlePromptUpdate(Keyboard kb)
+        {
+            if (kb == null) return;
+            if (kb.backspaceKey.wasPressedThisFrame && _promptText.Length > 0)
+                _promptText = _promptText.Substring(0, _promptText.Length - 1);
+            if (kb.enterKey.wasPressedThisFrame || kb.numpadEnterKey.wasPressedThisFrame)
+            {
+                SubmitPrompt();
+                return;
+            }
+            if (kb.escapeKey.wasPressedThisFrame) ClosePrompt();
+        }
+
+        private void SubmitPrompt()
+        {
+            var cb = _promptOnSubmit;
+            string text = _promptText;
+            ClosePrompt();
+            if (cb == null) return;
+            try { cb(text); }
+            catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[UI] 输入弹窗回调异常：" + ex.Message); }
+        }
+
+        private void DrawPrompt()
+        {
+            var t = _theme;
+            float u = U;
+            float w = Mathf.Min(700f * u, Screen.width - 40f);
+            float innerW = w - 36f * u;
+            float titleH = t.Text.MeasureHeight(_promptTitle, PanelScale, innerW);
+            float lineH = t.Text.LineHeight(PanelScale);
+            float h = titleH + lineH + 92f * u;
+            float x = (Screen.width - w) * 0.5f;
+            float y = Mathf.Max(24f, Screen.height * 0.26f);
+            var prev = GUI.color;
+            GUI.color = new Color(0f, 0f, 0f, 0.35f);
+            GUI.DrawTexture(new Rect(0f, 0f, Screen.width, Screen.height), Texture2D.whiteTexture);
+            GUI.color = prev;
+            GUI.Box(new Rect(x, y, w, h), GUIContent.none, t.Window);
+            float cy = y + 16f * u;
+            t.Text.DrawWrapped(x + 18f * u, cy, _promptTitle, PanelScale, innerW, PixelTheme.ColGold);
+            cy += titleH + 8f * u;
+            GUI.Box(new Rect(x + 18f * u, cy, innerW, lineH + 14f * u), GUIContent.none, t.Box);
+            string shown = _promptMasked ? new string('*', _promptText.Length) : _promptText;
+            bool caret = ((int)(Time.unscaledTime * 2f) & 1) == 0;
+            t.Text.DrawSingle(x + 28f * u, cy + 7f * u, shown + (caret ? "_" : ""), PanelScale, PixelTheme.ColText, innerW - 20f * u);
+            cy += lineH + 22f * u;
+            t.Text.DrawSingle(x + 18f * u, cy, "Enter 确认 · Esc 取消 · Backspace 删除", PanelScale, PixelTheme.ColMuted, innerW);
         }
 
         private static Color PlayerColor(byte id)
@@ -590,9 +698,17 @@ namespace InariOnline.Mod
             if (role == LobbyRole.None)
             {
                 float half = (W - 12f * U) / 2f;
+                if (Button(new Rect(0f, y, half, BtnH), $"新建房间类型：{(OnlineRuntime.RoomIsPublic ? "公开" : "私密")}")) OnlineRuntime.ToggleRoomVisibilityFromUi();
+                if (Button(new Rect(half + 12f * U, y, half, BtnH), $"新建房间密码：{(OnlineRuntime.RoomPasswordSet ? "已设置（点击修改）" : "不设（点击设置）")}"))
+                    OpenPrompt("设置房间密码（留空则取消加密）\n公开/私密与密码创建后可在“设置 → 房间”中调整", true,
+                        pwd => OnlineRuntime.SetRoomPasswordFromUi(pwd));
+                y += RowStep;
                 if (Button(new Rect(0f, y, half, BtnH), "创建房间", !OnlineRuntime.Busy)) OnlineRuntime.HostFromUi();
                 if (Button(new Rect(half + 12f * U, y, half, BtnH), "搜索房间", !OnlineRuntime.Busy)) OnlineRuntime.SearchFromUi();
                 y += RowStep;
+                Label(0f, ref y, W, Muted(OnlineRuntime.RoomIsPublic
+                    ? "公开房间会出现在其他玩家的“可加入的房间”列表里并显示当前人数；加密房间加入时需要输入密码。"
+                    : "私密房间不会出现在公开列表，只能通过好友邀请或加入码加入。"), PanelScale, null, 8f);
 
                 float fieldW = W - 130f * U - 12f * U;
                 Label(0f, ref y, W, Gold("输入加入码加入好友的房间"), PanelScale, null, 4f);
@@ -622,14 +738,25 @@ namespace InariOnline.Mod
                     if (++shown > 5) break;
                     GUI.Box(new Rect(0f, y, W, BtnH + 2f), GUIContent.none, t.Box);
                     string stateText = s.State == "playing" ? "游戏中" : "等待中";
+                    string lockText = s.HasPassword ? Gold("加密") : Muted("无密码");
                     string compat = s.Compatible ? Success("可加入") : Danger("版本不同");
-                    t.Text.DrawSingle(12f * U, y + 12f * U, $"{s.HostName} · {s.Members}/{s.MaxPlayers} 人 · {stateText} · {compat}", PanelScale, PixelTheme.ColText, W - 140f * U);
-                    if (Button(new Rect(W - 116f * U, y + 6f * U, 108f * U, BtnH - 10f * U), "加入", s.Compatible && !OnlineRuntime.Busy)) OnlineRuntime.JoinFromUi(s.LobbyId);
+                    t.Text.DrawSingle(12f * U, y + 12f * U, $"{s.HostName} · {s.Members}/{s.MaxPlayers} 人 · {stateText} · {lockText} · {compat}", PanelScale, PixelTheme.ColText, W - 140f * U);
+                    if (Button(new Rect(W - 116f * U, y + 6f * U, 108f * U, BtnH - 10f * U), "加入", s.Compatible && !OnlineRuntime.Busy))
+                    {
+                        if (s.HasPassword)
+                        {
+                            ulong targetId = s.LobbyId;
+                            string hostName = s.HostName;
+                            OpenPrompt($"加入「{hostName}」的房间需要密码\n请输入房间密码（Enter 确认，Esc 取消）", true,
+                                pwd => OnlineRuntime.JoinFromUi(targetId, pwd));
+                        }
+                        else OnlineRuntime.JoinFromUi(s.LobbyId, null);
+                    }
                     y += RowStep;
                 }
                 if (OnlineRuntime.SearchResults.Count == 0)
                 {
-                    Box(0f, ref y, W, Dim("还没有找到房间。可以让好友先创建房间，再用加入码加入。"));
+                    Box(0f, ref y, W, Dim("还没有找到公开房间。可以让好友创建公开房间，或用加入码加入私密房间。"));
                 }
                 if (Button(new Rect(0f, y, 260f * U, BtnH), "设置")) OpenSettings();
                 y += RowStep;
@@ -638,6 +765,7 @@ namespace InariOnline.Mod
             {
                 Label(0f, ref y, W, Teal("房间已创建，等待好友加入"), PanelScale, null, 6f);
                 Box(0f, ref y, W, $"加入码：{Gold(lobby.CurrentLobbyId.ToString(CultureInfo.InvariantCulture))}");
+                Label(0f, ref y, W, Muted($"房间类型：{(OnlineRuntime.RoomIsPublic ? "公开（联机大厅可见）" : "私密（仅邀请/加入码）")} · 密码：{(OnlineRuntime.RoomPasswordSet ? "已设置" : "无")}（可在“设置 → 房间”修改）"), PanelScale, null, 6f);
                 float third = (W - 24f * U) / 3f;
                 if (Button(new Rect(0f, y, third, BtnH), "复制加入码"))
                 {
@@ -654,7 +782,7 @@ namespace InariOnline.Mod
                 y += RowStep;
                 if (!string.IsNullOrEmpty(_joinCodeMessage)) Label(0f, ref y, W, Muted(_joinCodeMessage), PanelScale, null, 4f);
                 if (!string.IsNullOrEmpty(OnlineRuntime.LastInviteMessage)) Label(0f, ref y, W, Teal(OnlineRuntime.LastInviteMessage), PanelScale, null, 4f);
-                DrawMembers(lobby, ref y, W);
+                DrawMembers(lobby, ref y, W, true);
                 float sh = (W - 12f * U) / 2f;
                 if (Button(new Rect(0f, y, sh, BtnH), $"全员共同剧情：{(InariOnlinePlugin.Cfg.CoopCutsceneAllPlayers.Value ? "开" : "关")}")) ToggleStorySetting(InariOnlinePlugin.Cfg.CoopCutsceneAllPlayers, true);
                 if (Button(new Rect(sh + 12f * U, y, sh, BtnH), $"剧情与房主同步：{(InariOnlinePlugin.Cfg.SyncStoryWithHost.Value ? "开" : "关")}")) ToggleStorySetting(InariOnlinePlugin.Cfg.SyncStoryWithHost, false);
@@ -758,18 +886,25 @@ namespace InariOnline.Mod
             GUI.DragWindow(new Rect(0f, 0f, 10000f, 34f));
         }
 
-        private void DrawMembers(SteamLobbyService lobby, ref float y, float W)
+        private void DrawMembers(SteamLobbyService lobby, ref float y, float W, bool allowKick = false)
         {
             var t = _theme;
             var members = lobby.GetMembers();
             Label(0f, ref y, W, $"{Gold("房间成员")}  <color=#{Hex(PixelTheme.ColMuted)}>{members.Count}/{lobby.MaxPlayers}</color>", PanelScale, null, 6f);
             foreach (var m in members)
             {
+                bool showKick = allowKick && !m.IsHost;
+                float textW = showKick ? W - 128f * U : W - 24f * U;
                 GUI.Box(new Rect(0f, y, W, TwoLineBoxH), GUIContent.none, t.Box);
                 string role = m.IsHost ? Gold("房主") : Teal("好友");
-                t.Text.DrawSingle(12f * U, y + 4f * U, $"{m.Name}   {role}", PanelScale, PixelTheme.ColText, W - 24f * U);
+                t.Text.DrawSingle(12f * U, y + 4f * U, $"{m.Name}   {role}", PanelScale, PixelTheme.ColText, textW);
                 string state = m.IsHost ? "房间创建者" : (m.Ready == "1" ? Success("已准备") : Muted("已加入"));
-                t.Text.DrawSingle(12f * U, y + 4f * U + _theme.Text.LineHeight(PanelScale), state, PanelScale, PixelTheme.ColText, W - 24f * U);
+                t.Text.DrawSingle(12f * U, y + 4f * U + _theme.Text.LineHeight(PanelScale), state, PanelScale, PixelTheme.ColText, textW);
+                if (showKick)
+                {
+                    if (Button(new Rect(W - 112f * U, y + (TwoLineBoxH - BtnH) * 0.5f, 104f * U, BtnH), "踢出", true, true))
+                        OnlineRuntime.KickMemberFromUi(m.SteamId, m.Name);
+                }
                 y += RowStep;
             }
         }
@@ -822,11 +957,13 @@ namespace InariOnline.Mod
             DrawHeader(ref y, W, "INARI ONLINE", "F8 关闭");
             Label(0f, ref y, W, Teal("设置"), PanelScale, null, 8f);
 
-            float tabW = (W - 24f * U) / 3f;
+            float tabGap = 8f * U;
+            float tabW = (W - tabGap * 3f) / 4f;
             // 注意：不要用 _settingsTab==n 作为 Button 的 enabled 参数（那样未选中的分页会被禁用、点不了）；选中分页用 ◆ 标记
             if (Button(new Rect(0f, y, tabW, BtnH), _settingsTab == 0 ? "◆ 界面/剧情" : "界面/剧情")) _settingsTab = 0;
-            if (Button(new Rect(tabW + 12f * U, y, tabW, BtnH), _settingsTab == 1 ? "◆ 死亡/追赶" : "死亡/追赶")) _settingsTab = 1;
-            if (Button(new Rect((tabW + 12f * U) * 2f, y, tabW, BtnH), _settingsTab == 2 ? "◆ 联机平衡" : "联机平衡")) _settingsTab = 2;
+            if (Button(new Rect(tabW + tabGap, y, tabW, BtnH), _settingsTab == 1 ? "◆ 死亡/追赶" : "死亡/追赶")) _settingsTab = 1;
+            if (Button(new Rect((tabW + tabGap) * 2f, y, tabW, BtnH), _settingsTab == 2 ? "◆ 联机平衡" : "联机平衡")) _settingsTab = 2;
+            if (Button(new Rect((tabW + tabGap) * 3f, y, tabW, BtnH), _settingsTab == 3 ? "◆ 房间" : "房间")) _settingsTab = 3;
             y += RowStep;
             float step = RowStep;
 
@@ -913,7 +1050,7 @@ namespace InariOnline.Mod
                     () => { cfg.ForceTeleportCountdownSeconds.Value = Mathf.Max(1f, cfg.ForceTeleportCountdownSeconds.Value - 1f); SaveSettings(); },
                     () => { cfg.ForceTeleportCountdownSeconds.Value = Mathf.Min(60f, cfg.ForceTeleportCountdownSeconds.Value + 1f); SaveSettings(); });
             }
-            else
+            else if (_settingsTab == 2)
             {
                 if (ChoiceRow(0f, ref y, W, $"联机平衡：{(cfg.BalanceEnabled.Value ? "开" : "关")}（对怪物血量/韧性条增幅）", step))
                 {
@@ -954,6 +1091,35 @@ namespace InariOnline.Mod
                         () => { cfg.BalancePoisePerExtraPlayer.Value = Mathf.Min(1000f, cfg.BalancePoisePerExtraPlayer.Value + 5f); SaveSettings(); });
                 }
                 Label(0f, ref y, W, Muted("当前效果：" + cfg.BuildBalanceOptions().Describe(cfg.MaxPlayers.Value)), PanelScale, null, 6f);
+            }
+            else
+            {
+                if (OnlineRuntime.Role == LobbyRole.Host && OnlineRuntime.Lobby != null)
+                {
+                    if (ChoiceRow(0f, ref y, W, $"房间类型：{(OnlineRuntime.RoomIsPublic ? "公开" : "私密")}（点击切换）", step))
+                        OnlineRuntime.ToggleRoomVisibilityFromUi();
+                    if (ChoiceRow(0f, ref y, W, $"房间密码：{(OnlineRuntime.RoomPasswordSet ? "已设置（点击修改）" : "未设置（点击设置）")}", step))
+                        OpenPrompt("设置房间密码（留空则取消加密）\n确认后立即生效：之后新加入的玩家需要输入新密码", true,
+                            pwd => OnlineRuntime.SetRoomPasswordFromUi(pwd));
+                    if (OnlineRuntime.RoomPasswordSet)
+                    {
+                        if (ChoiceRow(0f, ref y, W, "清除房间密码", step)) OnlineRuntime.ClearRoomPasswordFromUi();
+                    }
+                    Label(0f, ref y, W, Muted("公开：房间会出现在“可加入的房间”列表并显示当前人数，任何玩家可见可加入。私密：不出现在公开列表，只能通过好友邀请或加入码加入。密码：加密房间加入时需输入密码；修改密码后已连接的玩家不受影响。"), PanelScale, null, 6f);
+                    Label(0f, ref y, W, Muted("踢人：在“房间成员”列表中点击好友右侧的“踢出”按钮，对方会离开房间并无法再次加入本次房间。"), PanelScale, null, 6f);
+                }
+                else if (OnlineRuntime.Role == LobbyRole.Guest)
+                {
+                    Label(0f, ref y, W, Muted("房间类型与密码由房主设置。"), PanelScale, null, 6f);
+                }
+                else
+                {
+                    if (ChoiceRow(0f, ref y, W, $"新建房间类型：{(OnlineRuntime.RoomIsPublic ? "公开" : "私密")}（点击切换）", step))
+                        OnlineRuntime.ToggleRoomVisibilityFromUi();
+                    if (ChoiceRow(0f, ref y, W, $"新建房间密码：{(OnlineRuntime.RoomPasswordSet ? "已设置（点击修改）" : "不设（点击设置）")}", step))
+                        OpenPrompt("设置房间密码（留空则取消加密）", true, pwd => OnlineRuntime.SetRoomPasswordFromUi(pwd));
+                    Label(0f, ref y, W, Muted("以上设置在你下次“创建房间”时生效。"), PanelScale, null, 6f);
+                }
             }
 
             Label(0f, ref y, W, Muted("提示：字号、剧情开关为个人设置；其余为房间规则，以房主设置为准。"), PanelScale, null, 6f);

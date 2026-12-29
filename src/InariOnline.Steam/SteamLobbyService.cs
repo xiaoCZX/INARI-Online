@@ -39,6 +39,8 @@ namespace InariOnline.Steam
         public int MaxPlayers;
         public bool Compatible;
         public string Incompatibility;
+        public bool HasPassword;
+        public bool IsPublic;
     }
 
     /// <summary>
@@ -61,6 +63,8 @@ namespace InariOnline.Steam
         public const string KeyReady = "io_ready";
         public const string KeyLoad = "io_load";
         public const string KeyVer = "io_ver";
+        public const string KeyPw = "io_pw";
+        public const string KeyVis = "io_vis";
 
         private readonly string _gameTag;
         private readonly Callback<GameLobbyJoinRequested_t> _inviteCallback;
@@ -72,6 +76,9 @@ namespace InariOnline.Steam
         private TaskCompletionSource<ulong> _pendingCreate;
         private TaskCompletionSource<bool> _pendingJoin;
         private TaskCompletionSource<List<LobbySummary>> _pendingSearch;
+        private string _pendingRoomPassword = string.Empty;
+        private bool _pendingPublicLobby;
+        private string _pendingJoinPassword = string.Empty;
 
         public LobbyRole Role { get; private set; } = LobbyRole.None;
         public ulong CurrentLobbyId { get; private set; }
@@ -81,6 +88,9 @@ namespace InariOnline.Steam
         public bool IsJoinable { get; private set; }
         public string LobbyState { get; private set; } = "lobby";
         public string LastError { get; private set; } = string.Empty;
+        /// <summary>当前房间/本次加入的密码校验值（8 字节）；无密码为空。</summary>
+        public byte[] PasswordProof { get; private set; } = System.Array.Empty<byte>();
+        public bool HasPassword => PasswordProof != null && PasswordProof.Length > 0;
 
         public event Action Changed;
         public event Action<ulong> InviteJoinRequested;
@@ -121,7 +131,7 @@ namespace InariOnline.Steam
 
         // ------------------------------------------------------------------ 房主：创建大厅
 
-        public async Task<ulong> HostAsync(int maxPlayers, bool publicLobby = false, bool allowLateJoin = true)
+        public async Task<ulong> HostAsync(int maxPlayers, bool publicLobby = false, bool allowLateJoin = true, string roomPassword = null)
         {
             if (Role != LobbyRole.None) throw new InvalidOperationException("already in a lobby");
             if (!SteamGateway.IsReady()) throw new InvalidOperationException("Steam 未就绪");
@@ -129,6 +139,9 @@ namespace InariOnline.Steam
                 throw new InvalidOperationException("无法连接 Steam 服务器：请确认 Steam 已在线（不是离线模式）、网络正常，然后稍后重试");
             maxPlayers = Math.Max(2, Math.Min(4, maxPlayers));
             LastError = string.Empty;
+            _pendingRoomPassword = roomPassword ?? string.Empty;
+            _pendingPublicLobby = publicLobby;
+            PasswordProof = System.Array.Empty<byte>();
             var tcs = new TaskCompletionSource<ulong>();
             _pendingCreate = tcs;
             var call = SteamMatchmaking.CreateLobby(publicLobby ? ELobbyType.k_ELobbyTypePublic : ELobbyType.k_ELobbyTypeFriendsOnly, maxPlayers);
@@ -176,13 +189,24 @@ namespace InariOnline.Steam
             ok &= SteamMatchmaking.SetLobbyData(lobby, KeyMax, MaxPlayers.ToString(CultureInfo.InvariantCulture));
             ok &= SteamMatchmaking.SetLobbyData(lobby, KeyHost, HostSteamId.ToString(CultureInfo.InvariantCulture));
             ok &= SteamMatchmaking.SetLobbyData(lobby, KeyNonce, SessionNonce.ToString("x16", CultureInfo.InvariantCulture));
+            ok &= SteamMatchmaking.SetLobbyData(lobby, KeyVis, _pendingPublicLobby ? "public" : "private");
+            if (!string.IsNullOrEmpty(_pendingRoomPassword))
+            {
+                PasswordProof = InariOnline.Core.Protocol.RoomPassword.ComputeProof(_pendingRoomPassword, SessionNonce);
+                ok &= SteamMatchmaking.SetLobbyData(lobby, KeyPw, InariOnline.Core.Protocol.RoomPassword.ToHex(PasswordProof));
+            }
+            else
+            {
+                PasswordProof = System.Array.Empty<byte>();
+                ok &= SteamMatchmaking.SetLobbyData(lobby, KeyPw, string.Empty);
+            }
             ok &= SteamMatchmaking.SetLobbyJoinable(lobby, true);
             SteamMatchmaking.SetLobbyMemberData(lobby, KeySlot, "0");
             SteamMatchmaking.SetLobbyMemberData(lobby, KeyReady, "1");
             SteamMatchmaking.SetLobbyMemberData(lobby, KeyVer, GameBuildCatalog.ModVersion);
             SteamFriends.SetRichPresence("connect", "+connect_lobby " + lobbyId.ToString(CultureInfo.InvariantCulture));
             SteamFriends.SetRichPresence("status", "INARI Online 大厅（等待队友）");
-            SteamGateway.Log($"[Lobby] 大厅已创建 lobby={lobbyId} max={MaxPlayers} nonce={SessionNonce:x16} metadataOk={ok}");
+            SteamGateway.Log($"[Lobby] 大厅已创建 lobby={lobbyId} max={MaxPlayers} public={_pendingPublicLobby} password={HasPassword} nonce={SessionNonce:x16} metadataOk={ok}");
             tcs.TrySetResult(lobbyId);
             Changed?.Invoke();
         }
@@ -231,7 +255,8 @@ namespace InariOnline.Steam
                 var lobby = SteamMatchmaking.GetLobbyByIndex(i);
                 if (!lobby.IsValid()) continue;
                 var s = ReadSummary(lobby);
-                if (s != null) list.Add(s);
+                // 只列出公开房间：FriendsOnly 私密房间即使被 Steam 返回也不展示（可通过好友邀请/加入码加入）
+                if (s != null && s.IsPublic) list.Add(s);
             }
             list.Sort((a, b) =>
             {
@@ -271,7 +296,9 @@ namespace InariOnline.Steam
                 Members = SteamMatchmaking.GetNumLobbyMembers(lobby),
                 MaxPlayers = max <= 0 ? 2 : max,
                 Compatible = true,
-                Incompatibility = string.Empty
+                Incompatibility = string.Empty,
+                HasPassword = !string.IsNullOrEmpty(SteamMatchmaking.GetLobbyData(lobby, KeyPw)),
+                IsPublic = string.Equals(SteamMatchmaking.GetLobbyData(lobby, KeyVis), "public", StringComparison.OrdinalIgnoreCase)
             };
             if (owner != host)
             {
@@ -299,11 +326,13 @@ namespace InariOnline.Steam
 
         // ------------------------------------------------------------------ 客人：加入
 
-        public async Task<bool> JoinAsync(ulong lobbyId)
+        public async Task<bool> JoinAsync(ulong lobbyId, string password = null)
         {
             if (Role != LobbyRole.None) throw new InvalidOperationException("already in a lobby");
             if (!SteamGateway.IsReady()) throw new InvalidOperationException("Steam 未就绪");
             LastError = string.Empty;
+            _pendingJoinPassword = password ?? string.Empty;
+            PasswordProof = System.Array.Empty<byte>();
             var tcs = new TaskCompletionSource<bool>();
             _pendingJoin = tcs;
             var call = SteamMatchmaking.JoinLobby(new CSteamID(lobbyId));
@@ -346,6 +375,23 @@ namespace InariOnline.Steam
             else if (!string.Equals(tag, _gameTag, StringComparison.OrdinalIgnoreCase)) reason = $"游戏版本不一致（大厅 {tag}，本地 {_gameTag}）";
             else if (hostStr != ownerStr) reason = "房主已离开（大厅所有权已转移）";
             else if (!ulong.TryParse(nonceStr, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out nonce)) reason = "大厅缺少会话 nonce";
+
+            if (reason == null)
+            {
+                // 密码校验：大厅数据 io_pw 非空表示加密，用 SHA256(password + nonce) 前 8 字节比对
+                string pwHash = SteamMatchmaking.GetLobbyData(lobby, KeyPw);
+                if (!string.IsNullOrEmpty(pwHash))
+                {
+                    if (string.IsNullOrEmpty(_pendingJoinPassword)) reason = "该房间已加密，请输入房间密码";
+                    else
+                    {
+                        var proof = InariOnline.Core.Protocol.RoomPassword.ComputeProof(_pendingJoinPassword, nonce);
+                        if (!string.Equals(InariOnline.Core.Protocol.RoomPassword.ToHex(proof), pwHash, StringComparison.OrdinalIgnoreCase))
+                            reason = "房间密码错误，请重新输入";
+                        else PasswordProof = proof;
+                    }
+                }
+            }
 
             if (reason != null)
             {
@@ -431,6 +477,31 @@ namespace InariOnline.Steam
             }
         }
 
+        /// <summary>房主调整房间可见性：公开（Public，可在列表搜索到）/ 私密（FriendsOnly，仅好友/邀请/加入码）。</summary>
+        public bool SetVisibility(bool publicLobby)
+        {
+            if (Role != LobbyRole.Host || CurrentLobbyId == 0) return false;
+            try
+            {
+                bool ok = SteamMatchmaking.SetLobbyType(new CSteamID(CurrentLobbyId), publicLobby ? ELobbyType.k_ELobbyTypePublic : ELobbyType.k_ELobbyTypeFriendsOnly);
+                ok &= SteamMatchmaking.SetLobbyData(new CSteamID(CurrentLobbyId), KeyVis, publicLobby ? "public" : "private");
+                SteamGateway.Log($"[Lobby] 房间可见性设为 {(publicLobby ? "公开" : "私密")} ok={ok}");
+                return ok;
+            }
+            catch (Exception ex) { SteamGateway.Log("[Lobby] SetVisibility 异常：" + ex.Message); return false; }
+        }
+
+        /// <summary>房主设置/清除房间密码：proof 为空表示清除密码。写入大厅数据 io_pw。</summary>
+        public bool UpdatePassword(byte[] proof)
+        {
+            if (Role != LobbyRole.Host || CurrentLobbyId == 0) return false;
+            PasswordProof = proof ?? System.Array.Empty<byte>();
+            string hex = PasswordProof.Length > 0 ? InariOnline.Core.Protocol.RoomPassword.ToHex(PasswordProof) : string.Empty;
+            bool ok = SteamMatchmaking.SetLobbyData(new CSteamID(CurrentLobbyId), KeyPw, hex);
+            SteamGateway.Log($"[Lobby] 更新房间密码 password={HasPassword} ok={ok}");
+            return ok;
+        }
+
         // ------------------------------------------------------------------ 离开 / 关闭
 
         public void Leave()
@@ -465,6 +536,9 @@ namespace InariOnline.Steam
             SessionNonce = 0;
             IsJoinable = false;
             LobbyState = "lobby";
+            PasswordProof = System.Array.Empty<byte>();
+            _pendingRoomPassword = string.Empty;
+            _pendingJoinPassword = string.Empty;
         }
 
         public void OpenInviteDialog()

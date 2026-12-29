@@ -12,6 +12,7 @@ namespace InariOnline.Core.Net
         public uint GameBuildHash;
         public ulong ClientNonce;
         public byte PreferredSlot;
+        public byte[] PasswordProof = Array.Empty<byte>();
         public ushort InputHz = 60;
         public int InputRedundancy = 4;
         public float SnapshotTimeoutSeconds = 0.5f;
@@ -116,7 +117,8 @@ namespace InariOnline.Core.Net
                 GameBuildHash = _options.GameBuildHash,
                 ClientNonce = _options.ClientNonce,
                 PreferredSlot = _options.PreferredSlot,
-                RejoinToken = Array.Empty<byte>()
+                RejoinToken = Array.Empty<byte>(),
+                PasswordProof = _options.PasswordProof ?? Array.Empty<byte>()
             };
             SetState(SessionState.Joining);
             _transport.Send(HostPeerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, req.Encode());

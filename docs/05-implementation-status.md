@@ -189,6 +189,17 @@
 - 单测更新：`Join_During_InGame_Is_Accepted_As_LateJoin_With_StartSession_And_Baseline`；仍为 **93 通过 / 0 失败**。
 - 注意：如果房主真的关闭房间/退出游戏/换新房间，旧加入码对应的大厅已被 Steam 销毁（`DoesntExist` 属正常），需要用房主当前新的加入码或重新邀请。
 
+## 3.20 房间公开/私密、可选密码、房主踢人（2026-12-29，协议 v4）
+
+- **可见性**：房主创建房间时可选择“公开”或“私密”（默认私密）：公开=Steam 大厅类型 `Public`，写入大厅数据 `io_vis=public`，会出现在联机面板“可加入的房间”列表；私密=`FriendsOnly`，不进入列表，仅好友邀请/加入码。房间面板“设置 → 房间”可随时切换（`SetLobbyType` + 更新 `io_vis`），并广播系统留言。
+- **大厅列表**：`SearchAsync` 只返回 `io_vis=public` 的同协议/同游戏版本房间，展示 `房主名 · 当前人数/上限 · 等待中/游戏中 · 加密/无密码`；打开联机面板（未进房间）时每 6 秒自动刷新一次，人数实时更新。
+- **密码**：可选；房主创建前或建房后设置/修改/清除密码（最少 0 字节表示无密码）。大厅数据保存 `io_pw = hex(SHA256(UTF8(密码) + sessionNonce[LE8])[0..8])`（`RoomPassword.ComputeProof`），不传明文；加入者在 `OnLobbyEnter` 核对：缺失/错误时自动 `LeaveLobby` 并提示“该房间已加密，请输入房间密码”/“房间密码错误，请重新输入”，UI 弹出像素风密码输入框（`*` 掩码，Enter 确认/Esc 取消，输入时暂停角色操作）。大厅层通过后，会话层 `JoinRequestMsg` 还携带 8 字节 `PasswordProof`，`HostSession` 以 `RequiredPasswordProof` 校验（不符拒绝 `InvalidPassword`），防止绕过大厅直接进隧道。
+- **加入方式**：列表里无密码房间点“加入”直接进入；加密房间点“加入”先弹密码框。加入码加入加密房间同样会弹密码框。
+- **踢人**：房主在房间成员列表每行右侧看到“踢出”按钮 → `HostSession.Kick` 发送 `Kick` 消息 + 断开 LNL/SNS 隧道，并把 SteamID 加入本次房间黑名单（`LobbyValidator` 拒绝其重新握手），系统留言广播“xxx 已被房主移出房间”；被踢客人自动退出存档并离开房间，状态显示“你已被房主移出房间”。重新创建房间时清空黑名单。
+- 协议版本升至 **v4**（`JoinRequestMsg` 增加 PasswordProof），**两台电脑必须同时更新**。
+- 单测新增 `RoomAccessTests`（密码证明、缺/错密码拒绝、正确密码加入与清除密码、踢人通知与移除），共 **97 通过 / 0 失败**。
+- 注意：Steam 大厅不支持“房主强制移除成员”，被踢客人依赖客户端收到 Kick 后主动 `LeaveLobby`；若对方断线/异常，房主侧仍通过黑名单阻止其重连，成员列表会在 Steam 超时后消失。
+
 ## 4. 尚未实现 / 下一步（按优先级）
 
 1. **E1/E2/E3：双人角色同场与输入接管（最大工作项）**
@@ -212,7 +223,7 @@
 $env:DOTNET_ROOT = "D:\project\INARI-Online\.tools\dotnet"
 $env:PATH = "$env:DOTNET_ROOT;$env:PATH"
 
-# 运行全部测试（50 项）
+# 运行全部测试（97 项）
 dotnet test tests\InariOnline.Tests\InariOnline.Tests.csproj -c Release
 
 # 构建插件（默认引用 Game.bak 与 .tools/bepinex 下的程序集，可用 INARI_GAME_DIR / BepInExCoreDir 覆盖）

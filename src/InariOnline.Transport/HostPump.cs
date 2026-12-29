@@ -96,6 +96,17 @@ namespace InariOnline.Transport
             return false;
         }
 
+        /// <summary>按 SteamID 查当前已通过隧道握手的客人 PlayerId（房主踢人用）。</summary>
+        public bool TryGetPlayerIdBySteam(ulong remoteSteamId, out PlayerIdValue playerId)
+        {
+            foreach (var t in _tunnelsByConn.Values)
+            {
+                if (t.RemoteSteamId == remoteSteamId) { playerId = t.PlayerId; return true; }
+            }
+            playerId = default;
+            return false;
+        }
+
         public void Poll()
         {
             if (_disposed) return;

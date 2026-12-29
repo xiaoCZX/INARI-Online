@@ -17,6 +17,8 @@ namespace InariOnline.Core.Net
         public uint GameBuildHash;
         public SessionRules Rules = new SessionRules();
         public int SnapshotByteBudget = 900;
+        /// <summary>房间密码校验值；非空时 JoinRequest 必须携带匹配的 PasswordProof。</summary>
+        public byte[] RequiredPasswordProof = Array.Empty<byte>();
     }
 
     public sealed class HostPeerState
@@ -252,6 +254,12 @@ namespace InariOnline.Core.Net
                 RejectJoin(peerId, JoinRejectReason.GameBuildMismatch, $"game build {req.GameBuildHash:x8} != {_options.GameBuildHash:x8}");
                 return;
             }
+            if (_options.RequiredPasswordProof != null && _options.RequiredPasswordProof.Length > 0 &&
+                !RoomPassword.ProofEquals(req.PasswordProof, _options.RequiredPasswordProof))
+            {
+                RejectJoin(peerId, JoinRejectReason.InvalidPassword, "room password required");
+                return;
+            }
             if (State != SessionState.Lobby && State != SessionState.InGame)
             {
                 // 加载/切换阶段暂不接受；大厅阶段正常加入；游戏进行中允许“迟到加入”：客人先进入房间会话，由客人点击“进入游戏”后再进入关卡
@@ -307,6 +315,8 @@ namespace InariOnline.Core.Net
         // ------------------------------------------------------------------ 房主 API
 
         public void SetRules(SessionRules rules) => _options.Rules = rules ?? new SessionRules();
+
+        public void SetRequiredPasswordProof(byte[] proof) => _options.RequiredPasswordProof = proof ?? Array.Empty<byte>();
 
         /// <summary>开始加载场景：Lobby → Loading，广播 BeginLoad；所有已加入客人 LoadComplete 后自动 StartSession。</summary>
         public bool BeginLoad(string sceneId, byte mode = 0)

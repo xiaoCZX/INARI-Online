@@ -88,7 +88,8 @@ namespace InariOnline.Core.Protocol
         NotReady = 5,
         RejoinExpired = 6,
         Kicked = 7,
-        InternalError = 8
+        InternalError = 8,
+        InvalidPassword = 9
     }
 
     public enum DisconnectReasonCode : byte
@@ -270,10 +271,12 @@ namespace InariOnline.Core.Protocol
         public ulong ClientNonce;
         public byte PreferredSlot;
         public byte[] RejoinToken = Array.Empty<byte>();
+        /// <summary>房间密码校验值（8 字节）；无密码房间为空。</summary>
+        public byte[] PasswordProof = Array.Empty<byte>();
 
         public byte[] Encode()
         {
-            var w = new PacketWriter(80);
+            var w = new PacketWriter(96);
             w.WriteByte((byte)MsgId.JoinRequest);
             w.WriteByte(ProtoVersion);
             w.WriteString(ModVersion, 32);
@@ -281,6 +284,7 @@ namespace InariOnline.Core.Protocol
             w.WriteULong(ClientNonce);
             w.WriteByte(PreferredSlot);
             w.WriteBytes(RejoinToken ?? Array.Empty<byte>());
+            w.WriteBytes(PasswordProof ?? Array.Empty<byte>());
             return w.ToArray();
         }
 
@@ -288,10 +292,11 @@ namespace InariOnline.Core.Protocol
         {
             msg = null;
             if (!r.TryReadByte(out var proto) || !r.TryReadString(32, out var mod) || !r.TryReadUInt(out var hash) ||
-                !r.TryReadULong(out var nonce) || !r.TryReadByte(out var slot) || !r.TryReadBytesPrefixed(32, out var token))
+                !r.TryReadULong(out var nonce) || !r.TryReadByte(out var slot) || !r.TryReadBytesPrefixed(32, out var token) ||
+                !r.TryReadBytesPrefixed(32, out var proof))
                 return false;
             if (!r.IsAtEnd) return false;
-            msg = new JoinRequestMsg { ProtoVersion = proto, ModVersion = mod, GameBuildHash = hash, ClientNonce = nonce, PreferredSlot = slot, RejoinToken = token };
+            msg = new JoinRequestMsg { ProtoVersion = proto, ModVersion = mod, GameBuildHash = hash, ClientNonce = nonce, PreferredSlot = slot, RejoinToken = token, PasswordProof = proof };
             return true;
         }
     }

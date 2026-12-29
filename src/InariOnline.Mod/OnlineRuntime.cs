@@ -53,6 +53,8 @@ namespace InariOnline.Mod
 
                 if (req.RemoteSteamId == _lobby.HostSteamId)
                     return PumpValidationResult.Reject(PumpRejectReason.NotMember, "host cannot join as guest");
+                if (_kickedSteamIds.Contains(req.RemoteSteamId))
+                    return PumpValidationResult.Reject(PumpRejectReason.NotMember, "kicked by host");
 
                 bool isMember = false;
                 foreach (var m in _lobby.GetMembers())
@@ -127,12 +129,20 @@ namespace InariOnline.Mod
         private static bool _hostSelfInBoss;
         private static float _gatherNoticeUntil;
         private static float _guestAutoLeaveAt;
+        private static string _guestAutoLeaveStatus = "房主已退出，已离开房间";
         private static bool _guestPresenceInGame;
         private static int _clientConnectAttempts;
         private const int MaxClientConnectAttempts = 6;
         private static float _clientRetryAt;
         private static bool _clientRetryScheduled;
         private static int _hostLostChecks;
+        // ---- 房间公开/密码/踢人 ----
+        private static bool _roomIsPublic;
+        private static string _roomPassword = string.Empty;
+        private static readonly HashSet<ulong> _kickedSteamIds = new HashSet<ulong>();
+        public static Action<ulong, string> JoinPasswordPrompt;
+        public static bool RoomIsPublic => _roomIsPublic;
+        public static bool RoomPasswordSet => !string.IsNullOrEmpty(_roomPassword) || (Role == LobbyRole.Host && Lobby != null && Lobby.HasPassword);
         public static bool SelfInBossFight { get; private set; }
         public static bool BossFightActive { get; private set; }
         public static bool CanGoToBoss { get; private set; }
@@ -526,6 +536,66 @@ namespace InariOnline.Mod
             foreach (var id in _joinedScratch) _hostSession.SendControl(id, bytes);
         }
 
+        // ---- 房间可见性 / 密码 / 踢人 ----
+
+        public static void ToggleRoomVisibilityFromUi()
+        {
+            if (Role == LobbyRole.None)
+            {
+                _roomIsPublic = !_roomIsPublic;
+                Status = _roomIsPublic ? "创建的房间将是公开房间（会出现在联机大厅列表）" : "创建的房间将是私密房间（仅好友邀请/加入码）";
+                return;
+            }
+            if (Role != LobbyRole.Host || Lobby == null) return;
+            bool target = !_roomIsPublic;
+            if (Lobby.SetVisibility(target))
+            {
+                _roomIsPublic = target;
+                HostBroadcastSystemChat(target ? "房主将房间设为公开，现在所有人都能在联机大厅看到并加入" : "房主将房间设为私密，仅好友邀请/加入码可加入");
+                Status = target ? "房间已设为公开，会显示在联机大厅列表中" : "房间已设为私密";
+            }
+            else Status = "切换房间可见性失败，请稍后重试";
+        }
+
+        public static void SetRoomPasswordFromUi(string password)
+        {
+            if (Role == LobbyRole.None)
+            {
+                _roomPassword = password ?? string.Empty;
+                Status = _roomPassword.Length > 0 ? "创建的房间将启用密码，加入者需要输入密码" : "创建的房间将不设密码";
+                return;
+            }
+            if (Role != LobbyRole.Host || Lobby == null) return;
+            _roomPassword = password ?? string.Empty;
+            byte[] proof = _roomPassword.Length == 0 ? Array.Empty<byte>() : RoomPassword.ComputeProof(_roomPassword, Lobby.SessionNonce);
+            Lobby.UpdatePassword(proof);
+            _hostSession?.SetRequiredPasswordProof(proof);
+            HostBroadcastSystemChat(_roomPassword.Length > 0 ? "房主设置了房间密码，新加入的玩家需要输入密码" : "房主清除了房间密码，新加入的玩家可直接进入");
+            Status = _roomPassword.Length > 0 ? "房间密码已设置（新加入生效）" : "房间密码已清除";
+        }
+
+        public static void ClearRoomPasswordFromUi() => SetRoomPasswordFromUi(string.Empty);
+
+        public static void KickMemberFromUi(ulong steamId, string displayName = null)
+        {
+            if (Role != LobbyRole.Host || Lobby == null) return;
+            if (steamId == SteamGateway.LocalSteamId) return;
+            _kickedSteamIds.Add(steamId);
+            string name = string.IsNullOrEmpty(displayName) ? steamId.ToString(CultureInfo.InvariantCulture) : displayName;
+            bool kicked = false;
+            try
+            {
+                if (_hostPump != null && _hostPump.TryGetPlayerIdBySteam(steamId, out var pid) && _hostSession != null)
+                {
+                    _hostSession.Kick(pid.Value, "你已被房主移出房间");
+                    kicked = true;
+                }
+            }
+            catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[Lobby] 踢人异常：" + ex.Message); }
+            HostBroadcastSystemChat(kicked ? $"{name} 已被房主移出房间" : $"{name} 已被房主移出房间（其尚未完成连接，将被拒绝加入）");
+            InariOnlinePlugin.Log.LogInfo($"[Lobby] 房主踢出 {name}（{steamId}） connectedTunnel={kicked}");
+        }
+
         // ---- 全员共同剧情（CutsceneSync） ----
 
         private static void OnLocalCutscenePlayed(string key)
@@ -892,7 +962,7 @@ namespace InariOnline.Mod
                 if (_guestAutoLeaveAt > 0f && Time.unscaledTime >= _guestAutoLeaveAt)
                 {
                     _guestAutoLeaveAt = 0f;
-                    LeaveFromUi("房主已退出，已离开房间");
+                    LeaveFromUi(_guestAutoLeaveStatus);
                 }
                 if (now >= _nextOwnerCheck && Lobby != null && Lobby.CurrentLobbyId != 0)
                 {
@@ -981,6 +1051,7 @@ namespace InariOnline.Mod
             try
             {
                 LeaveLocalSession();
+                _kickedSteamIds.Clear();
                 LastInviteMessage = string.Empty;
                 Status = "正在创建大厅…";
                 ulong id = 0;
@@ -989,7 +1060,7 @@ namespace InariOnline.Mod
                 {
                     try
                     {
-                        id = await Lobby.HostAsync(InariOnlinePlugin.Cfg.MaxPlayers.Value, publicLobby: false, allowLateJoin: true);
+                        id = await Lobby.HostAsync(InariOnlinePlugin.Cfg.MaxPlayers.Value, publicLobby: _roomIsPublic, allowLateJoin: true, roomPassword: _roomPassword);
                         lastError = null;
                         break;
                     }
@@ -1046,7 +1117,7 @@ namespace InariOnline.Mod
             finally { Busy = false; }
         }
 
-        public static async void JoinFromUi(ulong lobbyId)
+        public static async void JoinFromUi(ulong lobbyId, string password = null)
         {
             if (Busy || !Attached) return;
             if (Lobby.Role != LobbyRole.None)
@@ -1059,7 +1130,7 @@ namespace InariOnline.Mod
             {
                 LeaveLocalSession();
                 Status = $"正在加入大厅 {lobbyId}…";
-                await Lobby.JoinAsync(lobbyId);
+                await Lobby.JoinAsync(lobbyId, password);
                 if (Lobby.Role == LobbyRole.Guest)
                 {
                     StartClientTunnel();
@@ -1071,6 +1142,12 @@ namespace InariOnline.Mod
                 Status = "加入失败：" + ex.Message;
                 InariOnlinePlugin.Log.LogWarning("[Online] JoinFromUi：" + ex.Message);
                 if (Lobby != null && Lobby.Role == LobbyRole.None) LeaveLocalSession();
+                string msg = ex.Message ?? string.Empty;
+                if (msg.Contains("密码"))
+                {
+                    // 房间需要密码或密码错误：弹出密码输入框，输入后重试加入
+                    try { JoinPasswordPrompt?.Invoke(lobbyId, msg); } catch (Exception) { }
+                }
             }
             finally { Busy = false; }
         }
@@ -1135,7 +1212,8 @@ namespace InariOnline.Mod
                 TickRate = 60,
                 SnapshotHz = 20,
                 GameBuildHash = BuildHashFromTag(fp.ShortTag),
-                Rules = BuildRules()
+                Rules = BuildRules(),
+                RequiredPasswordProof = Lobby.PasswordProof ?? Array.Empty<byte>()
             };
             _hostSession = new HostSession(_hostAdapter, _hostGame, options);
             _hostWasInGameMode = false;
@@ -1306,8 +1384,11 @@ namespace InariOnline.Mod
             };
             _clientGame.OnSessionEndedCallback = msg =>
             {
-                Status = "房主已退出或会话已结束：" + msg;
-                InariOnlinePlugin.Log.LogWarning("[Session] 客人会话结束：" + msg);
+                string tip = msg ?? string.Empty;
+                bool kicked = tip.Contains("移出") || tip.Contains("踢");
+                _guestAutoLeaveStatus = kicked ? "你已被房主移出房间" : "房主已退出，已离开房间";
+                Status = kicked ? _guestAutoLeaveStatus : "房主已退出或会话已结束：" + tip;
+                InariOnlinePlugin.Log.LogWarning("[Session] 客人会话结束：" + tip + (kicked ? "（被房主踢出）" : string.Empty));
                 try { _clientGame?.ExitSaveToMainMenu(); } catch (Exception) { }
                 _guestAutoLeaveAt = Time.unscaledTime + 0.6f; // 下一帧起自动离开房间
             };
@@ -1315,7 +1396,8 @@ namespace InariOnline.Mod
             {
                 GameBuildHash = BuildHashFromTag(fp.ShortTag),
                 ClientNonce = NewNonce(),
-                InputRedundancy = 4
+                InputRedundancy = 4,
+                PasswordProof = Lobby.PasswordProof ?? Array.Empty<byte>()
             });
             _clientSession.Joined += () =>
             {
@@ -1407,6 +1489,14 @@ namespace InariOnline.Mod
             if (reason == PumpRejectReason.VersionMismatch || reason == PumpRejectReason.GameBuildMismatch ||
                 reason == PumpRejectReason.StaleSession || reason == PumpRejectReason.NotMember || reason == PumpRejectReason.GameInProgress)
             {
+                bool kicked = reason == PumpRejectReason.NotMember && !string.IsNullOrEmpty(message) && message.Contains("kicked");
+                if (kicked)
+                {
+                    _guestAutoLeaveStatus = "你已被房主移出房间";
+                    Status = _guestAutoLeaveStatus;
+                    _guestAutoLeaveAt = Time.unscaledTime + 1.2f;
+                    return;
+                }
                 Status = $"无法加入：{reason}（{message}）";
                 return;
             }
@@ -1457,6 +1547,7 @@ namespace InariOnline.Mod
             _clientAdapter = null;
             _clientHostPeer = null;
             _guestAutoLeaveAt = 0f;
+            _guestAutoLeaveStatus = "房主已退出，已离开房间";
             _guestPresenceInGame = false;
             if (_clientTransport != null) { try { _clientTransport.Dispose(); } catch { } _clientTransport = null; }
             if (_clientPump != null) { try { _clientPump.Dispose(); } catch { } _clientPump = null; }
