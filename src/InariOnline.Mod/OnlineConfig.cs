@@ -51,6 +51,7 @@ namespace InariOnline.Mod
         public ConfigEntry<float> VoiceVolume { get; }
         public ConfigEntry<string> VoicePushToTalkKey { get; }
         public ConfigEntry<int> VoiceJitterMs { get; }
+        public ConfigEntry<string> VoiceSelfMuteKey { get; }
 
         public OnlineConfig(ConfigFile cfg)
         {
@@ -96,6 +97,7 @@ namespace InariOnline.Mod
             VoiceVolume = cfg.Bind(new ConfigDefinition("Voice", "Volume"), 1f, new ConfigDescription("远端语音播放音量（0–1）。", new AcceptableValueRange<float>(0f, 1f)));
             VoicePushToTalkKey = cfg.Bind("Voice", "PushToTalkKey", "V", "按住说话按键（Unity InputSystem Key 名称，例如 V / B / N / G）。");
             VoiceJitterMs = cfg.Bind(new ConfigDefinition("Voice", "JitterTargetMs"), 80, new ConfigDescription("语音抖动缓冲目标深度（毫秒，40–150）。", new AcceptableValueRange<int>(40, 150)));
+            VoiceSelfMuteKey = cfg.Bind("Voice", "SelfMuteKey", "M", "自己静音切换按键（Unity InputSystem Key 名称，默认 M）。");
         }
 
         public void Save() { try { _file.Save(); } catch { } }

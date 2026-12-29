@@ -517,3 +517,13 @@ Start-Process "D:\project\INARI-Online\.tools\game-run\Inari.exe" -WorkingDirect
 - 单测 111 通过 / 0 失败（新增 VoiceTests：包编解码与非法头拒绝、分片/重组/超时丢弃、乱序与抖动缓冲/丢帧跳过、房主 sender 强制重写与限速、会话层语音路由与超长包拒绝）。
 - 协议升至 **v14**（两端必须同时更新）。
 - 后续可继续：HUD 说话指示/队友静音与每玩家音量持久化、语音激活（VAD）、SNS 泳道 1 迁移、语音设置中英双语与正式大厅 UI 打磨。
+
+## 3.43 M8 语音第二阶段：说话 HUD、自己静音、每玩家静音/音量与持久化（2026-12-29，协议仍 v14）
+
+- 自己静音：新增 `[Voice] SelfMuteKey`（默认 `M`，可在配置修改）运行中切换自己静音；静音时立即停止采集并丢弃在录语音，设置页/状态文本显示“自己已静音（按静音键取消）”。`VoiceEngine.Reset`（退出会话）自动取消静音。
+- 每玩家静音/音量：
+  - `VoiceEngine` 为每个远端发送者维护静音与独立音量（0–1）；静音玩家不再解码其语音帧并清空其播放缓冲；音量 = 总音量 × 该玩家音量，实时作用于 `VoicePlayback`。
+  - 设置→语音页签新增“自己静音”切换，以及当前会话内队友列表（`OnlineRuntime.GetVoicePeerCandidates`：房主列出已加入客人，客人先列出房主，并自动补充已经收到语音的说话者），每位队友一行静音切换 + 音量 ±10% 调节。
+  - 持久化：保存到 `BepInEx/config/inari.online.voice.json`（`{"version":1,"players":{"<key>":{"muted":bool,"volume":0..1}}}`）；键优先用 SteamID（房主侧经 `HostPump.TryGetSteamIdByPlayerId` 反查，客人侧房主用 `Lobby.HostSteamId`、自己用本地 SteamID），无法解析时回退为 `pN`。文件读写全部 try/catch，不阻塞主流程。
+- 游戏内语音 HUD：`NetRunner.DrawVoiceHud`（右上角，随像素字体 FixedScale；仅在语音开启且联机 InGame/Loading 且本机说话/自己静音/有远端说话时显示）：显示“自己说话中 / 自己已静音 / P1 说话中…”（基于最近 350ms 是否收到语音包）。
+- 单测仍为 111 通过 / 0 失败（本阶段为 UI/状态与本地持久化改动，未改协议）。

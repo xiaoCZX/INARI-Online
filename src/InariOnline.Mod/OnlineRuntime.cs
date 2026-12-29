@@ -203,6 +203,53 @@ namespace InariOnline.Mod
             Role == LobbyRole.Host ? (_hostSession != null && (_hostSession.State == SessionState.InGame || _hostSession.State == SessionState.Loading)) :
             Role == LobbyRole.Guest ? (_clientSession != null && (_clientSession.State == SessionState.InGame || _clientSession.State == SessionState.Loading)) : false;
 
+        /// <summary>语音偏好（静音/音量）持久化键：尽量用 SteamID，无法解析时返回 null 由 VoiceEngine 回退为 pN。</summary>
+        public static string ResolveVoiceSenderKey(byte playerId)
+        {
+            try
+            {
+                if (Role == LobbyRole.Host)
+                {
+                    if (playerId == 0) return SteamGateway.LocalSteamId.ToString(CultureInfo.InvariantCulture);
+                    if (_hostPump != null && _hostPump.TryGetSteamIdByPlayerId(playerId, out ulong sid) && sid != 0)
+                        return sid.ToString(CultureInfo.InvariantCulture);
+                    return null;
+                }
+                if (Role == LobbyRole.Guest)
+                {
+                    if (playerId == 0 && Lobby != null) return Lobby.HostSteamId.ToString(CultureInfo.InvariantCulture);
+                    if (playerId == LocalPlayerIdValue) return SteamGateway.LocalSteamId.ToString(CultureInfo.InvariantCulture);
+                    return null;
+                }
+            }
+            catch (Exception) { }
+            return null;
+        }
+
+        /// <summary>语音设置页可控制的会话内玩家列表（排除本机，含房主与已听到的远端说话者）。</summary>
+        public static void GetVoicePeerCandidates(List<byte> dst)
+        {
+            if (dst == null) return;
+            dst.Clear();
+            if (Role == LobbyRole.None) return;
+            byte local = LocalPlayerIdValue;
+            dst.Add(0);
+            if (Role == LobbyRole.Host && _hostSession != null)
+            {
+                _voiceJoinedScratch.Clear();
+                _hostSession.GetJoinedPlayerIds(_voiceJoinedScratch);
+                for (int i = 0; i < _voiceJoinedScratch.Count; i++) if (!dst.Contains(_voiceJoinedScratch[i])) dst.Add(_voiceJoinedScratch[i]);
+            }
+            else if (Role == LobbyRole.Guest && local != 255 && !dst.Contains(local))
+            {
+                dst.Add(local);
+            }
+            for (byte pid = 1; pid <= 3; pid++)
+                if (VoiceEngine.HasReceiver(pid) && !dst.Contains(pid)) dst.Add(pid);
+            dst.Remove(local);
+        }
+        private static readonly List<byte> _voiceJoinedScratch = new List<byte>(4);
+
         public static bool RoomCoopCutscene => Role == LobbyRole.Host
             ? InariOnlinePlugin.Cfg.CoopCutsceneAllPlayers.Value
             : (_clientSession != null && _clientSession.Rules != null && _clientSession.Rules.CoopCutsceneAllPlayers);
@@ -1409,7 +1456,7 @@ namespace InariOnline.Mod
             SteamGateway.Pump();
             CoopRemotePlayerView.Tick(); // 客人端房主镜像位置插值（每帧平滑）
             RespawnRuleRuntime.Tick(Time.unscaledTime); // 死亡惩罚倒计时
-            try { VoiceEngine.Tick(); } catch (Exception) { } // M8 语音采集/转发/解码播放
+            try { VoiceEngine.ResolveSenderKey = ResolveVoiceSenderKey; VoiceEngine.Tick(); } catch (Exception) { } // M8 语音采集/转发/解码播放
             if (Role == LobbyRole.Guest && CoopRuntime.InSession)
             {
                 try

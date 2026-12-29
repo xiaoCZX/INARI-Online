@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Text;
 using InariOnline.Core.Protocol;
+using BepInEx;
 using Steamworks;
 using UnityEngine;
 using UnityEngine.InputSystem;
@@ -18,6 +21,13 @@ namespace InariOnline.Mod
         public static Action<byte, byte[], int> HostBroadcastExcept;   // 房主：发给除 skip pid 外的所有客人
         public static string Status = "语音未启用";
         public static bool IsRecording { get; private set; }
+        public static bool SelfMuted { get; private set; }
+        /// <summary>由 OnlineRuntime 注入：把 PlayerId 解析为持久化键（优先 SteamID 字符串，解析不到回退 pN）。</summary>
+        public static Func<byte, string> ResolveSenderKey;
+        private sealed class SenderPref { public bool Muted; public float Volume = 1f; }
+        private static Dictionary<string, SenderPref> _prefsByKey = new Dictionary<string, SenderPref>();
+        private static bool _prefsLoaded;
+        private const string PrefsFileName = "inari.online.voice.json";
         public static int ActiveReceivers => _receivers.Count;
         public static int ActivePlaybacks => _playbacks.Count;
         public static long PacketsSent { get; private set; }
@@ -65,6 +75,7 @@ namespace InariOnline.Mod
             IsRecording = false;
             _ending = false;
             _sentStart = false;
+            SelfMuted = false;
             _router.Reset();
             _receivers.Clear();
             _lastVoiceMs.Clear();
@@ -79,6 +90,143 @@ namespace InariOnline.Mod
         public static bool IsSpeaking(byte playerId)
         {
             return _lastVoiceMs.TryGetValue(playerId, out var t) && NowMs - t <= 350;
+        }
+
+        public static bool HasReceiver(byte playerId) => _receivers.ContainsKey(playerId) || _playbacks.ContainsKey(playerId);
+
+        public static void GetSpeakingSenders(List<byte> dst, int max = 4)
+        {
+            if (dst == null) return;
+            long now = NowMs;
+            foreach (var kv in _lastVoiceMs)
+            {
+                if (dst.Count >= max) break;
+                if (now - kv.Value <= 350 && kv.Key != LocalSenderId) dst.Add(kv.Key);
+            }
+        }
+
+        public static void ToggleSelfMute()
+        {
+            SelfMuted = !SelfMuted;
+            if (SelfMuted && IsRecording)
+            {
+                try { SteamUser.StopVoiceRecording(); } catch (Exception) { }
+                IsRecording = false;
+                _ending = true;
+            }
+        }
+
+        // ------------------------------------------------------------------ 每玩家静音/音量（持久化 inari.online.voice.json）
+
+        private static string KeyFor(byte sender)
+        {
+            try
+            {
+                var k = ResolveSenderKey?.Invoke(sender);
+                if (!string.IsNullOrEmpty(k)) return k;
+            }
+            catch (Exception) { }
+            return "p" + sender;
+        }
+
+        private static string PrefsPath()
+        {
+            try { return Path.Combine(Paths.ConfigPath, PrefsFileName); }
+            catch (Exception) { return PrefsFileName; }
+        }
+
+        private static void EnsurePrefsLoaded()
+        {
+            if (_prefsLoaded) return;
+            _prefsLoaded = true;
+            try
+            {
+                string path = PrefsPath();
+                if (!File.Exists(path)) return;
+                string txt = File.ReadAllText(path);
+                int pi = txt.IndexOf("\"players\":{", StringComparison.Ordinal);
+                if (pi < 0) return;
+                int i = pi + "\"players\":{".Length;
+                while (i < txt.Length)
+                {
+                    int q1 = txt.IndexOf('"', i);
+                    if (q1 < 0) break;
+                    int q2 = txt.IndexOf('"', q1 + 1);
+                    if (q2 < 0) break;
+                    string key = txt.Substring(q1 + 1, q2 - q1 - 1);
+                    int objEnd = txt.IndexOf('}', q2);
+                    if (objEnd < 0) break;
+                    string body = txt.Substring(q2 + 1, objEnd - q2 - 1);
+                    var pref = new SenderPref();
+                    int mi = body.IndexOf("\"muted\":", StringComparison.Ordinal);
+                    if (mi >= 0) pref.Muted = body.Substring(mi + 8).TrimStart().StartsWith("true", StringComparison.OrdinalIgnoreCase);
+                    int vi = body.IndexOf("\"volume\":", StringComparison.Ordinal);
+                    if (vi >= 0)
+                    {
+                        int vs = vi + 9;
+                        int ve = body.IndexOfAny(new[] { ',', '}', ' ' }, vs);
+                        string num = ve < 0 ? body.Substring(vs) : body.Substring(vs, ve - vs);
+                        if (float.TryParse(num, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var v))
+                            pref.Volume = Mathf.Clamp01(v);
+                    }
+                    _prefsByKey[key] = pref;
+                    i = objEnd + 1;
+                    if (i < txt.Length && txt[i] == ',') i++;
+                }
+            }
+            catch (Exception) { }
+        }
+
+        private static SenderPref GetPref(byte sender)
+        {
+            EnsurePrefsLoaded();
+            string key = KeyFor(sender);
+            if (!_prefsByKey.TryGetValue(key, out var pref))
+            {
+                pref = new SenderPref();
+                _prefsByKey[key] = pref;
+            }
+            return pref;
+        }
+
+        public static bool IsSenderMuted(byte sender) => GetPref(sender).Muted;
+        public static float GetSenderVolume(byte sender) => GetPref(sender).Volume;
+
+        public static void SetSenderMuted(byte sender, bool muted)
+        {
+            var pref = GetPref(sender);
+            pref.Muted = muted;
+            if (muted && _playbacks.TryGetValue(sender, out var pb) && pb != null) pb.Clear();
+            SavePrefsNow();
+        }
+
+        public static void SetSenderVolume(byte sender, float volume)
+        {
+            var pref = GetPref(sender);
+            pref.Volume = Mathf.Clamp01(volume);
+            SavePrefsNow();
+        }
+
+        private static void SavePrefsNow()
+        {
+            try
+            {
+                var sb = new StringBuilder();
+                sb.Append("{\"version\":1,\"players\":{");
+                bool first = true;
+                foreach (var kv in _prefsByKey)
+                {
+                    if (!first) sb.Append(',');
+                    first = false;
+                    string key = (kv.Key ?? string.Empty).Replace("\\", "\\\\").Replace("\"", "\\\"");
+                    sb.Append('\"').Append(key).Append("\":{\"muted\":").Append(kv.Value.Muted ? "true" : "false")
+                      .Append(",\"volume\":").Append(kv.Value.Volume.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)).Append('}');
+                }
+                sb.Append("}}");
+                Directory.CreateDirectory(Path.GetDirectoryName(PrefsPath()) ?? ".");
+                File.WriteAllText(PrefsPath(), sb.ToString());
+            }
+            catch (Exception) { }
         }
 
         public static bool IsAnyRemoteSpeaking()
@@ -177,7 +325,14 @@ namespace InariOnline.Mod
             }
 
             var kb = Keyboard.current;
-            bool held = kb != null && kb[GetPttKey()].isPressed;
+            if (kb != null)
+            {
+                Key muteKey = Key.M;
+                if (!string.IsNullOrEmpty(cfg.VoiceSelfMuteKey.Value) && Enum.TryParse<Key>(cfg.VoiceSelfMuteKey.Value, true, out var mk)) muteKey = mk;
+                if (kb[muteKey].wasPressedThisFrame) ToggleSelfMute();
+            }
+            bool held = !SelfMuted && kb != null && kb[GetPttKey()].isPressed;
+            if (!held && IsRecording && !SelfMuted) { /* 松开处理在下面同一分支 */ }
             if (held && !IsRecording)
             {
                 try
@@ -199,15 +354,15 @@ namespace InariOnline.Mod
                 try { SteamUser.StopVoiceRecording(); } catch (Exception) { }
                 IsRecording = false;
                 _ending = true;
-                Status = "语音：安静";
+                Status = SelfMuted ? "语音：自己已静音（按静音键取消）" : "语音：安静";
             }
 
             if (IsRecording || _ending)
             {
                 DrainTailAndSend();
             }
-            else if (Status == "语音未启用") Status = "语音：安静";
-            else if (Status != "语音：安静" && !IsRecording) Status = "语音：安静";
+            else if (Status == "语音未启用") Status = SelfMuted ? "语音：自己已静音（按静音键取消）" : "语音：安静";
+            else if (Status != "语音：安静" && !IsRecording) Status = SelfMuted ? "语音：自己已静音（按静音键取消）" : "语音：安静";
 
             DecodeAndPlay(now, cfg.VoiceVolume.Value);
         }
@@ -326,12 +481,19 @@ namespace InariOnline.Mod
                 {
                     var frame = _frameBuffer[i];
                     if (frame.Payload == null || frame.Payload.Length == 0) continue;
-                    DecodeFrame(kv.Key, frame.Payload, volume);
+                    var pref = GetPref(kv.Key);
+                    if (pref.Muted) continue;
+                    DecodeFrame(kv.Key, frame.Payload, volume * pref.Volume);
                 }
             }
             if (deadSenders != null) foreach (var pid in deadSenders) _receivers.Remove(pid);
-            // 音量实时生效
-            foreach (var kv in _playbacks) { if (kv.Value != null) kv.Value.SetGain(volume); }
+            // 音量实时生效（总音量 × 每玩家音量；静音玩家保持 0）
+            foreach (var kv in _playbacks)
+            {
+                if (kv.Value == null) continue;
+                var pref = GetPref(kv.Key);
+                kv.Value.SetGain(pref.Muted ? 0f : volume * pref.Volume);
+            }
         }
 
         private static void DecodeFrame(byte sender, byte[] compressed, float volume)

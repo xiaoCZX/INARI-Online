@@ -107,6 +107,17 @@ namespace InariOnline.Transport
             return false;
         }
 
+        /// <summary>按 PlayerId 反查 SteamID（语音设置按 SteamID 持久化静音/音量用）。</summary>
+        public bool TryGetSteamIdByPlayerId(byte playerId, out ulong remoteSteamId)
+        {
+            foreach (var t in _tunnelsByConn.Values)
+            {
+                if (t.PlayerId.Value == playerId) { remoteSteamId = t.RemoteSteamId; return true; }
+            }
+            remoteSteamId = 0;
+            return false;
+        }
+
         public void Poll()
         {
             if (_disposed) return;

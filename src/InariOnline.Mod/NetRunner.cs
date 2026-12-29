@@ -351,6 +351,7 @@ namespace InariOnline.Mod
             DrawLauncherButton();
             DrawGatherHud();
             DrawRespawnHud();
+            DrawVoiceHud();
             float winW = WinW;
             if (_showOverlay)
             {
@@ -858,6 +859,31 @@ namespace InariOnline.Mod
                 _gatherHitRects.Add(nr);
                 t.Text.DrawWrapped(x + 12f * u, y + 8f * u, OnlineRuntime.GatherNotice, PanelScale, innerW, PixelTheme.ColText);
             }
+        }
+
+        private static readonly List<byte> _voiceSpeakScratch = new List<byte>(4);
+        private static readonly List<byte> _voicePeerScratch = new List<byte>(4);
+
+        private void DrawVoiceHud()
+        {
+            if (!InariOnlinePlugin.Cfg.VoiceEnabled.Value || !OnlineRuntime.VoiceAllowed) return;
+            bool rec = VoiceEngine.IsRecording;
+            _voiceSpeakScratch.Clear();
+            VoiceEngine.GetSpeakingSenders(_voiceSpeakScratch);
+            if (!rec && !VoiceEngine.SelfMuted && _voiceSpeakScratch.Count == 0) return;
+            var t = _theme;
+            string text = string.Empty;
+            if (VoiceEngine.SelfMuted) text += "自己已静音  ";
+            else if (rec) text += "自己说话中  ";
+            for (int i = 0; i < _voiceSpeakScratch.Count; i++) text += $"P{_voiceSpeakScratch[i]} 说话中  ";
+            if (string.IsNullOrEmpty(text)) return;
+            int scale = FixedScale;
+            float u = scale / 2f;
+            float w = t.Text.MeasureWidth(text, scale) + 28f * u;
+            float h = t.Text.LineHeight(scale) + 16f * u;
+            var r = new Rect(Screen.width - w - 18f, 16f, w, h);
+            GUI.Box(r, GUIContent.none, t.Box);
+            t.Text.DrawSingle(r.x + 12f * u, r.y + 8f * u, text, scale, PixelTheme.ColGold, w - 20f * u);
         }
 
         private void DrawRespawnHud()
@@ -1460,8 +1486,31 @@ namespace InariOnline.Mod
                 StepperRow(0f, ref y, W, step, "抖动缓冲", $"{cfg.VoiceJitterMs.Value}ms",
                     () => { cfg.VoiceJitterMs.Value = Mathf.Clamp(cfg.VoiceJitterMs.Value - 10, 40, 150); SaveSettings(); },
                     () => { cfg.VoiceJitterMs.Value = Mathf.Clamp(cfg.VoiceJitterMs.Value + 10, 40, 150); SaveSettings(); });
+                if (ChoiceRow(0f, ref y, W, $"自己静音：{(VoiceEngine.SelfMuted ? "静音中" : "正常")}（快捷键 {cfg.VoiceSelfMuteKey.Value}）点击切换", step))
+                    VoiceEngine.ToggleSelfMute();
                 string speaking = VoiceEngine.IsRecording ? Success("说话中") : (VoiceEngine.IsAnyRemoteSpeaking() ? Teal("队友说话中") : Muted("安静"));
                 Label(0f, ref y, W, $"状态：{VoiceEngine.Status} · 本机 {speaking} · 远端 {VoiceEngine.ActivePlaybacks} 人 · 已发 {VoiceEngine.PacketsSent} 包 / 收 {VoiceEngine.PacketsReceived} 包 / 解码 {VoiceEngine.FramesDecoded} 帧", PanelScale, null, 6f);
+                _voicePeerScratch.Clear();
+                OnlineRuntime.GetVoicePeerCandidates(_voicePeerScratch);
+                if (_voicePeerScratch.Count == 0)
+                {
+                    Label(0f, ref y, W, Muted("进入联机游戏并听到队友语音后，可在这里单独调节每位队友的静音与音量（按 SteamID 保存到 inari.online.voice.json）。"), PanelScale, null, 4f);
+                }
+                else
+                {
+                    for (int pi = 0; pi < _voicePeerScratch.Count; pi++)
+                    {
+                        byte vpid = _voicePeerScratch[pi];
+                        bool vmuted = VoiceEngine.IsSenderMuted(vpid);
+                        string vname = OnlineRuntime.GetPlayerDisplayName(vpid);
+                        if (ChoiceRow(0f, ref y, W, $"P{vpid} {vname}：{(vmuted ? "已静音" : "正常")} 点击切换静音", step))
+                            VoiceEngine.SetSenderMuted(vpid, !vmuted);
+                        int vpct = Mathf.RoundToInt(VoiceEngine.GetSenderVolume(vpid) * 100f);
+                        StepperRow(0f, ref y, W, step, $"P{vpid} 语音音量", $"{vpct}%",
+                            () => VoiceEngine.SetSenderVolume(vpid, VoiceEngine.GetSenderVolume(vpid) - 0.1f),
+                            () => VoiceEngine.SetSenderVolume(vpid, VoiceEngine.GetSenderVolume(vpid) + 0.1f));
+                    }
+                }
                 Label(0f, ref y, W, Muted("说明：语音使用系统默认麦克风（Steam Voice 采集/压缩），仅在联机进入游戏后且开启语音时才占用麦克风；同一联机隧道独立语音通道不可靠传输，房主负责转发。默认关闭。"), PanelScale, null, 6f);
             }
 
