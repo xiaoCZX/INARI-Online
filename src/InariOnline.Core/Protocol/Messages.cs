@@ -598,6 +598,7 @@ namespace InariOnline.Core.Protocol
         public float VelY;
         public byte Facing;       // 0 左 1 右
         public byte State;        // 移动状态枚举（游戏适配层映射）
+        public byte ClimbMode;    // 爬墙子状态：0 无 1 上爬 2 下滑 3 墙角 4 挂墙静止 5 天花板静止 6 天花板移动 7 墙上→天花板过渡 8 天花板→墙过渡
         public ushort AnimStateHash;
         public byte AnimPhase;
         public byte Hp;
@@ -628,7 +629,7 @@ namespace InariOnline.Core.Protocol
         public PlayerSnapshot[] Players = Array.Empty<PlayerSnapshot>();
         public EntitySnapshot[] Entities = Array.Empty<EntitySnapshot>();
 
-        public const int PlayerBytes = 30;
+        public const int PlayerBytes = 31;
 
         public static int EstimateEntityBytes(in EntitySnapshot e) => 24 + (e.Extra != null ? e.Extra.Length : 0);
 
@@ -657,6 +658,7 @@ namespace InariOnline.Core.Protocol
                 w.WriteFloat(p.VelY);
                 w.WriteByte(p.Facing);
                 w.WriteByte(p.State);
+                w.WriteByte(p.ClimbMode);
                 w.WriteUShort(p.AnimStateHash);
                 w.WriteByte(p.AnimPhase);
                 w.WriteByte(p.Hp);
@@ -691,7 +693,7 @@ namespace InariOnline.Core.Protocol
             {
                 var p = new PlayerSnapshot();
                 if (!r.TryReadByte(out p.PlayerId) || !r.TryReadByte(out p.Flags) || !r.TryReadFloat(out p.PosX) || !r.TryReadFloat(out p.PosY) ||
-                    !r.TryReadFloat(out p.VelX) || !r.TryReadFloat(out p.VelY) || !r.TryReadByte(out p.Facing) || !r.TryReadByte(out p.State) ||
+                    !r.TryReadFloat(out p.VelX) || !r.TryReadFloat(out p.VelY) || !r.TryReadByte(out p.Facing) || !r.TryReadByte(out p.State) || !r.TryReadByte(out p.ClimbMode) ||
                     !r.TryReadUShort(out p.AnimStateHash) || !r.TryReadByte(out p.AnimPhase) || !r.TryReadByte(out p.Hp) ||
                     !r.TryReadByte(out p.Stamina) || !r.TryReadUShort(out p.ActionSeq)) return false;
                 players[i] = p;

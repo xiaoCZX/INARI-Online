@@ -85,7 +85,7 @@ namespace InariOnline.Transport
                 AutoRecycle = true,
                 UpdateTime = 15,
                 PingInterval = 1000,
-                DisconnectTimeout = 5000,
+                DisconnectTimeout = 15000, // 场景切换/加载卡顿可能超过 5 秒，放宽到 15 秒避免误判断线（真正断线由重连与 owner 检测兜底）
                 SimulatePacketLoss = false,
                 SimulateLatency = false
             };

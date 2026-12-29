@@ -458,7 +458,7 @@ namespace InariOnline.Mod
                     byte self = OnlineRuntime.LocalPlayerIdValue;
                     if (self < 4 && gm.PlayerStateMachine != null) DrawNameplateFor(cam, self, gm.PlayerStateMachine.transform);
                     var hostView = CoopRemotePlayerView.HostTransform;
-                    if (hostView != null && self != 0) DrawNameplateFor(cam, 0, hostView);
+                    if (hostView != null && self != 0 && CoopRemotePlayerView.Visible) DrawNameplateFor(cam, 0, hostView);
                 }
             }
             catch (Exception) { }

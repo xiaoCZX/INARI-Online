@@ -27,6 +27,7 @@ namespace InariOnline.Game.Coop
         private bool _inGame;
         private readonly Dictionary<byte, Vector3> _lastPos = new Dictionary<byte, Vector3>();
         private readonly Dictionary<byte, Vector3> _lastVel = new Dictionary<byte, Vector3>();
+        private readonly Dictionary<byte, Vector3> _lastKnownPos = new Dictionary<byte, Vector3>(); // 客人断线瞬间的位置（重连后在其附近恢复克隆）
         private float _lastCollectTime = -1f;
         private string _sceneName = string.Empty;
         public SessionRules Rules { get; private set; } = new SessionRules();
@@ -44,12 +45,19 @@ namespace InariOnline.Game.Coop
         {
             _joined.Remove(playerId);
             _present.Remove(playerId);
+            bool transient = reason == DisconnectReasonCode.Timeout || reason == DisconnectReasonCode.TransportClosed;
+            var clone = PlayerCloneService.Find(playerId);
+            if (clone != null && clone.Machine != null)
+            {
+                if (transient) _lastKnownPos[playerId] = clone.Machine.transform.position;
+                else _lastKnownPos.Remove(playerId);
+            }
             if (_spawned.Remove(playerId))
             {
                 _lastPos.Remove(playerId);
                 _lastVel.Remove(playerId);
                 PlayerCloneService.Despawn(playerId);
-                CoopLog.I($"[NetGame] 客人 P{playerId} 离开（{reason}），已移除克隆角色");
+                CoopLog.I($"[NetGame] 客人 P{playerId} 离开（{reason}），已移除克隆角色{(transient ? "（保留位置，等待自动重连）" : string.Empty)}");
             }
         }
 
@@ -96,6 +104,8 @@ namespace InariOnline.Game.Coop
             try { facing = machine.GetFaceDirection(); } catch (Exception) { }
             byte state = 0;
             try { state = (byte)(int)machine.CurrentStateType; } catch (Exception) { }
+            byte climbMode = 0;
+            try { if ((PlayerStateType)state == PlayerStateType.Climb) climbMode = ComputeClimbMode(machine); } catch (Exception) { }
             return new PlayerSnapshot
             {
                 PlayerId = playerId,
@@ -106,9 +116,38 @@ namespace InariOnline.Game.Coop
                 VelY = vel.y,
                 Facing = (byte)(facing < 0 ? 0 : 1),
                 State = state,
+                ClimbMode = climbMode,
                 Hp = 100,
                 Stamina = 100
             };
+        }
+
+        /// <summary>
+        /// 复刻 PlayerClimbState 的动画判定（墙面上爬/下滑/墙角/静止，天花板静止/移动，墙面⇄天花板过渡），
+        /// 让客人端房主镜像能按真实子状态播放动画（静止挂墙不再一直播上爬、倒挂天花板播天花板动画）。
+        /// 编码：1 上爬 2 下滑 3 墙角 4 挂墙静止 5 天花板静止 6 天花板移动 7 墙上→天花板 8 天花板→墙。
+        /// </summary>
+        private static byte ComputeClimbMode(PlayerStateMachine machine)
+        {
+            try
+            {
+                var col = machine != null ? machine.Collision2D : null;
+                if (col == null) return 4;
+                if (col.IsClimbTransitionPending)
+                    return col.PendingClimbTransition == PlayerCollision2D.ClimbTransitionKind.CeilToWall ? (byte)8 : (byte)7;
+                var ci = col.CollisionInfo;
+                Vector3 v = machine.Velocity;
+                if (ci.climbingCeil)
+                {
+                    if ((!ci.right && v.x > 0.05f) || (!ci.left && v.x < -0.05f)) return 6; // CeilingMove
+                    return 5; // ClimbCeiling
+                }
+                if (!ci.above && v.y > 0.05f) return 1;  // ClimbUp
+                if (!ci.above && v.y < -0.05f) return 2; // ClimbDown
+                if ((ci.right && !ci.bottomRight) || (ci.left && !ci.bottomLeft)) return 3; // ClimbCorner
+                return 4; // ClimbIdle
+            }
+            catch (Exception) { return 4; }
         }
 
         public void CollectEntities(List<EntitySnapshot> dst, int maxEntities)
@@ -222,6 +261,7 @@ namespace InariOnline.Game.Coop
             else
             {
                 _present.Remove(playerId);
+                _lastKnownPos.Remove(playerId);
                 if (_spawned.Remove(playerId))
                 {
                     _lastPos.Remove(playerId);
@@ -235,7 +275,15 @@ namespace InariOnline.Game.Coop
         private void SpawnClone(byte p)
         {
             var offset = new Vector3(1.5f * p, 0f, 0f);
-            var h = PlayerCloneService.Spawn(p, offset, out var error);
+            CloneHandle h;
+            string error;
+            if (_lastKnownPos.TryGetValue(p, out var restored))
+            {
+                _lastKnownPos.Remove(p);
+                h = PlayerCloneService.SpawnAt(p, restored, out error);
+                if (h != null) CoopLog.I($"[NetGame] 客人 P{p} 断线重连：按断线前位置 ({restored.x:0.0},{restored.y:0.0}) 恢复克隆角色");
+            }
+            else h = PlayerCloneService.Spawn(p, offset, out error);
             if (h != null) _spawned.Add(p);
             else CoopLog.W($"[NetGame] 为客人 P{p} 生成克隆角色失败：{error}");
         }
@@ -265,6 +313,7 @@ namespace InariOnline.Game.Coop
                 PlayerCloneService.Despawn(p);
             }
             _spawned.Clear();
+            _lastKnownPos.Clear();
             _lastCollectTime = -1f;
             CoopLog.I("[NetGame] 本轮结束：已清理客人克隆角色，房间与已加入玩家保留");
         }
@@ -315,6 +364,11 @@ namespace InariOnline.Game.Coop
         public StorySyncMsg PendingStorySync { get; private set; }
         public StorySyncMsg LastStorySync { get; private set; }
         public bool SyncStoryEnabled { get; set; } = true;
+        /// <summary>断线自动重连后的“回到会话”模式：不重复剧情同步、不切场景/不把领先的客人拉回房主场景，只恢复快照驱动。</summary>
+        public bool IsRejoin { get; set; }
+        private int _reconcileCount;
+        private float _nextReconcileLogAt;
+        public float LastReconcileDistance { get; private set; }
         public string HostSceneName => _hostSceneName;
         public string SceneSyncInfo => $"hostScene={_hostSceneName} synced={_sceneSynced} moveCount={_sceneSyncMoveCount} teleports={_teleportCount}";
         public Snapshot LastSnapshot { get; private set; }
@@ -324,7 +378,7 @@ namespace InariOnline.Game.Coop
         public bool AutoEnterAttempted { get; private set; }
         public string LastAutoEnterInfo { get; private set; } = string.Empty;
         public Action<string> OnBeginLoadCallback;
-        public Action<string> OnSessionEndedCallback;
+        public Action<DisconnectReasonCode, string> OnSessionEndedCallback;
 
         public void OnSessionStarted(byte localPlayerId, SessionRules rules)
         {
@@ -371,6 +425,11 @@ namespace InariOnline.Game.Coop
             {
                 var gm = Singleton<GameManager>.Instance;
                 if (gm == null || gm.PlayMode != PlayMode.GameMode) return;
+                if (!IsGuestInHostScene(gm))
+                {
+                    CoopRemotePlayerView.SetVisible(false);
+                    return;
+                }
                 for (int i = 0; i < snap.Players.Length; i++)
                 {
                     if (snap.Players[i].PlayerId == 0)
@@ -396,6 +455,9 @@ namespace InariOnline.Game.Coop
             _lastRequestedHostScene = string.Empty;
             _lastLoggedHostScene = string.Empty;
             _sceneSyncMoveCount = 0;
+            IsRejoin = false;
+            _reconcileCount = 0;
+            LastReconcileDistance = 0f;
             PendingStorySync = SyncStoryEnabled ? LastStorySync : null;
             CoopRemotePlayerView.Destroy();
             CoopLog.I("[Session] 客人已回到房间，等待房主再次开始游戏（进入游戏时会重新同步）");
@@ -452,10 +514,18 @@ namespace InariOnline.Game.Coop
             {
                 string scene = baseline != null ? Encoding.UTF8.GetString(baseline) : string.Empty;
                 if (string.IsNullOrEmpty(scene)) return;
-                if (_joinSyncCompleted)
+                if (IsRejoin || _joinSyncCompleted)
                 {
-                    // 首次加入同步完成后，房主后续切换场景不再同步给客人，避免把进度领先的客人拉回房主场景
-                    if (scene != _hostSceneName && scene != _lastLoggedHostScene)
+                    // 首次加入同步完成后（或断线重连恢复时），房主后续切换场景不再同步给客人，避免把进度领先的客人拉回房主场景；
+                    // 仅更新房主场景名供位置对齐/镜像显示判断是否与客人本地同场景。
+                    _joinSyncCompleted = true;
+                    _allowSnapshotTeleport = false;
+                    if (scene != _hostSceneName)
+                    {
+                        if (IsRejoin) CoopLog.I($"[SceneSync] 重连恢复：客人保持本地场景与进度（房主当前场景 {scene}）");
+                        _hostSceneName = scene;
+                    }
+                    if (scene != _lastLoggedHostScene)
                     {
                         _lastLoggedHostScene = scene;
                         CoopLog.I($"[SceneSync] 已过首次加入同步，忽略房主后续场景变化（房主现在 {scene}，客人保持本地进度）");
@@ -503,6 +573,13 @@ namespace InariOnline.Game.Coop
         {
             if (msg == null) return;
             LastStorySync = msg;
+            if (IsRejoin)
+            {
+                PendingStorySync = null;
+                _storySyncApplied = true;
+                CoopLog.I("[StorySync] 断线重连恢复：跳过重复剧情/能力同步（仅在加入房间时执行一次）");
+                return;
+            }
             if (!SyncStoryEnabled)
             {
                 PendingStorySync = null;
@@ -676,6 +753,19 @@ namespace InariOnline.Game.Coop
             }
         }
 
+        private bool IsGuestInHostScene(GameManager gm)
+        {
+            try
+            {
+                if (IsHostSceneLoaded()) return true;
+                if (TryGetCurrentSceneName(gm, out var local) && string.Equals(local, _hostSceneName, StringComparison.Ordinal)) return true;
+                var active = SceneManager.GetActiveScene();
+                if (active.IsValid() && string.Equals(active.name, _hostSceneName, StringComparison.Ordinal)) return true;
+            }
+            catch (Exception) { }
+            return false;
+        }
+
         /// <summary>客人本地玩家位置跟随房主世界里的自己（客人克隆体 P{localId} 的权威位置）对齐；偏差较大时传送过去。</summary>
         private void SyncLocalPlayerFromSnapshot(Snapshot snap)
         {
@@ -684,19 +774,21 @@ namespace InariOnline.Game.Coop
                 var gm = Singleton<GameManager>.Instance;
                 if (gm == null || gm.PlayMode != PlayMode.GameMode || gm.PlayerStateMachine == null) return;
                 if (string.IsNullOrEmpty(_hostSceneName)) return;
-                string localScene;
-                bool sceneReady = IsHostSceneLoaded() || (TryGetCurrentSceneName(gm, out localScene) && string.Equals(localScene, _hostSceneName, StringComparison.Ordinal));
+                bool sceneReady = IsGuestInHostScene(gm);
                 if (!sceneReady)
                 {
-                    TrySyncScene(); // 场景还没对齐：先切场景，不传送
+                    if (!IsRejoin && !_joinSyncCompleted) TrySyncScene(); // 首次加入场景还没对齐：先切场景，不传送；重连后/已同步过不拉回
                     return;
                 }
                 _sceneSynced = true;
 
-                // 只有在“首次加入同步”时用快照里的克隆体位置把客人对齐到房主身边一次；
-                // 之后不再用快照拉客人位置（否则进度领先的客人会被不断拉回房主处）。
-                if (!_allowSnapshotTeleport || _joinSyncCompleted) return;
+                if (!_allowSnapshotTeleport || _joinSyncCompleted)
+                {
+                    ReconcileLocalPlayerFromSnapshot(gm, snap);
+                    return;
+                }
 
+                // 首次加入同步：用快照里的克隆体位置把客人对齐到房主身边一次
                 bool found = false;
                 float x = 0f, y = 0f;
                 for (int i = 0; i < snap.Players.Length; i++)
@@ -714,12 +806,64 @@ namespace InariOnline.Game.Coop
                 _joinSyncCompleted = true;
                 _teleportCount++;
                 _nextTeleportAllowed = Time.unscaledTime + 1.5f;
-                CoopLog.I($"[SceneSync] 首次加入同步：客人角色对齐到房主位置 ({x:0.0},{y:0.0})（原位置 {cur.x:0.0},{cur.y:0.0}，偏差 {dist:0.00}）；之后不再自动拉回");
+                CoopLog.I($"[SceneSync] 首次加入同步：客人角色对齐到房主位置 ({x:0.0},{y:0.0})（原位置 {cur.x:0.0},{cur.y:0.0}，偏差 {dist:0.00}）；之后与房主克隆体持续位置对齐");
                 if (dist > 0.25f) machine.OnTeleport(new Vector3(x, y, cur.z), false);
             }
             catch (Exception ex)
             {
                 CoopLog.W("[SceneSync] 对齐本地玩家位置异常：" + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// 客人本地角色由本地输入模拟，房主克隆体由同一输入在房主世界模拟（权威）。两者因碰撞/地形/时机可能慢慢错位，
+        /// 导致“房主视角客人在右、客人视角自己在左”。这里持续用快照里自己克隆体的位置做小幅对齐（误差大时传送），
+        /// 只在客人本地场景与房主当前场景一致时生效；走不同场景（领先/落后）时不做位置对齐。
+        /// </summary>
+        private void ReconcileLocalPlayerFromSnapshot(GameManager gm, Snapshot snap)
+        {
+            if (!_joinSyncCompleted) return;
+            if (!IsGuestInHostScene(gm)) return;
+            var machine = gm.PlayerStateMachine;
+            if (machine == null || snap.Players == null) return;
+            bool found = false;
+            float x = 0f, y = 0f;
+            for (int i = 0; i < snap.Players.Length; i++)
+            {
+                if (snap.Players[i].PlayerId == _localPlayerId) { x = snap.Players[i].PosX; y = snap.Players[i].PosY; found = true; break; }
+            }
+            if (!found) return;
+            if (Time.unscaledTime < _nextTeleportAllowed) return;
+            Vector3 cur = machine.transform.position;
+            float dx = x - cur.x;
+            float dy = y - cur.y;
+            float dist = Mathf.Sqrt(dx * dx + dy * dy);
+            LastReconcileDistance = dist;
+            if (dist > 3.0f)
+            {
+                machine.OnTeleport(new Vector3(x, y, cur.z), false);
+                _teleportCount++;
+                _nextTeleportAllowed = Time.unscaledTime + 0.75f;
+                CoopLog.I($"[PosSync] 客人本地角色与房主权威位置偏差过大（{dist:0.00}），传送到 ({x:0.0},{y:0.0})");
+                return;
+            }
+            if (dist > 0.8f)
+            {
+                // 20Hz 快照、每次收敛 18%，避免把网络延迟带来的领先/滞后硬拉成橡皮筋
+                var delta = new Vector3(dx * 0.18f, dy * 0.18f, 0f);
+                machine.transform.position = cur + delta;
+                try
+                {
+                    if (machine.Collision2D != null && !ReferenceEquals(machine.Collision2D.transform, machine.transform))
+                        machine.Collision2D.transform.position += delta;
+                }
+                catch (Exception) { }
+                _reconcileCount++;
+                if (Time.unscaledTime >= _nextReconcileLogAt && (dist > 1.6f || _reconcileCount % 240 == 0))
+                {
+                    _nextReconcileLogAt = Time.unscaledTime + 2f;
+                    CoopLog.I($"[PosSync] 客人本地角色对齐房主克隆体：偏差 {dist:0.00}（本地 {cur.x:0.0},{cur.y:0.0} → 目标 {x:0.0},{y:0.0}）");
+                }
             }
         }
 
@@ -816,7 +960,7 @@ namespace InariOnline.Game.Coop
 
         public void OnSessionEnded(DisconnectReasonCode reason, string message)
         {
-            OnSessionEndedCallback?.Invoke(message);
+            OnSessionEndedCallback?.Invoke(reason, message ?? string.Empty);
         }
 
         public void Dispose()

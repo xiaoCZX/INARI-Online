@@ -131,6 +131,7 @@ namespace InariOnline.Mod
         private static float _guestAutoLeaveAt;
         private static string _guestAutoLeaveStatus = "房主已退出，已离开房间";
         private static bool _guestPresenceInGame;
+        private static bool _guestRejoinPending; // 客人断线重连中：重连成功后按“回到会话”处理（不重复剧情/场景同步）
         private static int _clientConnectAttempts;
         private const int MaxClientConnectAttempts = 6;
         private static float _clientRetryAt;
@@ -1331,6 +1332,8 @@ namespace InariOnline.Mod
 
         private static void StartClientTunnel(bool isRetry = false)
         {
+            bool rejoin = isRetry && _guestRejoinPending;
+            if (!isRetry) _guestRejoinPending = false;
             DisposeClientTunnel();
             if (!isRetry) { _clientConnectAttempts = 0; _clientRetryAt = 0f; _clientRetryScheduled = false; _hostLostChecks = 0; }
             _clientConnectAttempts++;
@@ -1375,17 +1378,28 @@ namespace InariOnline.Mod
 
             // 会话层（M4）
             _clientAdapter = new ClientPacketAdapter(_clientTransport, _clientPump);
-            _clientGame = new CoopClientGame { SyncStoryEnabled = InariOnlinePlugin.Cfg.SyncStoryWithHost.Value };
+            _clientGame = new CoopClientGame { SyncStoryEnabled = InariOnlinePlugin.Cfg.SyncStoryWithHost.Value, IsRejoin = rejoin };
+            if (rejoin) InariOnlinePlugin.Log.LogInfo("[Tunnel] 本次为重连恢复模式：不重复剧情/场景同步，仅恢复快照与位置对齐");
             _clientGame.OnBeginLoadCallback = scene =>
             {
                 Status = "房主已开始游戏，正在自动进入游戏……";
                 AddLocalSystemChat("房主开始了游戏，正在自动进入游戏……");
                 InariOnlinePlugin.Log.LogInfo($"[Session] 收到 BeginLoad（场景 {scene}），客人自动进入游戏");
             };
-            _clientGame.OnSessionEndedCallback = msg =>
+            _clientGame.OnSessionEndedCallback = (reason, msg) =>
             {
                 string tip = msg ?? string.Empty;
-                bool kicked = tip.Contains("移出") || tip.Contains("踢");
+                // 传输层超时/断开（例如客人自己切换场景加载卡顿、网络抖动）不是房主结束会话：
+                // 不退出存档、不离开房间，交给自动重连恢复（重连后按迟到加入重新建立会话）。
+                if (reason == DisconnectReasonCode.Timeout || reason == DisconnectReasonCode.TransportClosed)
+                {
+                    _guestRejoinPending = _guestPresenceInGame || IsLocalInGameMode();
+                    Status = "与房主的连接暂时中断，正在自动重连……";
+                    InariOnlinePlugin.Log.LogWarning($"[Session] 客人传输层断开（{reason}: {tip}），保持房间与当前游戏，自动重连");
+                    TryScheduleClientRetry("session-" + reason);
+                    return;
+                }
+                bool kicked = reason == DisconnectReasonCode.Kicked || tip.Contains("移出") || tip.Contains("踢");
                 _guestAutoLeaveStatus = kicked ? "你已被房主移出房间" : "房主已退出，已离开房间";
                 Status = kicked ? _guestAutoLeaveStatus : "房主已退出或会话已结束：" + tip;
                 InariOnlinePlugin.Log.LogWarning("[Session] 客人会话结束：" + tip + (kicked ? "（被房主踢出）" : string.Empty));
@@ -1409,7 +1423,13 @@ namespace InariOnline.Mod
             _clientSession.StateChanged += st =>
             {
                 InariOnlinePlugin.Log.LogInfo($"[Session] 客人会话状态 -> {st}");
-                if (st == SessionState.InGame) { Status = "已进入游戏：你的操作正在同步给房主"; AddLocalSystemChat("已进入游戏，你的操作正在同步给房主"); }
+                if (st == SessionState.InGame)
+                {
+                    bool rejoin = _guestRejoinPending;
+                    _guestRejoinPending = false;
+                    Status = rejoin ? "已重新连接房主，继续游戏" : "已进入游戏：你的操作正在同步给房主";
+                    AddLocalSystemChat(rejoin ? "已重新连接房主，继续游戏" : "已进入游戏，你的操作正在同步给房主");
+                }
             };
             _clientSession.BaselineApplied += bytes => InariOnlinePlugin.Log.LogInfo($"[Session] 客人收到基线 {bytes.Length} 字节");
             _clientSession.CutsceneSyncReceived += msg =>
@@ -1429,6 +1449,7 @@ namespace InariOnline.Mod
                 try { _clientGame?.ResetForNextRound(); } catch (Exception) { }
                 PendingInvite = null; PendingInviteDeadline = 0f;
                 _guestPresenceInGame = false;
+                _guestRejoinPending = false;
                 ResetGatherState();
                 CanGoToBoss = false; SelfInBossFight = false; BossFightActive = false;
                 Status = "房主结束了本轮游戏，房间保持开放，等待房主再次开始游戏";
@@ -1557,6 +1578,7 @@ namespace InariOnline.Mod
 
         private static void LeaveLocalSession()
         {
+            _guestRejoinPending = false;
             _clientConnectAttempts = 0;
             _clientRetryAt = 0f;
             _clientRetryScheduled = false;

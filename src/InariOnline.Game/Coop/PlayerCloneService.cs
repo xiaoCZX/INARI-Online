@@ -55,6 +55,24 @@ namespace InariOnline.Game.Coop
         /// <summary>在房主当前主角附近生成一个可被网络输入驱动的客人角色克隆。playerId 取 1..3。</summary>
         public static CloneHandle Spawn(byte playerId, Vector3 offset, out string error)
         {
+            try
+            {
+                var gm = Singleton<GameManager>.Instance;
+                var host = gm != null ? gm.PlayerStateMachine : null;
+                if (host == null || host.gameObject == null) { error = "房主玩家尚未就绪（不在游戏场景中）"; return null; }
+                return SpawnCore(playerId, host.transform.position + offset, out error);
+            }
+            catch (Exception ex) { error = ex.Message; return null; }
+        }
+
+        /// <summary>在指定世界坐标生成客人克隆（断线重连恢复时尽量回到客人断线前的位置）。</summary>
+        public static CloneHandle SpawnAt(byte playerId, Vector3 worldPos, out string error)
+        {
+            return SpawnCore(playerId, worldPos, out error);
+        }
+
+        private static CloneHandle SpawnCore(byte playerId, Vector3 worldPos, out string error)
+        {
             error = null;
             if (playerId == 0 || playerId > 3) { error = "playerId must be 1..3"; return null; }
             if (Find(playerId) != null) { error = $"clone for P{playerId} already exists"; return null; }
@@ -65,7 +83,7 @@ namespace InariOnline.Game.Coop
                 if (host == null || host.gameObject == null) { error = "房主玩家尚未就绪（不在游戏场景中）"; return null; }
                 EnsureHostRegistered();
 
-                var root = UnityEngine.Object.Instantiate(host.gameObject, host.transform.position + offset, host.transform.rotation);
+                var root = UnityEngine.Object.Instantiate(host.gameObject, worldPos, host.transform.rotation);
                 root.name = $"InariOnline_Clone_P{playerId}";
                 root.SetActive(true);
 
