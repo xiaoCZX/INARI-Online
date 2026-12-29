@@ -526,7 +526,7 @@ namespace InariOnline.Game.Coop
                 ApplyStoryDataToLocalSave(gm, PendingStorySync);
                 _storySyncApplied = true;
                 // 重新载入当前槽位，让新同步的技能/装备/收集状态在运行时生效（RestoreSlotSession → RehydrateSkillsFromSave）
-                try { gm.LoadSlot(gm.DataManager.OutGameData.SaveDataIndex); } catch (Exception ex2) { CoopLog.W("[StorySync] 重新载入技能状态异常：" + ex2.Message); }
+                RehydrateRuntimeSkills(gm);
             }
             catch (Exception ex)
             {
@@ -539,6 +539,26 @@ namespace InariOnline.Game.Coop
             if (items == null) return;
             for (int i = 0; i < items.Length; i++)
                 if (!string.IsNullOrEmpty(items[i])) set.Add(items[i]);
+        }
+
+        /// <summary>
+        /// 用内存中的 OutGameData 立即把技能/装备恢复到运行时（不读盘，避免 SaveOutGameData 异步写盘尚未完成时 LoadSlot 读到旧数据）。
+        /// ResetForSlotChange 清空旧绑定 → RehydrateSkillsFromSave 按 PlayerSkills/EquippedSkills 重新绑定（投掷苦无/特殊苦无等）。
+        /// </summary>
+        private static void RehydrateRuntimeSkills(GameManager gm)
+        {
+            try
+            {
+                var machine = gm != null ? gm.PlayerStateMachine : null;
+                if (machine == null) return;
+                machine.ResetForSlotChange();
+                machine.RehydrateSkillsFromSave();
+                CoopLog.I("[StorySync] 已按同步后的解锁数据重新绑定技能（投掷苦无/特殊苦无等）到运行时");
+            }
+            catch (Exception ex)
+            {
+                CoopLog.W("[StorySync] 重新绑定运行时技能异常：" + ex.GetType().Name + ": " + ex.Message);
+            }
         }
 
         private void ApplyStoryDataToLocalSave(GameManager gm, StorySyncMsg msg)
@@ -638,7 +658,7 @@ namespace InariOnline.Game.Coop
                     {
                         ApplyStoryDataToLocalSave(gm, PendingStorySync);
                         _storySyncApplied = true;
-                        gm.LoadSlot(gm.DataManager.OutGameData.SaveDataIndex); // 重新恢复技能到运行时
+                        RehydrateRuntimeSkills(gm); // 按内存中的同步数据立即重绑技能
                     }
                     catch (Exception ex) { CoopLog.W("[StorySync] 切场景前写入剧情数据异常：" + ex.Message); }
                 }
@@ -740,8 +760,8 @@ namespace InariOnline.Game.Coop
                     gm.LoadSlot(useSlot);
                     ApplyStoryDataToLocalSave(gm, PendingStorySync);
                     _storySyncApplied = true;
-                    // 再次载入槽位：从已写入同步数据的存档恢复技能/装备到运行时（否则刚跳完剧情仍没有投掷苦无等能力）
-                    gm.LoadSlot(useSlot);
+                    // 立即用内存里已同步的解锁数据重绑技能（不要立刻 LoadSlot：SaveOutGameData 是异步写盘，立刻读盘会读回旧数据）
+                    RehydrateRuntimeSkills(gm);
                     _lastRequestedHostScene = targetScene;
                     _hostSceneName = targetScene;
                     try { Singleton<BGMManager>.Instance.BeginLoadRestore(gm.DataManager.OutGameData); } catch (Exception) { }
