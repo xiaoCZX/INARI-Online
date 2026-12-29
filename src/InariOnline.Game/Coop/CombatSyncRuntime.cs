@@ -23,7 +23,7 @@ namespace InariOnline.Game.Coop
                 if (seq == _lastAttackSeq) return;
                 _lastAttackSeq = seq;
                 PlayerStateType st = machine.CurrentStateType;
-                if (st != PlayerStateType.Attack && st != PlayerStateType.DashAttack && st != PlayerStateType.JumpAttack && st != PlayerStateType.StaminaDrainAttack) return;
+                if (st != PlayerStateType.Attack && st != PlayerStateType.DashAttack && st != PlayerStateType.JumpAttack && st != PlayerStateType.StaminaDrainAttack && st != PlayerStateType.Throw) return;
                 var gm = Singleton<GameManager>.Instance;
                 Vector3 pos = machine.transform.position;
                 float dmg = 10f;
