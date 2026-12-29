@@ -194,6 +194,14 @@ namespace InariOnline.Core.Protocol
         }
     }
 
+    /// <summary>客人→房主：客人本地主角发起攻击（位置/朝向/伤害），由房主在权威世界对附近敌人结算伤害。</summary>
+    public sealed class CombatAttackMsg
+    {
+        public float X, Y, Damage; public byte Facing;
+        public byte[] Encode(){var w=new PacketWriter(24);w.WriteByte((byte)MsgId.CombatAttack);w.WriteFloat(X);w.WriteFloat(Y);w.WriteFloat(Damage);w.WriteByte(Facing);return w.ToArray();}
+        public static bool TryDecode(PacketReader r,out CombatAttackMsg m){m=null;if(!r.TryReadFloat(out var x)||!r.TryReadFloat(out var y)||!r.TryReadFloat(out var d)||!r.TryReadByte(out var f)||!r.IsAtEnd)return false;m=new CombatAttackMsg{X=x,Y=y,Damage=d,Facing=f};return true;}
+    }
+
     public static class SimpleExtraMessages
     {
         public static byte[] GatherRequest() => new[] { (byte)MsgId.GatherRequest };

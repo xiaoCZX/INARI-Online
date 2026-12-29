@@ -416,6 +416,15 @@
 - 说明：本阶段客人端敌人/BOSS 外观与位置/血量/死亡可见性已跟随房主；客人本地对这些傀儡的伤害结算与攻击转发尚未接入（下一步），因此客人本地攻击暂不结算到傀儡/房主世界。
 - 单测 102 通过 / 0 失败；协议保持 v10。
 
+## 3.39 协作攻击同步第一版：客人攻击转发房主结算伤害（2026-12-29，协议 v11）
+
+- 新增 `CombatSyncRuntime`（Game 层）与 `CombatAttack(0x73)` 消息（位置/朝向/伤害）：
+  - 客人端在 `OnlineRuntime.Poll` 每帧观察本地主角 `PlayerStateMachine`：进入 `Attack / DashAttack / JumpAttack / StaminaDrainAttack` 且 `StateChangeSequence` 变化时生成一次攻击事件（伤害取 `Entity.StatComponent.GetFinalStat(AttackDamage)`，位置/朝向取本地主角），通过 `OnGuestAttack → ClientSession.SendControl` 上报房主。
+  - 房主 `HostSession.CombatAttackReceived` → `CombatSyncRuntime.ApplyGuestAttack`：在房主世界当前存活的 `EnemyInGameEntity` / `BossInGameEntity` 中按“朝向侧 + 最近距离（约 4.5 单位，BOSS 放宽）”选一个目标，调用 `RequestDamage(damage, hostPlayerEntity)` 在房主世界结算伤害（房主权威血量/死亡/后续快照自动同步回客人傀儡）。
+  - 日志：`[Combat] 客人 P1 攻击结算到 xxx：伤害 12（剩余血量 …）`。
+- 限制：目前仅近战类攻击状态、单个最近目标、距离近似（未使用原生攻击判定盒/多段判定）；客人受击（怪物攻击客人）与投射物/苦无伤害尚未同步；下一批继续补齐怪物索敌/攻击客人以及投射物与更精确命中判定。
+- 协议升至 **v11**（两端必须同时更新）；单测 102 通过 / 0 失败。
+
 ## 4. 尚未实现 / 下一步（按优先级）
 
 1. **E1/E2/E3：双人角色同场与输入接管（最大工作项）**

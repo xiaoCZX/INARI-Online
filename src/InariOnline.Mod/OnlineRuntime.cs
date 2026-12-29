@@ -1404,6 +1404,16 @@ namespace InariOnline.Mod
             SteamGateway.Pump();
             CoopRemotePlayerView.Tick(); // 客人端房主镜像位置插值（每帧平滑）
             RespawnRuleRuntime.Tick(Time.unscaledTime); // 死亡惩罚倒计时
+            if (Role == LobbyRole.Guest && CoopRuntime.InSession)
+            {
+                try
+                {
+                    var gm = Singleton<GameManager>.Instance;
+                    if (gm != null && gm.PlayerStateMachine != null && gm.PlayMode == PlayMode.GameMode)
+                        InariOnline.Game.Coop.CombatSyncRuntime.ObserveGuestAttack(gm.PlayerStateMachine);
+                }
+                catch (Exception) { }
+            }
 
             float now = Time.unscaledTime;
             if (now >= _nextRelayPoll)
@@ -1854,6 +1864,7 @@ namespace InariOnline.Mod
                 HostBroadcastRespawnActivated(msg, skipPid: pid);
             };
             _hostSession.CatchUpRequested += pid => HostHandleCatchUpRequest(pid);
+            _hostSession.CombatAttackReceived += (pid, msg) => InariOnline.Game.Coop.CombatSyncRuntime.ApplyGuestAttack(pid, msg);
             _hostSession.AvatarStateReceived += (pid, msg) =>
             {
                 try { PlayerCloneService.ApplyAvatarState(pid, msg); }
@@ -2050,6 +2061,11 @@ namespace InariOnline.Mod
                 RespawnRuleRuntime.OnRemoteCheckpointActivated(pid);
             };
             _clientSession.CatchUpStateReceived += st => ApplyCatchUpUiState(st);
+            InariOnline.Game.Coop.CombatSyncRuntime.OnGuestAttack = msg =>
+            {
+                try { _clientSession?.SendControl(msg.Encode()); } catch (Exception) { }
+            };
+            InariOnline.Game.Coop.CombatSyncRuntime.ResetGuestSeq();
             _clientSession.RulesUpdated += rules =>
             {
                 if (rules == null) return;

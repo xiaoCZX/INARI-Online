@@ -63,6 +63,7 @@ namespace InariOnline.Core.Protocol
         CatchUpRequest = 0x70,
         CatchUpTeleport = 0x71,
         RulesUpdate = 0x72,
+        CombatAttack = 0x73,
         RejoinRequest = 0x50,
         RejoinAccepted = 0x51,
         RejoinRejected = 0x52

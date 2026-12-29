@@ -90,6 +90,7 @@ namespace InariOnline.Core.Net
         public event Action<byte, AvatarStateMsg> AvatarStateReceived;
         public event Action<byte, RespawnActivatedMsg> RespawnPointActivatedReceived;
         public event Action<byte> CatchUpRequested;
+        public event Action<byte, CombatAttackMsg> CombatAttackReceived;
 
         public HostSession(IPacketTransport transport, IHostGame game, HostOptions options)
         {
@@ -240,6 +241,13 @@ namespace InariOnline.Core.Net
                     break;
                 case MsgId.CatchUpRequest:
                     if (_peers.TryGetValue(peerId, out var pcu) && pcu.Joined) CatchUpRequested?.Invoke(peerId);
+                    break;
+                case MsgId.CombatAttack:
+                    if (CombatAttackMsg.TryDecode(r, out var ca))
+                    {
+                        if (_peers.TryGetValue(peerId, out var pca) && pca.Joined) CombatAttackReceived?.Invoke(peerId, ca);
+                    }
+                    else InvalidPackets++;
                     break;
                 default:
                     UnknownPackets++;
