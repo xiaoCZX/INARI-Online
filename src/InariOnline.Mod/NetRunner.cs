@@ -71,26 +71,101 @@ namespace InariOnline.Mod
         private float _nextHijackLogAt;
         private bool _inputEventSubscribed;
         private ushort _swallowedMouseButtons; // 已被联机 UI 吞掉的鼠标按键位（左/右/中）；按住期间及释放事件一并吞掉
+        private ushort _lastMouseButtons;      // 从输入事件跟踪的鼠标按键位（供 DeltaStateEvent 只含变化字节时推算是否按下）
+        private bool _loggedFirstMouseEvent;
 
         private void Start()
         {
             _showOverlay = false;      // 默认隐藏；F9 打开
             _f8Mode = 0;               // F8 循环：隐藏 → 房间面板 → 留言板 → 隐藏
-            _theme = PixelTheme.Create();
-            InariOnlinePlugin.Log.LogInfo("[UI] " + _theme.Text.Status);
-            OnlineRuntime.JoinPasswordPrompt = (lobbyId, message) =>
-                OpenPrompt(message + "\n请输入房间密码（Enter 确认，Esc 取消）", true,
-                    pwd => OnlineRuntime.JoinFromUi(lobbyId, pwd));
-            UiInputGate.IsPointerOverPanel = IsPointerOverBlockingPanel;
-            UiInputGate.LeftClickHijacked = IsLeftClickHijacked;
-            UiInputGate.RightClickHijacked = IsRightClickHijacked;
-            // 最底层拦截：在 Input System 处理事件之前，把指针位于联机 UI 上时的鼠标按键事件标记为 handled，
-            // 游戏的 InputAction（MS_Attack/MS_Throw 等）/UI 模块完全收不到这次点击；IMGUI（我们的面板按钮）不受影响。
-            if (!_inputEventSubscribed)
+            // 重要：所有初始化必须彼此独立、不能让某项异常中断后面的关键接线（旧版 Start 在 PixelTheme.Create 访问 GUI.skin 抛异常，
+            // 导致 JoinPasswordPrompt / UiInputGate / InputSystem.onEvent 全部没接线，鼠标劫持因此从未生效）。
+            try
             {
-                InputSystem.onEvent += OnInputSystemEvent;
-                _inputEventSubscribed = true;
+                _theme = PixelTheme.Create();
+                InariOnlinePlugin.Log.LogInfo("[UI] " + _theme.Text.Status);
             }
+            catch (Exception ex)
+            {
+                InariOnlinePlugin.Log.LogWarning("[UI] 主题初始化推迟到 OnGUI：" + ex.Message);
+                _theme = null;
+            }
+            try
+            {
+                OnlineRuntime.JoinPasswordPrompt = (lobbyId, message) =>
+                    OpenPrompt(message + "\n请输入房间密码（Enter 确认，Esc 取消）", true,
+                        pwd => OnlineRuntime.JoinFromUi(lobbyId, pwd));
+            }
+            catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[UI] 注册密码弹窗回调异常：" + ex.Message); }
+            try
+            {
+                UiInputGate.IsPointerOverPanel = IsPointerOverBlockingPanel;
+                UiInputGate.LeftClickHijacked = IsLeftClickHijacked;
+                UiInputGate.RightClickHijacked = IsRightClickHijacked;
+            }
+            catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[UI] 注册鼠标劫持判定异常：" + ex.Message); }
+            try
+            {
+                // 最底层拦截：在 Input System 处理事件之前，把指针位于联机 UI 上时的鼠标按键事件标记为 handled，
+                // 游戏的 InputAction（MS_Attack/MS_Throw 等）/UI 模块完全收不到这次点击；IMGUI（我们的面板按钮）不受影响。
+                if (!_inputEventSubscribed)
+                {
+                    InputSystem.onEvent += OnInputSystemEvent;
+                    _inputEventSubscribed = true;
+                    InariOnlinePlugin.Log.LogInfo("[UI] 鼠标劫持已就绪：已订阅 InputSystem.onEvent（面板/设置/诊断/输入弹窗/左上按钮劫持，留言板穿透）");
+                }
+            }
+            catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[UI] 订阅 InputSystem.onEvent 异常：" + ex.Message); }
+        }
+
+        private static readonly Rect LauncherRect = new Rect(18f, 16f, 188f, 54f);
+
+        /// <summary>读取鼠标输入事件（StateEvent 全量状态 或 DeltaStateEvent 局部状态）里的按键位与屏幕坐标。返回 false 表示不是 MouseState 事件。</summary>
+        private static unsafe bool TryReadMouseEvent(InputEventPtr eventPtr, out ushort buttons, out Vector2 position,
+            out bool hasButtons, out bool hasPos, out string kind)
+        {
+            buttons = 0;
+            position = default;
+            hasButtons = false;
+            hasPos = false;
+            kind = string.Empty;
+            int total = sizeof(MouseState);
+            byte* buf = stackalloc byte[total];
+            for (int i = 0; i < total; i++) buf[i] = 0;
+            uint coveredStart = 0, coveredSize = 0;
+            if (eventPtr.IsA<StateEvent>())
+            {
+                StateEvent* se = StateEvent.From(eventPtr);
+                if (se->stateFormat != MouseState.Format) return false;
+                byte* src = (byte*)se->state;
+                int n = Math.Min((int)se->stateSizeInBytes, total);
+                for (int i = 0; i < n; i++) buf[i] = src[i];
+                coveredStart = 0;
+                coveredSize = (uint)n;
+                kind = "StateEvent";
+            }
+            else if (eventPtr.IsA<DeltaStateEvent>())
+            {
+                DeltaStateEvent* de = DeltaStateEvent.From(eventPtr);
+                if (de->stateFormat != MouseState.Format) return false;
+                uint off = de->stateOffset;
+                uint size = de->deltaStateSizeInBytes;
+                if (off >= (uint)total) return true;
+                uint copy = Math.Min(size, (uint)total - off);
+                byte* src = (byte*)de->deltaState;
+                for (uint i = 0; i < copy; i++) buf[off + i] = src[i];
+                coveredStart = off;
+                coveredSize = copy;
+                kind = "DeltaStateEvent";
+            }
+            else return false;
+            buttons = (ushort)(buf[24] | (buf[25] << 8));
+            int xi = buf[0] | (buf[1] << 8) | (buf[2] << 16) | (buf[3] << 24);
+            int yi = buf[4] | (buf[5] << 8) | (buf[6] << 16) | (buf[7] << 24);
+            position = new Vector2(BitConverter.Int32BitsToSingle(xi), BitConverter.Int32BitsToSingle(yi));
+            hasButtons = coveredStart <= 24 && coveredStart + coveredSize >= 26;
+            hasPos = coveredStart == 0 && coveredSize >= 8;
+            return true;
         }
 
         private void OnInputSystemEvent(InputEventPtr eventPtr, InputDevice device)
@@ -98,10 +173,18 @@ namespace InariOnline.Mod
             try
             {
                 if (!(device is Mouse)) return;
-                if (!eventPtr.valid || !eventPtr.IsA<StateEvent>()) return;
-                MouseState state = StateEvent.GetState<MouseState>(eventPtr);
-                ushort cur = state.buttons;
+                if (!eventPtr.valid) return;
+                if (!TryReadMouseEvent(eventPtr, out ushort evButtons, out Vector2 evPos, out bool hasButtons, out bool hasPos, out string kind)) return;
+                if (!_loggedFirstMouseEvent)
+                {
+                    _loggedFirstMouseEvent = true;
+                    InariOnlinePlugin.Log.LogInfo($"[UI] InputSystem 鼠标事件已进入拦截器：type={kind} hasButtons={hasButtons} hasPos={hasPos}");
+                }
                 const ushort LrmMask = 0x7; // left/right/middle
+                ushort prev = _lastMouseButtons;
+                ushort cur = hasButtons ? evButtons : prev;
+                if (hasButtons) _lastMouseButtons = cur;
+
                 // 之前吞掉的按键仍处于按下状态（含移动事件）→ 继续吞
                 if ((cur & _swallowedMouseButtons) != 0)
                 {
@@ -115,38 +198,43 @@ namespace InariOnline.Mod
                     _swallowedMouseButtons = 0;
                     return;
                 }
-                ushort pressed = (ushort)(cur & LrmMask);
+                ushort pressed = (ushort)(cur & ~prev & LrmMask);
                 if (pressed == 0) return;
-                bool over = IsPointerOverBlockingPanelForEvent(state);
-                if (!over) return;
+                bool over = IsPointerOverBlockingPanelForEvent(evPos, hasPos);
+                if (!over)
+                {
+                    if ((_f8Mode != 0 || _showOverlay || _promptActive) && Time.unscaledTime >= _nextHijackLogAt)
+                    {
+                        _nextHijackLogAt = Time.unscaledTime + 1f;
+                        InariOnlinePlugin.Log.LogInfo($"[UI] 鼠标按键按下但未命中劫持区域：buttons={cur} type={kind} mode={_f8Mode} guiPos={_lastGuiMousePos.x:0},{_lastGuiMousePos.y:0} hasGui={_hasGuiMousePos} evPos={evPos.x:0},{evPos.y:0} lobby={_lobbyRect} settings={_settingsRect}");
+                    }
+                    return;
+                }
                 // 按下事件（可同时带多个键）：吞掉并记住，直到松开
                 eventPtr.handled = true;
                 _swallowedMouseButtons |= pressed;
                 if (Time.unscaledTime >= _nextHijackLogAt)
                 {
                     _nextHijackLogAt = Time.unscaledTime + 1f;
-                    InariOnlinePlugin.Log.LogInfo($"[UI] 已在 InputSystem 事件层劫持鼠标按键 {pressed}：mode={_f8Mode} guiPos={_lastGuiMousePos.x:0},{_lastGuiMousePos.y:0} lobby={_lobbyRect} settings={_settingsRect} overlay={_showOverlay}");
+                    InariOnlinePlugin.Log.LogInfo($"[UI] 已在 InputSystem 事件层劫持鼠标按键 {pressed}（{kind}）：mode={_f8Mode} guiPos={_lastGuiMousePos.x:0},{_lastGuiMousePos.y:0} lobby={_lobbyRect} settings={_settingsRect} overlay={_showOverlay}");
                 }
             }
             catch (Exception) { }
         }
 
-        private bool IsPointerOverBlockingPanelForEvent(in MouseState state)
+        private bool IsPointerOverBlockingPanelForEvent(Vector2 evPos, bool hasPosition)
         {
             if (_hasGuiMousePos && HitTestBlocking(_lastGuiMousePos)) return true;
-            var p = new Vector2(state.position.x, Screen.height - state.position.y);
-            return HitTestBlocking(p);
+            if (hasPosition && HitTestBlocking(new Vector2(evPos.x, Screen.height - evPos.y))) return true;
+            var mouse = Mouse.current;
+            if (mouse != null)
+            {
+                Vector2 mp = mouse.position.ReadValue();
+                if (HitTestBlocking(new Vector2(mp.x, Screen.height - mp.y))) return true;
+            }
+            return false;
         }
 
-        // ------------------------------------------------------------------ 鼠标点击劫持（联机面板/设置/弹窗/左上按钮劫持；留言板穿透）
-
-        private static readonly Rect LauncherRect = new Rect(18f, 16f, 188f, 54f);
-
-        /// <summary>
-        /// 指针是否位于需要劫持鼠标点击的联机 UI 上：
-        /// - 联机面板（F8=1）、设置页（F8=3）、诊断面板（F9）、左上“联机 F8”按钮、任意输入弹窗：劫持，避免点击穿透触发游戏攻击/投掷/底层 UI；
-        /// - 留言板（F8=2，无边框/背景）：不劫持，鼠标点击直接穿透给游戏。
-        /// </summary>
         private bool HitTestBlocking(Vector2 p)
         {
             if (LauncherRect.Contains(p)) return true;

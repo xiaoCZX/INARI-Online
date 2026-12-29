@@ -91,7 +91,7 @@ namespace InariOnline.Mod
 
             TextField = new GUIStyle
             {
-                font = GUI.skin.font,
+                // 注意：GUI.skin 只能在 OnGUI 内访问；PixelTheme 可能在 Start 等非 OnGUI 阶段创建，访问会抛异常并中断调用方后续初始化
                 fontSize = 24,
                 richText = false,
                 alignment = TextAnchor.MiddleLeft,

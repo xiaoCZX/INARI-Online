@@ -44,6 +44,18 @@ namespace InariOnline.Game.Patches
         private static bool Prefix() => !UiInputGate.PointerOverPanel;
     }
 
+    /// <summary>第三道保险：角色状态机收到 Attack/Throw 动作时，若鼠标点击正被联机 UI 劫持则直接忽略。</summary>
+    [HarmonyPatch(typeof(PlayerStateMachine), "InputActionEvent")]
+    internal static class Patch_PlayerStateMachine_InputActionEventMouseHijack
+    {
+        private static bool Prefix(KeyType keyType)
+        {
+            if (keyType == KeyType.Attack && UiInputGate.LeftHijacked) return false;
+            if (keyType == KeyType.Throw && UiInputGate.RightHijacked) return false;
+            return true;
+        }
+    }
+
     /// <summary>若场景 UI 使用 InputSystemUIInputModule，指针在联机面板上时同样跳过其点击处理，避免点穿到游戏 UI。</summary>
     [HarmonyPatch(typeof(UnityEngine.InputSystem.UI.InputSystemUIInputModule), "Process")]
     internal static class Patch_InputSystemUIInputModule_ProcessHijack

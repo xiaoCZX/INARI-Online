@@ -271,6 +271,22 @@
   - 原 3.24 的 Harmony 补丁保留作为第二道保险。
 - 单测仍为 **100 通过 / 0 失败**；协议保持 v6。
 
+## 3.27 鼠标劫持彻底生效：修复 NetRunner.Start 因 PixelTheme 访问 GUI.skin 抛异常导致所有接线从未执行（2026-12-29）
+
+- **真正根因**（Unity `Player.log` 证据）：
+  `ArgumentException: You can only call GUI functions from inside OnGUI. at UnityEngine.GUI.get_skin() at PixelTheme.Build() at PixelTheme.Create() at NetRunner.Start()`。
+  `NetRunner.Start()` 在 `_theme = PixelTheme.Create()` 处每局都抛异常中断，**后面所有初始化都没有执行**：
+  `OnlineRuntime.JoinPasswordPrompt = …`（房间密码弹窗回调）、`UiInputGate.IsPointerOverPanel/LeftClickHijacked/RightClickHijacked = …`、`InputSystem.onEvent += OnInputSystemEvent` 全部没接线。
+  所以 3.22/3.24/3.26 的所有鼠标劫持代码虽已部署、补丁 11/11 应用成功，但判定委托始终为 null / 事件回调从未订阅，实机表现为“劫持完全无效”。OnGUI 里 `if (_theme == null) _theme = PixelTheme.Create();` 在 OnGUI 内执行成功，所以面板 UI 本身一直能显示，掩盖了 Start 早已崩溃。
+  （同样被这一异常吞掉的还有：房间密码错误/需要密码时弹出密码输入框的回调。）
+- 修复：
+  1. `PixelTheme.Build()` 的 `TextField` 不再访问 `GUI.skin.font`（非 OnGUI 阶段访问会抛异常）；GUIStyle 默认字体在使用时由 GUI 解析。
+  2. `NetRunner.Start()` 每项初始化独立 try/catch，互不阻断：主题创建失败也不会再影响密码弹窗回调、`UiInputGate` 委托、`InputSystem.onEvent` 订阅；订阅成功写日志 `[UI] 鼠标劫持已就绪：已订阅 InputSystem.onEvent`。
+  3. `InputSystem.onEvent` 事件拦截同时支持 `StateEvent` 与 `DeltaStateEvent`（从事件内存直接读取 MouseState 的 position/buttons，允许含按键位与位置位的局部更新；按键释放/按住期间事件一并吞掉），并记录首个鼠标事件类型、命中/未命中诊断日志。
+  4. `PlayerStateMachine.InputActionEvent` 增加第三道保险补丁（Attack/Throw 在被劫持时直接跳过），与 `PlayerInputController`、`InputManager`、UI 模块补丁及事件层拦截共同生效。
+- **本地实测验证**（`.tools/game-run`，2560x1600 全屏）：启动后 `Player.log` 无 GUI 异常，LogOutput 出现 `[UI] 鼠标劫持已就绪` 与 `InputSystem 鼠标事件已进入拦截器：type=StateEvent hasButtons=True hasPos=True`；点击左上“联机 F8”与面板内“搜索房间”均记录 `[UI] 已在 InputSystem 事件层劫持鼠标按键 1（StateEvent）：mode=…`，同时 IMGUI 正常响应（打开面板、按钮触发搜索），证明事件层只拦游戏 InputAction/UI、不影响模组面板点击。
+- 单测仍为 **100 通过 / 0 失败**；协议保持 v6（客户端修复为主，两端建议同时更新）。
+
 ## 4. 尚未实现 / 下一步（按优先级）
 
 1. **E1/E2/E3：双人角色同场与输入接管（最大工作项）**
