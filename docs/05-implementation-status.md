@@ -260,6 +260,17 @@
 - 修复后：客人激活自己的重生点（存档点）后，该重生点写入 `OutGameData.SpawnPoint` 并保留；死亡/重开（原生模式 2：在上一次重生点复活）会在客人自己最后激活的重生点复活，不会被拉回房主位置。首次加入房间时仍会同步到房主场景/位置一次（含房主当前重生点，用于跳过房主已过剧情）。
 - 单测仍为 **100 通过 / 0 失败**；协议版本保持 **v6**（两端需同时使用新包）。
 
+## 3.26 鼠标劫持改在 InputSystem 事件层拦截（最底层，彻底生效）（2026-12-29）
+
+- 反馈：3.24 的高层补丁（PlayerInputController/InputManager/UI module）实机仍无效。继续排查后改为**在 Input System 处理事件之前直接吞掉鼠标按键事件**：
+  - 在 `NetRunner.Start` 订阅 `InputSystem.onEvent`（`InputEventListener.operator+` 直接挂到 `InputManager.onEvent`，位于 InputSystem 状态更新与 InputAction/UI 分发之前；`InputManager.OnUpdate` 在回调后检查 `eventPtr.handled` 并跳过整个事件）。
+  - 回调中：判断 `device is Mouse` 且为 `StateEvent`，读取 `StateEvent.GetState<MouseState>(eventPtr)` 的 `buttons` 与 `position`；若指针位于 F8 联机面板 / 设置页 / F9 诊断 / 左上“联机 F8”按钮 / 密码弹窗上，则把左/右/中键按下事件 `eventPtr.handled = true` 吞掉并记住按键位；该按键按住期间的所有鼠标事件及最终释放事件也一并吞掉（避免游戏收到孤立的释放/按压状态）。
+  - 游戏侧 `MS_Attack`/`MS_Throw` 等 InputAction、`CustomUIInputModule`、`InputSystemUIInputModule` 等全部收不到这次点击；我们的 IMGUI 面板按钮属于 Unity 原生 IMGUI 输入通道，不受 `InputSystem` handled 影响，正常响应。
+  - 命中坐标仍以 IMGUI 坐标系为准（`Event.current.mousePosition` 与窗口矩形同一坐标系），并用事件自带的 `state.position` 换算作为兜底；留言板（F8=2）不在命中区域，鼠标按键事件照常下发给游戏（穿透）。
+  - 生效日志：`[UI] 已在 InputSystem 事件层劫持鼠标按键 1：mode=… guiPos=… lobby=… settings=…`（每秒最多一条；1=左键，2=右键，4=中键）。
+  - 原 3.24 的 Harmony 补丁保留作为第二道保险。
+- 单测仍为 **100 通过 / 0 失败**；协议保持 v6。
+
 ## 4. 尚未实现 / 下一步（按优先级）
 
 1. **E1/E2/E3：双人角色同场与输入接管（最大工作项）**

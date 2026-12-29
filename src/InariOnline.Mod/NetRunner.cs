@@ -10,6 +10,7 @@ using InariOnline.Game.Input;
 using InariOnline.Steam;
 using UnityEngine;
 using UnityEngine.InputSystem;
+using UnityEngine.InputSystem.LowLevel;
 using UnityEngine.SceneManagement;
 
 namespace InariOnline.Mod
@@ -68,6 +69,8 @@ namespace InariOnline.Mod
         private Vector2 _lastGuiMousePos;
         private bool _hasGuiMousePos;
         private float _nextHijackLogAt;
+        private bool _inputEventSubscribed;
+        private ushort _swallowedMouseButtons; // 已被联机 UI 吞掉的鼠标按键位（左/右/中）；按住期间及释放事件一并吞掉
 
         private void Start()
         {
@@ -81,6 +84,58 @@ namespace InariOnline.Mod
             UiInputGate.IsPointerOverPanel = IsPointerOverBlockingPanel;
             UiInputGate.LeftClickHijacked = IsLeftClickHijacked;
             UiInputGate.RightClickHijacked = IsRightClickHijacked;
+            // 最底层拦截：在 Input System 处理事件之前，把指针位于联机 UI 上时的鼠标按键事件标记为 handled，
+            // 游戏的 InputAction（MS_Attack/MS_Throw 等）/UI 模块完全收不到这次点击；IMGUI（我们的面板按钮）不受影响。
+            if (!_inputEventSubscribed)
+            {
+                InputSystem.onEvent += OnInputSystemEvent;
+                _inputEventSubscribed = true;
+            }
+        }
+
+        private void OnInputSystemEvent(InputEventPtr eventPtr, InputDevice device)
+        {
+            try
+            {
+                if (!(device is Mouse)) return;
+                if (!eventPtr.valid || !eventPtr.IsA<StateEvent>()) return;
+                MouseState state = StateEvent.GetState<MouseState>(eventPtr);
+                ushort cur = state.buttons;
+                const ushort LrmMask = 0x7; // left/right/middle
+                // 之前吞掉的按键仍处于按下状态（含移动事件）→ 继续吞
+                if ((cur & _swallowedMouseButtons) != 0)
+                {
+                    eventPtr.handled = true;
+                    return;
+                }
+                // 之前吞掉的按键全部松开 → 吞掉释放事件并清空状态
+                if (_swallowedMouseButtons != 0 && (cur & _swallowedMouseButtons) == 0)
+                {
+                    eventPtr.handled = true;
+                    _swallowedMouseButtons = 0;
+                    return;
+                }
+                ushort pressed = (ushort)(cur & LrmMask);
+                if (pressed == 0) return;
+                bool over = IsPointerOverBlockingPanelForEvent(state);
+                if (!over) return;
+                // 按下事件（可同时带多个键）：吞掉并记住，直到松开
+                eventPtr.handled = true;
+                _swallowedMouseButtons |= pressed;
+                if (Time.unscaledTime >= _nextHijackLogAt)
+                {
+                    _nextHijackLogAt = Time.unscaledTime + 1f;
+                    InariOnlinePlugin.Log.LogInfo($"[UI] 已在 InputSystem 事件层劫持鼠标按键 {pressed}：mode={_f8Mode} guiPos={_lastGuiMousePos.x:0},{_lastGuiMousePos.y:0} lobby={_lobbyRect} settings={_settingsRect} overlay={_showOverlay}");
+                }
+            }
+            catch (Exception) { }
+        }
+
+        private bool IsPointerOverBlockingPanelForEvent(in MouseState state)
+        {
+            if (_hasGuiMousePos && HitTestBlocking(_lastGuiMousePos)) return true;
+            var p = new Vector2(state.position.x, Screen.height - state.position.y);
+            return HitTestBlocking(p);
         }
 
         // ------------------------------------------------------------------ 鼠标点击劫持（联机面板/设置/弹窗/左上按钮劫持；留言板穿透）
@@ -263,6 +318,12 @@ namespace InariOnline.Mod
 
         private void OnDisable()
         {
+            if (_inputEventSubscribed)
+            {
+                InputSystem.onEvent -= OnInputSystemEvent;
+                _inputEventSubscribed = false;
+            }
+            _swallowedMouseButtons = 0;
             UiInputGate.IsPointerOverPanel = null;
             UiInputGate.LeftClickHijacked = null;
             UiInputGate.RightClickHijacked = null;
