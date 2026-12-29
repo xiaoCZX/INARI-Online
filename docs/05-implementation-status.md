@@ -384,6 +384,16 @@
   - 日志：`[Session] 房主更新房间规则并已实时下发给客人…`、`[Session] 客人收到房主更新的房间规则：…`、`[CatchUp] 规则更新后重建追赶引擎：…`。
 - 单测新增 `RulesUpdateMsg_Codec_And_Client_Rules_Updated`，**102 通过 / 0 失败**；协议版本升至 **v10**（两端必须同时更新）。
 
+## 3.35 M6 世界实体同步第一阶段：主机敌人/BOSS 快照采集 + 客人端实体登记（2026-12-29，协议仍 v10）
+
+- 新增 `EntitySyncRuntime`（Game 层）：
+  - 原型编号：`ArchetypeEnemy=10`、`ArchetypeBoss=20`；
+  - 房主 `CoopHostGame.CollectEntities` 接入 `CollectHostEntities`：每 20Hz 快照采集当前场景所有激活的 `EnemyInGameEntity` / `BossInGameEntity`（`EntityId = CoopRuntime.EntityIds.GetId(entity)`，位置、`Hp`、`Extra = [kind, float hp, float maxHp]` 9 字节），受 HostSession 每秒快照实体预算裁剪；
+  - 客人 `CoopClientGame.ApplySnapshot` 调用 `ApplyGuestSnapshot`，按 `EntityId` 登记远端敌人/BOSS 最新状态（`EntitySyncRuntime.TryGetGuestEntity` 可查）；提供 `HostEnemyCount / HostBossCount / GuestEntityCount / GuestSnapshotsApplied` 统计。
+  - 日志：`[EntitySync] 房主采集世界实体快照：敌人 N 个，BOSS M 个`、`[EntitySync] 客人收到远端世界实体快照：N 个`。
+- 本阶段**只做数据采集与登记**，不改变客人本地世界敌人 AI/战斗（傀儡接管、生成/销毁事件、血量/韧性显示、伤害结算与攻击转发在下一阶段接入）。
+- 无协议布局变化（复用既有 `EntitySnapshot`/`Extra`），协议保持 v10；单测仍 **102 通过 / 0 失败**。
+
 ## 4. 尚未实现 / 下一步（按优先级）
 
 1. **E1/E2/E3：双人角色同场与输入接管（最大工作项）**

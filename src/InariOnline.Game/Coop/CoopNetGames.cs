@@ -172,7 +172,8 @@ namespace InariOnline.Game.Coop
 
         public void CollectEntities(List<EntitySnapshot> dst, int maxEntities)
         {
-            // M6：敌人/Boss/投射物/机关同步在此接入
+            // M6 第一阶段：采集房主世界敌人/BOSS 状态并随快照下发（客人端先登记，傀儡接管后续接入）
+            EntitySyncRuntime.CollectHostEntities(dst, maxEntities);
         }
 
         public byte[] BuildBaseline()
@@ -438,6 +439,7 @@ namespace InariOnline.Game.Coop
             LastSnapshot = snap;
             SnapshotsReceived++;
             _hostSceneHash = snap.SceneHash;
+            EntitySyncRuntime.ApplyGuestSnapshot(snap);
             SyncLocalPlayerFromSnapshot(snap);
             SyncHostViewFromSnapshot(snap);
         }

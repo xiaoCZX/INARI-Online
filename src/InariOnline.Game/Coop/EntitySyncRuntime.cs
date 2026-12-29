@@ -1,0 +1,104 @@
+using System;
+using System.Collections.Generic;
+using InariOnline.Core.Protocol;
+using UnityEngine;
+
+namespace InariOnline.Game.Coop
+{
+    /// <summary>
+    /// M6 世界实体同步第一阶段：实体原型编号、房主采集敌人/BOSS 快照、客人接收并登记远端实体状态。
+    /// 本阶段只做“主机权威状态采集 + 客人端登记”，不改动客人本地世界的敌人 AI/战斗（傀儡接管与伤害同步在下一阶段接入）。
+    /// </summary>
+    public static class EntitySyncRuntime
+    {
+        public const ushort ArchetypeEnemy = 10;
+        public const ushort ArchetypeBoss = 20;
+
+        public static int HostEnemyCount { get; private set; }
+        public static int HostBossCount { get; private set; }
+        public static int HostLastCollected { get; private set; }
+        public static int GuestEntityCount => _guestEntities.Count;
+        public static long GuestSnapshotsApplied { get; private set; }
+        public static Action<string> Log;
+        private static int _lastLoggedHost = -1;
+        private static int _lastLoggedGuest = -1;
+        private static readonly Dictionary<uint, EntitySnapshot> _guestEntities = new Dictionary<uint, EntitySnapshot>();
+
+        public static void CollectHostEntities(List<EntitySnapshot> dst, int maxEntities)
+        {
+            if (dst == null) return;
+            try
+            {
+                int before = dst.Count;
+                int enemies = 0, bosses = 0;
+                var enemyList = UnityEngine.Object.FindObjectsByType<EnemyInGameEntity>(FindObjectsSortMode.None);
+                for (int i = 0; i < enemyList.Length && dst.Count < maxEntities; i++)
+                {
+                    var e = enemyList[i];
+                    if (e == null || !e.gameObject.activeInHierarchy) continue;
+                    dst.Add(MakeEntity(e, e.transform.position, ArchetypeEnemy, e.Health, e.GetMaxHealth(), c: 0));
+                    enemies++;
+                }
+                var bossList = UnityEngine.Object.FindObjectsByType<BossInGameEntity>(FindObjectsSortMode.None);
+                for (int i = 0; i < bossList.Length && dst.Count < maxEntities; i++)
+                {
+                    var b = bossList[i];
+                    if (b == null || !b.gameObject.activeInHierarchy) continue;
+                    dst.Add(MakeEntity(b, b.transform.position, ArchetypeBoss, b.Health, b.GetMaxHealth(), c: 1));
+                    bosses++;
+                }
+                HostEnemyCount = enemies; HostBossCount = bosses; HostLastCollected = dst.Count - before;
+                if (HostLastCollected != _lastLoggedHost)
+                {
+                    _lastLoggedHost = HostLastCollected;
+                    Log?.Invoke($"[EntitySync] 房主采集世界实体快照：敌人 {enemies} 个，BOSS {bosses} 个（共 {HostLastCollected} 个）");
+                }
+            }
+            catch (Exception ex) { CoopLog.W("[EntitySync] 采集异常：" + ex.Message); }
+        }
+
+        private static EntitySnapshot MakeEntity(InGameEntity entity, Vector3 pos, ushort archetype, float hp, float maxHp, byte c)
+        {
+            // Extra 布局：byte kind(0=enemy,1=boss) + float hp + float maxHp（共 9 字节）
+            var extra = new byte[9];
+            extra[0] = c;
+            BitConverter.GetBytes(hp).CopyTo(extra, 1);
+            BitConverter.GetBytes(maxHp).CopyTo(extra, 5);
+            return new EntitySnapshot
+            {
+                EntityId = CoopRuntime.EntityIds.GetId(entity),
+                Archetype = archetype,
+                Flags = 1, // 存活/可见
+                Hp = (byte)Mathf.Clamp(Mathf.RoundToInt(hp > 255f ? 255f : hp), 0, 255),
+                PosX = pos.x, PosY = pos.y, VelX = 0f, VelY = 0f,
+                Extra = extra
+            };
+        }
+
+        public static void ApplyGuestSnapshot(Snapshot snap)
+        {
+            if (snap == null) return;
+            try
+            {
+                var list = snap.Entities ?? Array.Empty<EntitySnapshot>();
+                for (int i = 0; i < list.Length; i++) _guestEntities[list[i].EntityId] = list[i];
+                GuestSnapshotsApplied++;
+                if (list.Length != _lastLoggedGuest)
+                {
+                    _lastLoggedGuest = list.Length;
+                    Log?.Invoke($"[EntitySync] 客人收到远端世界实体快照：{list.Length} 个（已登记 {_guestEntities.Count} 个）");
+                }
+            }
+            catch (Exception ex) { CoopLog.W("[EntitySync] 客人快照登记异常：" + ex.Message); }
+        }
+
+        public static bool TryGetGuestEntity(uint id, out EntitySnapshot snap) => _guestEntities.TryGetValue(id, out snap);
+
+        public static void Clear()
+        {
+            _guestEntities.Clear();
+            HostEnemyCount = HostBossCount = HostLastCollected = 0;
+            _lastLoggedHost = _lastLoggedGuest = -1;
+        }
+    }
+}

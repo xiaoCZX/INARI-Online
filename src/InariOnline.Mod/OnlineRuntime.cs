@@ -1545,6 +1545,7 @@ namespace InariOnline.Mod
             try
             {
                 SteamGateway.LogSink = msg => InariOnlinePlugin.Log.LogInfo(msg);
+                InariOnline.Game.Coop.EntitySyncRuntime.Log = msg => InariOnlinePlugin.Log.LogInfo(msg);
                 Lobby = new SteamLobbyService(state.Fingerprint.ShortTag);
                 Lobby.InviteJoinRequested += OnInviteJoinRequested;
                 Attached = true;
