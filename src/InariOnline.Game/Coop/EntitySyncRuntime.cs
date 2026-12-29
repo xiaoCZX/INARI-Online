@@ -29,6 +29,8 @@ namespace InariOnline.Game.Coop
         private static int _lastLoggedHost = -1;
         private static int _lastLoggedGuest = -1;
         private static readonly Dictionary<uint, EntitySnapshot> _guestEntities = new Dictionary<uint, EntitySnapshot>();
+        private static readonly Dictionary<uint, ReplicatedEntityInfo> _guestInfo = new Dictionary<uint, ReplicatedEntityInfo>();
+        private static readonly Dictionary<uint, bool> _guestDead = new Dictionary<uint, bool>();
 
         public static void CollectHostEntities(List<EntitySnapshot> dst, int maxEntities)
         {
@@ -120,13 +122,43 @@ namespace InariOnline.Game.Coop
             };
         }
 
+        public struct ReplicatedEntityInfo
+        {
+            public uint Id; public ushort Archetype; public byte Kind; public float Hp; public float MaxHp; public bool IsBoss; public bool IsDead;
+        }
+
+        public static bool TryGetGuestEntityInfo(uint id, out ReplicatedEntityInfo info) => _guestInfo.TryGetValue(id, out info);
+
+        private static ReplicatedEntityInfo ParseInfo(EntitySnapshot e)
+        {
+            var info = new ReplicatedEntityInfo { Id = e.EntityId, Archetype = e.Archetype, IsBoss = e.Archetype == ArchetypeBoss, Hp = e.Hp };
+            if (e.Extra != null && e.Extra.Length >= 9)
+            {
+                info.Kind = e.Extra[0];
+                info.Hp = BitConverter.ToSingle(e.Extra, 1);
+                info.MaxHp = BitConverter.ToSingle(e.Extra, 5);
+            }
+            info.IsDead = info.Hp <= 0f;
+            return info;
+        }
+
         public static void ApplyGuestSnapshot(Snapshot snap)
         {
             if (snap == null) return;
             try
             {
                 var list = snap.Entities ?? Array.Empty<EntitySnapshot>();
-                for (int i = 0; i < list.Length; i++) _guestEntities[list[i].EntityId] = list[i];
+                for (int i = 0; i < list.Length; i++)
+                {
+                    var e = list[i];
+                    _guestEntities[e.EntityId] = e;
+                    var info = ParseInfo(e);
+                    bool wasDead = _guestDead.TryGetValue(e.EntityId, out var wd) && wd;
+                    _guestInfo[e.EntityId] = info;
+                    _guestDead[e.EntityId] = info.IsDead;
+                    if (info.IsDead != wasDead)
+                        Log?.Invoke($"[EntitySync] 远端实体 #{e.EntityId}（{(info.IsBoss ? "BOSS" : "敌人")}）{(info.IsDead ? "死亡" : "复活/刷新")} 血量={info.Hp:0.#}/{info.MaxHp:0.#}");
+                }
                 GuestSnapshotsApplied++;
                 if (list.Length != _lastLoggedGuest)
                 {
@@ -142,6 +174,8 @@ namespace InariOnline.Game.Coop
         public static void Clear()
         {
             _guestEntities.Clear();
+            _guestInfo.Clear();
+            _guestDead.Clear();
             _hostEntities.Clear();
             _hostSeenThisTick.Clear();
             HostEnemyCount = HostBossCount = HostLastCollected = 0;

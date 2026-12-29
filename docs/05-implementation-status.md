@@ -402,6 +402,12 @@
 - 日志：`[EntitySync] 客人收到实体生成：#id 原型=… key=…`、`[EntitySync] 客人收到实体销毁：#id 原因=…`。
 - 单测仍 **102 通过 / 0 失败**；协议保持 v10（复用既有 EntitySpawn/EntityDespawn 消息）。
 
+## 3.37 M6 世界实体同步第三阶段：远端实体血量/死亡信息解析与登记（2026-12-29，协议仍 v10）
+
+- 客人 `EntitySyncRuntime` 新增 `ReplicatedEntityInfo`（Id/Archetype/Kind/Hp/MaxHp/IsBoss/IsDead），从 `EntitySnapshot.Extra`（kind + float hp + float maxHp）解析并存入 `_guestInfo`；提供 `TryGetGuestEntityInfo(id, out info)` 查询。
+- 远端实体死亡/复活（血量跨过 0）时输出日志：`[EntitySync] 远端实体 #id（敌人/BOSS）死亡/复活/刷新 血量=…/…`，供下一阶段傀儡表现（血条、死亡动画、消失）与伤害结算接入使用。
+- 本阶段仍不改动客人本地世界敌人行为；单测 102 通过 / 0 失败，协议保持 v10。
+
 ## 4. 尚未实现 / 下一步（按优先级）
 
 1. **E1/E2/E3：双人角色同场与输入接管（最大工作项）**
