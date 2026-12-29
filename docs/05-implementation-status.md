@@ -250,6 +250,16 @@
   - 劫持生效时写日志 `[UI] 已劫持鼠标左键/右键：mode=… guiPos=… lobby=… settings=…`（每秒最多一条），便于确认命中区域。
 - 补丁总数 11（5 必需 + 6 可选）；单测仍 **100 通过 / 0 失败**；协议保持 v6。
 
+## 3.25 修复客人死亡复活被拉回房主重生点（重复剧情同步覆盖本地重生点）（2026-12-29，协议仍 v6）
+
+- 现象（LogOutput (11)）：客人远离房主死亡后，复活在房主附近（房主加入时的重生点），而不是客人自己最近激活的重生点。
+- 根因（日志证据）：客人死亡/重开或加载卡顿期间快照暂时中断 → `ClientSession` 超时发送 `StateSyncRequest` → 房主重发基线 → `OnlineRuntime` 的 `BaselineSent` 处理器**每次基线都重发剧情同步**；客人 `CoopClientGame.ApplyStorySync` 也**没有“本轮只执行一次”的守卫**，于是反复执行 `ApplyStoryDataToLocalSave`，把 `OutGameData.SpawnPoint`、`CurrentSceneName` 等覆盖回房主加入时的旧值（LogOutput (11) 第 68~76 行：多次 `收到房主剧情同步 … 重生点设为 (230.6,-611.0)`）。客人死亡重开时 `PlayerStateMachine.TeleportStartPosition` 读取 `OutGameData.SpawnPoint`，因此复活到房主旧重生点；客人本地 `SaveTriggerAction` 激活的新重生点被覆盖。
+- 修复（双重保护）：
+  1. **房主**：`OnlineRuntime` 新增 `_hostStorySyncedPeers`，同一轮每个客人只发送一次剧情同步；重发基线（`StateSyncRequest`）时只发基线不再重发剧情同步（日志 `本轮已向 P… 发送过剧情同步，重发基线不重复发送`）。轮到新一轮（会话状态进入 Loading / 回到 Lobby）或客人离开/被踢时清理，重连后新会话仍会发送一次（客人端按重连模式跳过）。
+  2. **客人**：`CoopClientGame` 新增 `_storySyncReceivedThisRound`，本轮第一次收到剧情同步后，后续重复的 `StorySyncData` 一律忽略（日志 `本轮已执行/已接收过剧情/能力同步，忽略重复数据`），不再覆盖客人本地 `SpawnPoint`/场景/收集进度；`ResetForNextRound`（房主结束本轮回房间、客人再次进入游戏）才允许下一轮再同步一次。`OnlineRuntime` 用 `_guestStorySyncDone` 跨断线重连保留“本轮已同步”状态，重连时进入重连恢复模式不重复应用。
+- 修复后：客人激活自己的重生点（存档点）后，该重生点写入 `OutGameData.SpawnPoint` 并保留；死亡/重开（原生模式 2：在上一次重生点复活）会在客人自己最后激活的重生点复活，不会被拉回房主位置。首次加入房间时仍会同步到房主场景/位置一次（含房主当前重生点，用于跳过房主已过剧情）。
+- 单测仍为 **100 通过 / 0 失败**；协议版本保持 **v6**（两端需同时使用新包）。
+
 ## 4. 尚未实现 / 下一步（按优先级）
 
 1. **E1/E2/E3：双人角色同场与输入接管（最大工作项）**

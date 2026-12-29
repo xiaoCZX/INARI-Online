@@ -383,6 +383,7 @@ namespace InariOnline.Game.Coop
         private string _lastRequestedHostScene = string.Empty;
         private string _lastLoggedHostScene = string.Empty;
         private bool _storySyncApplied;
+        private bool _storySyncReceivedThisRound; // 本轮是否已收到/执行过剧情同步（同一轮重复数据必须忽略，不能覆盖客人本地重生点/场景/进度）
         private bool _joinSyncCompleted;      // 首次加入同步（跳过房主已过剧情 + 传送到房主位置）是否已完成
         public StorySyncMsg PendingStorySync { get; private set; }
         public StorySyncMsg LastStorySync { get; private set; }
@@ -496,6 +497,7 @@ namespace InariOnline.Game.Coop
         {
             _joinSyncCompleted = false;
             _storySyncApplied = false;
+            _storySyncReceivedThisRound = false;
             _sceneSynced = false;
             _lastRequestedHostScene = string.Empty;
             _lastLoggedHostScene = string.Empty;
@@ -620,6 +622,7 @@ namespace InariOnline.Game.Coop
             {
                 PendingStorySync = null;
                 _storySyncApplied = true;
+                _storySyncReceivedThisRound = true;
                 CoopLog.I("[StorySync] 断线重连恢复：跳过重复剧情/能力同步（仅在加入房间时执行一次）");
                 return;
             }
@@ -629,6 +632,15 @@ namespace InariOnline.Game.Coop
                 CoopLog.I("[StorySync] 客人关闭了“剧情与房主同步”，忽略房主剧情数据（仍会进行场景/位置同步）");
                 return;
             }
+            if (_storySyncReceivedThisRound)
+            {
+                // 房主重发基线（如客人死亡重开/加载卡顿触发 StateSyncRequest）时也可能重发剧情同步；
+                // 同一轮内绝不能再次写入，否则会把客人刚激活的重生点/已推进的场景/收集进度覆盖成房主加入时的旧数据。
+                // 若首次同步尚未写入（PendingStorySync 还在），保持它不变，等进入游戏模式后再写入一次。
+                CoopLog.I("[StorySync] 本轮已执行/已接收过剧情/能力同步，忽略重复数据（保留客人本地重生点/场景/进度）");
+                return;
+            }
+            _storySyncReceivedThisRound = true;
             PendingStorySync = msg;
             _storySyncApplied = false;
             CoopLog.I($"[StorySync] 收到房主剧情同步：场景={msg.Scene} 重生点=({msg.SpawnX:0.0},{msg.SpawnY:0.0}) 已过剧情记录={msg.PlayedKeys.Length} 条");

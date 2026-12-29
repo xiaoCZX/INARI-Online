@@ -132,6 +132,8 @@ namespace InariOnline.Mod
         private static string _guestAutoLeaveStatus = "房主已退出，已离开房间";
         private static bool _guestPresenceInGame;
         private static bool _guestRejoinPending; // 客人断线重连中：重连成功后按“回到会话”处理（不重复剧情/场景同步）
+        private static bool _guestStorySyncDone; // 本轮客人是否已收到过剧情同步（跨重连保留，避免重连后再次覆盖本地存档/重生点）
+        private static readonly HashSet<byte> _hostStorySyncedPeers = new HashSet<byte>(); // 本轮已向哪些客人发送过剧情同步（同一轮重发基线不重复发送）
         private static float _nextAvatarSendAt;
         private static ushort _avatarSeq;
         private static int _clientConnectAttempts;
@@ -1242,6 +1244,7 @@ namespace InariOnline.Mod
             };
             _hostSession.PlayerLeft += (pid, reason) =>
             {
+                _hostStorySyncedPeers.Remove(pid);
                 InariOnlinePlugin.Log.LogInfo($"[Session] 客人 P{pid} 离开会话：{reason}（状态 {_hostSession.State}）");
                 HostBroadcastSystemChat($"{GetPlayerDisplayName(pid)} 离开了房间");
                 Status = _hostSession.JoinedPlayerCount > 0 ? $"房间内还有 {_hostSession.JoinedPlayerCount} 位好友" : "等待好友加入……";
@@ -1249,6 +1252,7 @@ namespace InariOnline.Mod
             _hostSession.StateChanged += st =>
             {
                 InariOnlinePlugin.Log.LogInfo($"[Session] 房主会话状态 -> {st}");
+                if (st == SessionState.Loading || st == SessionState.Lobby) _hostStorySyncedPeers.Clear(); // 新一轮/回到房间：允许重新发送一次剧情同步
                 if (st == SessionState.Loading) { Status = "游戏已开始，等待好友进入游戏……"; HostBroadcastSystemChat("房主开始了游戏"); }
                 else if (st == SessionState.InGame) { Status = "游戏进行中：好友角色已进入你的世界（输入同步）"; HostBroadcastSystemChat("全员已进入游戏，合作开始！"); }
                 else if (st == SessionState.Lobby) { Status = "房间开放中：等待房主再次开始游戏，好友仍在房间内"; }
@@ -1256,9 +1260,15 @@ namespace InariOnline.Mod
             _hostSession.BaselineSent += (pid, id) =>
             {
                 InariOnlinePlugin.Log.LogInfo($"[Session] 已向 P{pid} 下发基线 #{id}");
-                // 剧情同步只在客人加入房间/开局时发送一次：房主当前场景、重生点、已播放过的剧情记录
+                // 剧情同步只在客人加入房间/开局时发送一次：房主当前场景、重生点、已播放过的剧情记录。
+                // 重发基线（StateSyncRequest，例如客人死亡重开/加载卡顿）不再重发剧情同步，避免覆盖客人本地进度/重生点。
                 if (_hostGame != null && _hostSession != null && _hostSession.State == SessionState.InGame)
                 {
+                    if (!_hostStorySyncedPeers.Add(pid))
+                    {
+                        InariOnlinePlugin.Log.LogInfo($"[StorySync] 本轮已向 P{pid} 发送过剧情同步，重发基线不重复发送");
+                        return;
+                    }
                     try
                     {
                         var story = _hostGame.BuildStorySync();
@@ -1351,8 +1361,8 @@ namespace InariOnline.Mod
 
         private static void StartClientTunnel(bool isRetry = false)
         {
-            bool rejoin = isRetry && _guestRejoinPending;
-            if (!isRetry) _guestRejoinPending = false;
+            bool rejoin = isRetry && (_guestRejoinPending || _guestStorySyncDone);
+            if (!isRetry) { _guestRejoinPending = false; _guestStorySyncDone = false; }
             _avatarSeq = 0;
             _nextAvatarSendAt = 0f;
             DisposeClientTunnel();
@@ -1461,6 +1471,7 @@ namespace InariOnline.Mod
             _clientSession.StorySyncReceived += msg =>
             {
                 if (_clientGame != null) _clientGame.ApplyStorySync(msg);
+                if (_clientGame != null && !_clientGame.IsRejoin && InariOnlinePlugin.Cfg.SyncStoryWithHost.Value) _guestStorySyncDone = true;
                 InariOnlinePlugin.Log.LogInfo($"[StorySync] 客人收到剧情同步数据：场景={msg.Scene} 记录={msg.PlayedKeys.Length} 条，开关={(InariOnlinePlugin.Cfg.SyncStoryWithHost.Value ? "开" : "关")}");
             };
             _clientSession.ReturnedToLobbyReceived += msg =>
@@ -1471,6 +1482,7 @@ namespace InariOnline.Mod
                 PendingInvite = null; PendingInviteDeadline = 0f;
                 _guestPresenceInGame = false;
                 _guestRejoinPending = false;
+                _guestStorySyncDone = false;
                 ResetGatherState();
                 CanGoToBoss = false; SelfInBossFight = false; BossFightActive = false;
                 Status = "房主结束了本轮游戏，房间保持开放，等待房主再次开始游戏";
@@ -1600,6 +1612,8 @@ namespace InariOnline.Mod
         private static void LeaveLocalSession()
         {
             _guestRejoinPending = false;
+            _guestStorySyncDone = false;
+            _hostStorySyncedPeers.Clear();
             _clientConnectAttempts = 0;
             _clientRetryAt = 0f;
             _clientRetryScheduled = false;
