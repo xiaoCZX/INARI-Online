@@ -59,6 +59,9 @@ namespace InariOnline.Core.Protocol
         PlayerPresence = 0x6C,
         AvatarState = 0x6D,
         RespawnPointActivated = 0x6E,
+        CatchUpState = 0x6F,
+        CatchUpRequest = 0x70,
+        CatchUpTeleport = 0x71,
         RejoinRequest = 0x50,
         RejoinAccepted = 0x51,
         RejoinRejected = 0x52

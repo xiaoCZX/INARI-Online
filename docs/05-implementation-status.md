@@ -363,6 +363,17 @@
 - 说明：由于客人本地世界与房主世界目前仍各自独立，模式1 的“下一个重生点”以任意玩家首次激活的新重生点事件为准，复活位置为本地存档最近激活的重生点（后续世界实体/存档统一后可进一步对齐）。
 - 单测新增 `RespawnActivatedMsg_Codec_And_Session_Routing`（编解码 + 客人→房主/房主→客人路由与身份覆盖），**101 通过 / 0 失败**；协议版本升至 **v8**（两端必须同时更新）。
 
+## 3.33 追赶传送游戏内执行：落后判定 / 次数限制 / 强制倒计时 / HUD（2026-12-29，协议 v9）
+
+- 房主权威使用 `RespawnRuleEngine` 执行追赶传送规则（`SessionRules.ToCatchUp()`：默认开启、差距 ≥2、每人每小时 3 次、不强制；可选每存档/不限次数、强制传送默认关闭）：
+  - 重生点序号：`RespawnPointActivatedMsg` 扩展携带 `Index`（玩家本地第几个首次激活的重生点）、`X/Y/SceneName`；房主在 `HostRecordCheckpoint` 更新 `RespawnRuleEngine.SetPlayerRespawnPointIndex`，`ActiveRespawnPointIndex = 所有玩家最大序号`，并记录最新重生点坐标/场景（序号更高或相等时更新）。`RespawnRuleEngine.SetPlayerRespawnPointIndex` 只增不减（追赶传送后本地新点不会让序号倒退）。
+  - 追赶传送状态：房主每 0.25s 为每位客人计算并发送 `CatchUpStateMsg`（自身序号/最新序号/差距/剩余次数/强制倒计时毫秒/是否可主动使用）；房主本人直接更新 `OnlineRuntime.CatchUpCanUse / CatchUpRemainingUses / CatchUpGap / CatchUpForceActive / CatchUpForceRemaining` 等属性。
+  - 主动追赶：HUD 显示按钮“追赶传送（剩余 N 次）”/“追赶传送（不限次数）”（随面板字号缩放，纳入鼠标劫持命中区）；房主点击本地执行，客人点击发送 `CatchUpRequest(0x70)` → 房主 `TryCatchUpTeleport` 校验差距与额度（成功后扣除次数、目标指针置为最新序号），通过 `CatchUpTeleportMsg(0x71，含目标场景名/坐标/是否强制)` 通知客人；跨场景时复用既有“先 MoveScene 加载目标场景，加载完成后再安全传送”的排队逻辑（`PendingLocalTeleport.IsCatchUp`）。
+  - 强制传送：开启后房主每帧调用 `_catchUpEngine.Update(now)`/`RefreshForceCountdowns`，对差距超过阈值的玩家启动倒计时；倒计时结束 `ForcedTeleports` 执行强制传送（不消耗主动次数）；差距回到阈值内或到达新重生点会取消倒计时；HUD 显示“落后过多：X 秒后强制传送到最新重生点（当前相差 N 个重生点）”。
+  - 日志：`[CatchUp] 追赶传送规则已初始化…`、`[CatchUp] 记录 P… 重生点…`、`[CatchUp] 执行主动/强制追赶传送…`、`[CatchUp] P… 主动追赶传送被拒绝：…`。
+- 单测更新 `RespawnActivatedMsg` + `CatchUpStateMsg/CatchUpTeleportMsg` 编解码与会话路由，**101 通过 / 0 失败**；协议版本升至 **v9**（两端必须同时更新）。
+- 说明：死亡状态未同步到房主规则引擎（追赶传送的存活判定暂以本地世界为准）。
+
 ## 4. 尚未实现 / 下一步（按优先级）
 
 1. **E1/E2/E3：双人角色同场与输入接管（最大工作项）**

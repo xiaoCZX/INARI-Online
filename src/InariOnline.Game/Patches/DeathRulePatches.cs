@@ -49,7 +49,7 @@ namespace InariOnline.Game.Patches
                 if (og == null) return;
                 Vector3 p = og.SpawnPoint;
                 string key = $"save|{og.CurrentSceneName}|{Mathf.RoundToInt(p.x * 100f)}|{Mathf.RoundToInt(p.y * 100f)}";
-                RespawnRuleRuntime.OnLocalCheckpointActivated(key);
+                RespawnRuleRuntime.OnLocalCheckpointActivated(key, og.CurrentSceneName, p.x, p.y);
             }
             catch (Exception ex) { CoopLog.W("[Rules] 存档点激活处理异常：" + ex.Message); }
         }
@@ -69,7 +69,7 @@ namespace InariOnline.Game.Patches
                 if (og == null) return;
                 Vector3 p = og.SpawnPoint;
                 string key = $"timeline|{og.CurrentSceneName}|{Mathf.RoundToInt(p.x * 100f)}|{Mathf.RoundToInt(p.y * 100f)}";
-                RespawnRuleRuntime.OnLocalCheckpointActivated(key);
+                RespawnRuleRuntime.OnLocalCheckpointActivated(key, og.CurrentSceneName, p.x, p.y);
             }
             catch (Exception ex) { CoopLog.W("[Rules] 剧情重生点激活处理异常：" + ex.Message); }
         }

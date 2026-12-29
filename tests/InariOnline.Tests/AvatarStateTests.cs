@@ -102,32 +102,46 @@ namespace InariOnline.Tests
         [Fact]
         public void RespawnActivatedMsg_Codec_And_Session_Routing()
         {
-            var msg = new RespawnActivatedMsg { PlayerId = 2 };
+            var msg = new RespawnActivatedMsg { PlayerId = 2, Index = 3, X = 12.5f, Y = -4.25f, SceneName = "Scene_Kanae_Lv001_Dev" };
             var bytes = msg.Encode();
             Assert.Equal((byte)MsgId.RespawnPointActivated, bytes[0]);
             Assert.True(RespawnActivatedMsg.TryDecode(new PacketReader(bytes, 1, bytes.Length - 1), out var d));
             Assert.Equal((byte)2, d.PlayerId);
+            Assert.Equal((ushort)3, d.Index);
+            Assert.Equal(12.5f, d.X);
+            Assert.Equal(-4.25f, d.Y);
+            Assert.Equal("Scene_Kanae_Lv001_Dev", d.SceneName);
             Assert.False(RespawnActivatedMsg.TryDecode(new PacketReader(new byte[] { 1 }, 1, 0), out _));
 
             using var h = new SessionHarness(maxPlayers: 2);
-            byte hostGot = 255;
-            h.Host.RespawnPointActivatedReceived += pid => hostGot = pid;
+            byte hostGot = 255; ushort hostIdx = 0;
+            h.Host.RespawnPointActivatedReceived += (pid, m) => { hostGot = pid; hostIdx = m.Index; };
             var c = h.AddClient(1);
             c.Session.SetReady(true);
             h.Network.DeliverAll();
             Assert.True(h.Host.BeginLoad("SceneX"));
             h.Network.DeliverAll();
 
-            c.Session.SendControl(new RespawnActivatedMsg { PlayerId = 5 }.Encode());
+            c.Session.SendControl(new RespawnActivatedMsg { PlayerId = 5, Index = 2, X = 1f, Y = 2f, SceneName = "S" }.Encode());
             h.Network.DeliverAll();
             Assert.Equal((byte)1, hostGot); // 身份以隧道分配的 peerId 为准
+            Assert.Equal((ushort)2, hostIdx);
 
             byte clientGot = 255;
             c.Session.RespawnPointActivatedReceived += pid => clientGot = pid;
-            h.Host.SendControl(1, new RespawnActivatedMsg { PlayerId = 0 }.Encode());
+            h.Host.SendControl(1, new RespawnActivatedMsg { PlayerId = 0, Index = 2, X = 1f, Y = 2f, SceneName = "S" }.Encode());
             h.Network.DeliverAll();
             Assert.Equal((byte)0, clientGot);
-        }
 
+            // 追赶传送消息编解码
+            var cu = new CatchUpStateMsg { SelfIndex = 1, ActiveIndex = 3, Gap = 2, RemainingUses = 3, ForceRemainingMs = 5000, Flags = 3 };
+            var cub = cu.Encode();
+            Assert.True(CatchUpStateMsg.TryDecode(new PacketReader(cub, 1, cub.Length - 1), out var cud));
+            Assert.Equal(2, cud.Gap); Assert.Equal(3, cud.RemainingUses); Assert.Equal((ushort)5000, cud.ForceRemainingMs); Assert.Equal((byte)3, cud.Flags);
+            var ct = new CatchUpTeleportMsg { X = 5f, Y = 6f, Forced = 1, SceneName = "S2" };
+            var ctb = ct.Encode();
+            Assert.True(CatchUpTeleportMsg.TryDecode(new PacketReader(ctb, 1, ctb.Length - 1), out var ctd));
+            Assert.Equal(5f, ctd.X); Assert.Equal((byte)1, ctd.Forced); Assert.Equal("S2", ctd.SceneName);
+        }
     }
 }

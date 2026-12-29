@@ -22,6 +22,10 @@ namespace InariOnline.Game.Coop
         public static float Remaining => WaitingRespawn && !Spectating ? Math.Max(0f, RespawnAt - Time.unscaledTime) : 0f;
         /// <summary>本地玩家首次激活新重生点时触发（OnlineRuntime 用来广播给其他玩家）。</summary>
         public static Action<byte> LocalCheckpointActivated;
+        public static int LocalCheckpointIndex { get; private set; }
+        public static string LastCheckpointScene { get; private set; } = string.Empty;
+        public static float LastCheckpointX { get; private set; }
+        public static float LastCheckpointY { get; private set; }
         private static readonly HashSet<string> _visitedCheckpoints = new HashSet<string>();
 
         public static void ClearPending()
@@ -35,6 +39,10 @@ namespace InariOnline.Game.Coop
         {
             ClearPending();
             DeathCount = 0;
+            LocalCheckpointIndex = 0;
+            LastCheckpointScene = string.Empty;
+            LastCheckpointX = 0f;
+            LastCheckpointY = 0f;
             _visitedCheckpoints.Clear();
         }
 
@@ -97,13 +105,17 @@ namespace InariOnline.Game.Coop
         }
 
         /// <summary>本地玩家首次激活新重生点（存档点/剧情保存点）。重访旧点不重复触发。</summary>
-        public static void OnLocalCheckpointActivated(string key)
+        public static void OnLocalCheckpointActivated(string key, string scene, float x, float y)
         {
             if (!CoopRuntime.InSession) return;
             if (string.IsNullOrEmpty(key)) key = "checkpoint";
             if (!_visitedCheckpoints.Add(key)) return;
             DeathCount = 0;
-            CoopLog.I($"[Rules] 本地激活新重生点：{key}，死亡惩罚计数重置");
+            LocalCheckpointIndex++;
+            LastCheckpointScene = scene ?? string.Empty;
+            LastCheckpointX = x;
+            LastCheckpointY = y;
+            CoopLog.I($"[Rules] 本地激活新重生点：{key}（本地序号 {LocalCheckpointIndex}，场景 {scene}，位置 ({x:0.0},{y:0.0})），死亡惩罚计数重置");
             try { LocalCheckpointActivated?.Invoke(LocalPlayerId()); } catch (Exception ex) { CoopLog.W("[Rules] 通知重生点激活异常：" + ex.Message); }
             if (WaitingRespawn)
             {

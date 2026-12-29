@@ -138,10 +138,25 @@ namespace InariOnline.Mod
             public bool IsInvite;
             public byte InviteId;
             public bool GoToBoss;
+            public bool IsCatchUp;
+            public bool Forced;
             public string RoleTag = string.Empty;
         }
         private static readonly PendingLocalTeleport _pendingHostTp = new PendingLocalTeleport();
         private static readonly PendingLocalTeleport _pendingGuestTp = new PendingLocalTeleport();
+        // ---- 追赶传送 ----
+        private static RespawnRuleEngine _catchUpEngine;
+        private static float _nextCatchUpPoll;
+        private static int _latestRespawnIndex;
+        private static string _latestRespawnScene = string.Empty;
+        private static float _latestRespawnX, _latestRespawnY;
+        public static bool CatchUpCanUse { get; private set; }
+        public static int CatchUpRemainingUses { get; private set; }
+        public static int CatchUpGap { get; private set; }
+        public static bool CatchUpForceActive { get; private set; }
+        public static float CatchUpForceRemaining { get; private set; }
+        public static int CatchUpSelfIndex { get; private set; }
+        public static int CatchUpActiveIndex { get; private set; }
         private static readonly List<PlayerId> _hostBossScratch = new List<PlayerId>(4);
         private static int _lastBossFightCount = -1;
         private static readonly List<byte> _joinedScratch = new List<byte>();
@@ -565,12 +580,12 @@ namespace InariOnline.Mod
             foreach (var id in _joinedScratch) _hostSession.SendControl(id, bytes);
         }
 
-        private static void HostBroadcastRespawnActivated(byte sourcePid, byte skipPid = 255)
+        private static void HostBroadcastRespawnActivated(RespawnActivatedMsg msg, byte skipPid = 255)
         {
-            if (_hostSession == null) return;
+            if (_hostSession == null || msg == null) return;
             try
             {
-                var bytes = new RespawnActivatedMsg { PlayerId = sourcePid }.Encode();
+                var bytes = msg.Encode();
                 _hostSession.GetJoinedPlayerIds(_joinedScratch);
                 foreach (var id in _joinedScratch)
                 {
@@ -579,6 +594,195 @@ namespace InariOnline.Mod
                 }
             }
             catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[Rules] 广播重生点激活失败：" + ex.Message); }
+        }
+
+        // ---- 追赶传送（房主权威） ----
+
+        private static void InitCatchUpEngine()
+        {
+            _latestRespawnIndex = 0;
+            _latestRespawnScene = string.Empty;
+            _latestRespawnX = 0f; _latestRespawnY = 0f;
+            _nextCatchUpPoll = 0f;
+            try
+            {
+                var rules = BuildRules();
+                var players = new List<PlayerId> { PlayerId.Host };
+                if (_hostSession != null)
+                {
+                    _hostSession.GetJoinedPlayerIds(_joinedScratch);
+                    foreach (var pid in _joinedScratch) if (pid != 0) players.Add(new PlayerId(pid));
+                }
+                _catchUpEngine = new RespawnRuleEngine(rules.DeathMode, rules.ToPenalty(), players, rules.ToCatchUp());
+                InariOnlinePlugin.Log.LogInfo($"[CatchUp] 追赶传送规则已初始化：enabled={_catchUpEngine.CatchUp.Enabled} gap>={_catchUpEngine.CatchUp.GapThreshold} limit={_catchUpEngine.CatchUp.LimitMode} force={_catchUpEngine.CatchUp.ForceTeleportEnabled} forceGap>{_catchUpEngine.CatchUp.ForceGapThreshold}");
+            }
+            catch (Exception ex)
+            {
+                _catchUpEngine = null;
+                InariOnlinePlugin.Log.LogWarning("[CatchUp] 初始化异常：" + ex.Message);
+            }
+        }
+
+        private static void ClearCatchUpUi()
+        {
+            CatchUpCanUse = false; CatchUpRemainingUses = 0; CatchUpGap = 0;
+            CatchUpForceActive = false; CatchUpForceRemaining = 0f;
+            CatchUpSelfIndex = 0; CatchUpActiveIndex = 0;
+        }
+
+        private static CatchUpStateMsg BuildCatchUpState(PlayerId player, float now)
+        {
+            var msg = new CatchUpStateMsg { RemainingUses = 0 };
+            if (_catchUpEngine == null) return msg;
+            try
+            {
+                _catchUpEngine.EnsurePlayer(player);
+                var ps = _catchUpEngine.GetState(player);
+                int active = _catchUpEngine.ActiveRespawnPointIndex;
+                int self = ps.RespawnPointIndex;
+                int gap = Math.Max(0, active - self);
+                int remaining = _catchUpEngine.CatchUp.LimitMode == CatchUpLimitMode.None ? -1 : _catchUpEngine.GetRemainingTeleports(player, now);
+                float? force = _catchUpEngine.GetForceTeleportRemaining(player, now);
+                bool can = _catchUpEngine.CheckCatchUpTeleport(player, now).Success && _latestRespawnIndex > 0;
+                msg.SelfIndex = self; msg.ActiveIndex = active; msg.Gap = gap; msg.RemainingUses = remaining;
+                msg.ForceRemainingMs = (ushort)Mathf.Clamp(Mathf.RoundToInt((force ?? 0f) * 1000f), 0, 65535);
+                msg.Flags = (byte)((can ? 1 : 0) | (force.HasValue ? 2 : 0));
+            }
+            catch (Exception) { }
+            return msg;
+        }
+
+        private static void ApplyCatchUpUiState(CatchUpStateMsg st)
+        {
+            if (st == null) return;
+            CatchUpSelfIndex = st.SelfIndex; CatchUpActiveIndex = st.ActiveIndex; CatchUpGap = st.Gap;
+            CatchUpRemainingUses = st.RemainingUses;
+            CatchUpCanUse = (st.Flags & 1) != 0;
+            CatchUpForceActive = (st.Flags & 2) != 0 || st.ForceRemainingMs > 0;
+            CatchUpForceRemaining = st.ForceRemainingMs / 1000f;
+        }
+
+        private static void UpdateHostCatchUpUi(float now)
+        {
+            ApplyCatchUpUiState(BuildCatchUpState(PlayerId.Host, now));
+        }
+
+        private static void HostRecordCheckpoint(byte pid, RespawnActivatedMsg msg, float now)
+        {
+            if (_catchUpEngine == null || msg == null) return;
+            try
+            {
+                var player = new PlayerId(pid);
+                _catchUpEngine.EnsurePlayer(player);
+                int idx = Math.Max(0, (int)msg.Index);
+                if (idx > 0) _catchUpEngine.SetPlayerRespawnPointIndex(player, idx, now);
+                if (idx > 0 && idx >= _latestRespawnIndex)
+                {
+                    _latestRespawnIndex = idx;
+                    _latestRespawnScene = msg.SceneName ?? string.Empty;
+                    _latestRespawnX = msg.X; _latestRespawnY = msg.Y;
+                }
+                InariOnlinePlugin.Log.LogInfo($"[CatchUp] 记录 P{pid} 重生点：index={idx} scene={msg.SceneName} pos=({msg.X:0.0},{msg.Y:0.0})；最新={_latestRespawnIndex}@{_latestRespawnScene}({_latestRespawnX:0.0},{_latestRespawnY:0.0})");
+            }
+            catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[CatchUp] 记录重生点异常：" + ex.Message); }
+        }
+
+        private static void HostExecuteCatchUpTeleport(PlayerId player, bool forced, float now)
+        {
+            if (_latestRespawnIndex <= 0 || string.IsNullOrEmpty(_latestRespawnScene))
+            {
+                if (player.Value == 0) SetGatherNotice("无法追赶传送：尚未有可用的最新重生点", 6f);
+                return;
+            }
+            float x = _latestRespawnX, y = _latestRespawnY;
+            string scene = _latestRespawnScene;
+            InariOnlinePlugin.Log.LogInfo($"[CatchUp] 执行{(forced ? "强制" : "主动")}追赶传送：P{player.Value} -> 最新重生点 #{_latestRespawnIndex} {scene} ({x:0.0},{y:0.0})");
+            if (player.Value == 0)
+            {
+                if (!SameSceneName(LocalSceneName(), scene))
+                {
+                    SetGatherNotice($"正在切换到最新重生点所在场景 {scene} 后传送……", 30f);
+                    ScheduleHostTeleport(scene, x, y, isInvite: false, inviteId: 0, goToBoss: false, isCatchUp: true, forced: forced);
+                    return;
+                }
+                bool ok = CoopWorldQuery.TeleportPlayer(PlayerId.Host, new Vector3(x, y, 0f));
+                SetGatherNotice(ok ? (forced ? "已被强制传送到最新重生点" : "已追赶传送到最新重生点") : "追赶传送失败：目的地没有可站立的地面（最新重生点区域可能尚未在本地加载）", 6f);
+                return;
+            }
+            try { CoopWorldQuery.TeleportPlayer(player, new Vector3(x, y, 0f)); } catch (Exception) { }
+            try
+            {
+                _hostSession?.SendControl(player.Value, new CatchUpTeleportMsg { X = x, Y = y, Forced = (byte)(forced ? 1 : 0), SceneName = scene }.Encode());
+            }
+            catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[CatchUp] 发送追赶传送失败：" + ex.Message); }
+        }
+
+        private static void HostHandleCatchUpRequest(byte pid)
+        {
+            if (_catchUpEngine == null) { if (pid == 0) SetGatherNotice("追赶传送不可用", 4f); return; }
+            var player = new PlayerId(pid);
+            float now = Time.unscaledTime;
+            _catchUpEngine.EnsurePlayer(player);
+            var res = _catchUpEngine.TryCatchUpTeleport(player, now);
+            if (!res.Success)
+            {
+                string why;
+                switch (res.Reason)
+                {
+                    case CatchUpReason.FeatureDisabled: why = "追赶传送未开启"; break;
+                    case CatchUpReason.GapTooSmall: why = $"与最新重生点相差 {res.ToRespawnPointIndex - res.FromRespawnPointIndex} 个，尚未达到 {_catchUpEngine.CatchUp.GapThreshold} 个"; break;
+                    case CatchUpReason.NoRemainingUses: why = "本周期追赶传送次数已用完"; break;
+                    default: why = res.Reason.ToString(); break;
+                }
+                InariOnlinePlugin.Log.LogInfo($"[CatchUp] P{pid} 主动追赶传送被拒绝：{why}");
+                if (pid == 0) SetGatherNotice("无法追赶传送：" + why, 5f);
+                else { try { _hostSession?.SendControl(pid, BuildCatchUpState(player, now).Encode()); } catch (Exception) { } }
+                return;
+            }
+            if (pid == 0) UpdateHostCatchUpUi(now);
+            HostExecuteCatchUpTeleport(player, false, now);
+        }
+
+        public static void RequestCatchUpFromUi()
+        {
+            if (Role == LobbyRole.Host) HostHandleCatchUpRequest(0);
+            else if (Role == LobbyRole.Guest && _clientSession != null)
+            {
+                _clientSession.SendControl(SimpleExtraMessages.CatchUpRequest());
+                SetGatherNotice("正在请求追赶传送到最新重生点……", 3f);
+            }
+        }
+
+        private static void HostPollCatchUp(float now)
+        {
+            if (_catchUpEngine == null || _hostSession == null || Lobby == null || Lobby.Role != LobbyRole.Host) return;
+            try
+            {
+                if (_catchUpEngine.CatchUp.Enabled && _catchUpEngine.CatchUp.ForceTeleportEnabled)
+                {
+                    var tick = _catchUpEngine.Update(now);
+                    if (tick.ForcedTeleports.Count > 0)
+                    {
+                        foreach (var p in tick.ForcedTeleports) HostExecuteCatchUpTeleport(p, true, now);
+                    }
+                    _catchUpEngine.RefreshForceCountdowns(now);
+                }
+            }
+            catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[CatchUp] 轮询异常：" + ex.Message); }
+            if (now < _nextCatchUpPoll) return;
+            _nextCatchUpPoll = now + 0.25f;
+            UpdateHostCatchUpUi(now);
+            _hostSession.GetJoinedPlayerIds(_joinedScratch);
+            foreach (var pid in _joinedScratch)
+            {
+                if (pid == 0) continue;
+                try
+                {
+                    var st = BuildCatchUpState(new PlayerId(pid), now);
+                    _hostSession.SendControl(pid, st.Encode());
+                }
+                catch (Exception) { }
+            }
         }
 
         // ---- 房间可见性 / 密码 / 踢人 ----
@@ -730,7 +934,7 @@ namespace InariOnline.Mod
             catch (Exception) { return false; }
         }
 
-        private static void ScheduleHostTeleport(string sceneName, float x, float y, bool isInvite, byte inviteId, bool goToBoss)
+        private static void ScheduleHostTeleport(string sceneName, float x, float y, bool isInvite, byte inviteId, bool goToBoss, bool isCatchUp = false, bool forced = false)
         {
             var p = _pendingHostTp;
             p.Active = true;
@@ -742,11 +946,13 @@ namespace InariOnline.Mod
             p.IsInvite = isInvite;
             p.InviteId = inviteId;
             p.GoToBoss = goToBoss;
+            p.IsCatchUp = isCatchUp;
+            p.Forced = forced;
             p.RoleTag = "host";
             InariOnlinePlugin.Log.LogInfo($"[Gather] 房主跨场景传送已排队：目标场景={p.Scene} 坐标=({x:0.0},{y:0.0}) invite={isInvite} goToBoss={goToBoss}（等待场景加载完成后传送）");
         }
 
-        private static void ScheduleGuestTeleport(string sceneName, float x, float y, bool goToBoss)
+        private static void ScheduleGuestTeleport(string sceneName, float x, float y, bool goToBoss, bool isCatchUp = false, bool forced = false)
         {
             var p = _pendingGuestTp;
             p.Active = true;
@@ -758,6 +964,8 @@ namespace InariOnline.Mod
             p.IsInvite = !goToBoss;
             p.InviteId = 0;
             p.GoToBoss = goToBoss;
+            p.IsCatchUp = isCatchUp;
+            p.Forced = forced;
             p.RoleTag = "guest";
             InariOnlinePlugin.Log.LogInfo($"[Gather] 客人跨场景传送已排队：目标场景={p.Scene} 坐标=({x:0.0},{y:0.0}) goToBoss={goToBoss}（等待场景加载完成后传送）");
         }
@@ -787,7 +995,7 @@ namespace InariOnline.Mod
             if (ok)
             {
                 InariOnlinePlugin.Log.LogInfo($"[Gather] 跨场景传送完成（{p.RoleTag}）：scene={p.Scene} pos=({p.X:0.0},{p.Y:0.0}) invite={p.IsInvite} goToBoss={p.GoToBoss}");
-                SetGatherNotice(p.GoToBoss ? "已前往 BOSS 战" : "已传送到召集者位置", 6f);
+                SetGatherNotice(p.IsCatchUp ? (p.Forced ? "已被强制传送到最新重生点" : "已追赶传送到最新重生点") : (p.GoToBoss ? "已前往 BOSS 战" : "已传送到召集者位置"), 6f);
                 if (isHost && p.IsInvite)
                     BroadcastGatherResolved(p.InviteId, 0, true, true, p.X, p.Y, GatherResolveReason.Accepted, p.Scene);
             }
@@ -1203,6 +1411,7 @@ namespace InariOnline.Mod
                 _hostSession?.Tick(Time.deltaTime);
                 RegisterHostPlayerIfNeeded();
                 HostPollGather();
+                HostPollCatchUp(Time.unscaledTime);
                 TickPendingHostTeleport(Time.unscaledTime);
                 bool inGame = IsGameMode(out var sceneName);
                 if (inGame && !_hostWasInGameMode)
@@ -1524,8 +1733,15 @@ namespace InariOnline.Mod
             RespawnRuleRuntime.ResetForSession();
             RespawnRuleRuntime.LocalCheckpointActivated = pid =>
             {
-                InariOnlinePlugin.Log.LogInfo($"[Rules] 房主本地激活新重生点，广播给客人");
-                HostBroadcastRespawnActivated(0);
+                var rp = new RespawnActivatedMsg
+                {
+                    PlayerId = 0, Index = (ushort)Mathf.Clamp(RespawnRuleRuntime.LocalCheckpointIndex, 0, 65535),
+                    X = RespawnRuleRuntime.LastCheckpointX, Y = RespawnRuleRuntime.LastCheckpointY,
+                    SceneName = RespawnRuleRuntime.LastCheckpointScene ?? string.Empty
+                };
+                HostRecordCheckpoint(0, rp, Time.unscaledTime);
+                InariOnlinePlugin.Log.LogInfo($"[Rules] 房主本地激活新重生点（index={rp.Index}），广播给客人");
+                HostBroadcastRespawnActivated(rp);
             };
 
             // 会话层（M4）：隧道之上跑 Join/Ready/Load/StartSession + 输入/快照/事件/基线
@@ -1545,6 +1761,7 @@ namespace InariOnline.Mod
             _hostBeginLoadPending = false;
             _hostSession.PlayerJoined += pid =>
             {
+                _catchUpEngine?.EnsurePlayer(new PlayerId(pid));
                 Status = $"好友已连接（{_hostSession.JoinedPlayerCount + 1}/{Lobby.MaxPlayers}）";
                 InariOnlinePlugin.Log.LogInfo($"[Session] 客人 P{pid} 已加入会话（状态 {_hostSession.State}）");
                 HostBroadcastSystemChat($"{GetPlayerDisplayName(pid)} 加入了房间");
@@ -1598,12 +1815,15 @@ namespace InariOnline.Mod
                 InariOnlinePlugin.Log.LogInfo($"[Presence] 客人 P{pid} {(inGame ? "进入游戏" : "退出存档回到标题")}");
                 try { _hostGame?.SetPlayerPresent(pid, inGame); } catch (Exception) { }
             };
-            _hostSession.RespawnPointActivatedReceived += pid =>
+            _hostSession.RespawnPointActivatedReceived += (pid, msg) =>
             {
-                InariOnlinePlugin.Log.LogInfo($"[Rules] 房主收到客人 P{pid} 激活新重生点，重置惩罚计数并转发");
+                InariOnlinePlugin.Log.LogInfo($"[Rules] 房主收到客人 P{pid} 激活新重生点（index={msg.Index}），重置惩罚计数并转发");
+                HostRecordCheckpoint(pid, msg, Time.unscaledTime);
                 RespawnRuleRuntime.OnRemoteCheckpointActivated(pid);
-                HostBroadcastRespawnActivated(pid, skipPid: pid);
+                msg.PlayerId = pid;
+                HostBroadcastRespawnActivated(msg, skipPid: pid);
             };
+            _hostSession.CatchUpRequested += pid => HostHandleCatchUpRequest(pid);
             _hostSession.AvatarStateReceived += (pid, msg) =>
             {
                 try { PlayerCloneService.ApplyAvatarState(pid, msg); }
@@ -1621,6 +1841,7 @@ namespace InariOnline.Mod
             ResetGatherState();
             ResetChatState();
             AddLocalSystemChat("房间已创建，等待好友加入");
+            InitCatchUpEngine();
 
             TunnelReady = false;
             TunnelInfo = $"HostPump 监听中 · LNL 回环端口 {_hostTransport.LocalPort}";
@@ -1798,6 +2019,24 @@ namespace InariOnline.Mod
                 InariOnlinePlugin.Log.LogInfo($"[Rules] 客人收到远端 P{pid} 激活新重生点");
                 RespawnRuleRuntime.OnRemoteCheckpointActivated(pid);
             };
+            _clientSession.CatchUpStateReceived += st => ApplyCatchUpUiState(st);
+            _clientSession.CatchUpTeleportReceived += msg =>
+            {
+                if (msg == null) return;
+                bool forced = msg.Forced != 0;
+                InariOnlinePlugin.Log.LogInfo($"[CatchUp] 收到房主追赶传送指令：{(forced ? "强制" : "主动")} -> {msg.SceneName} ({msg.X:0.0},{msg.Y:0.0})");
+                string targetScene = msg.SceneName ?? string.Empty;
+                if (!string.IsNullOrEmpty(targetScene) && !SameSceneName(LocalSceneName(), targetScene))
+                {
+                    SetGatherNotice($"正在切换到最新重生点所在场景 {targetScene} 后传送……", 30f);
+                    ScheduleGuestTeleport(targetScene, msg.X, msg.Y, goToBoss: false, isCatchUp: true, forced: forced);
+                }
+                else
+                {
+                    bool ok = _clientGame == null || _clientGame.TeleportLocalPlayerTo(msg.X, msg.Y);
+                    SetGatherNotice(ok ? (forced ? "已被强制传送到最新重生点" : "已追赶传送到最新重生点") : "追赶传送失败：目的地没有可站立的地面（最新重生点区域可能尚未在本地加载）", 6f);
+                }
+            };
             _clientSession.StorySyncReceived += msg =>
             {
                 if (_clientGame != null) _clientGame.ApplyStorySync(msg);
@@ -1882,10 +2121,21 @@ namespace InariOnline.Mod
             else RespawnRuleRuntime.ClearPending();
             RespawnRuleRuntime.LocalCheckpointActivated = pid =>
             {
-                try { _clientSession?.SendControl(new RespawnActivatedMsg { PlayerId = _clientSession.LocalPlayerId }.Encode()); }
+                try
+                {
+                    var rp = new RespawnActivatedMsg
+                    {
+                        PlayerId = _clientSession != null ? _clientSession.LocalPlayerId : (byte)1,
+                        Index = (ushort)Mathf.Clamp(RespawnRuleRuntime.LocalCheckpointIndex, 0, 65535),
+                        X = RespawnRuleRuntime.LastCheckpointX, Y = RespawnRuleRuntime.LastCheckpointY,
+                        SceneName = RespawnRuleRuntime.LastCheckpointScene ?? string.Empty
+                    };
+                    _clientSession?.SendControl(rp.Encode());
+                }
                 catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[Rules] 上报重生点激活失败：" + ex.Message); }
-                InariOnlinePlugin.Log.LogInfo("[Rules] 客人本地激活新重生点，已上报房主");
+                InariOnlinePlugin.Log.LogInfo($"[Rules] 客人本地激活新重生点（index={RespawnRuleRuntime.LocalCheckpointIndex}），已上报房主");
             };
+            ClearCatchUpUi();
             TunnelReady = false;
             TunnelInfo = $"ClientPump 本地端口 {_clientPump.ListenPort} · 正在连接房主 {Lobby.HostSteamId}";
             InariOnlinePlugin.Log.LogInfo($"[Tunnel] 客人隧道已启动：host={Lobby.HostSteamId} lobby={Lobby.CurrentLobbyId} nonce={Lobby.SessionNonce:x16} pumpPort={_clientPump.ListenPort} forceRelay={InariOnlinePlugin.Cfg.ForceRelay.Value}");
@@ -1977,6 +2227,8 @@ namespace InariOnline.Mod
         {
             RespawnRuleRuntime.ClearPending();
             RespawnRuleRuntime.LocalCheckpointActivated = null;
+            _catchUpEngine = null;
+            ClearCatchUpUi();
             _guestRejoinPending = false;
             _guestStorySyncDone = false;
             _hostStorySyncedPeers.Clear();

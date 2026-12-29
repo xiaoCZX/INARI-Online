@@ -88,7 +88,8 @@ namespace InariOnline.Core.Net
         public event Action<byte, CutsceneTriggerMsg> CutsceneTriggerReceived;
         public event Action<byte, bool> PlayerPresenceReceived;
         public event Action<byte, AvatarStateMsg> AvatarStateReceived;
-        public event Action<byte> RespawnPointActivatedReceived;
+        public event Action<byte, RespawnActivatedMsg> RespawnPointActivatedReceived;
+        public event Action<byte> CatchUpRequested;
 
         public HostSession(IPacketTransport transport, IHostGame game, HostOptions options)
         {
@@ -229,9 +230,16 @@ namespace InariOnline.Core.Net
                 case MsgId.RespawnPointActivated:
                     if (RespawnActivatedMsg.TryDecode(r, out var rp))
                     {
-                        if (_peers.TryGetValue(peerId, out var prp) && prp.Joined) RespawnPointActivatedReceived?.Invoke(peerId);
+                        if (_peers.TryGetValue(peerId, out var prp) && prp.Joined)
+                        {
+                            if (rp.PlayerId != peerId) rp.PlayerId = peerId;
+                            RespawnPointActivatedReceived?.Invoke(peerId, rp);
+                        }
                     }
                     else InvalidPackets++;
+                    break;
+                case MsgId.CatchUpRequest:
+                    if (_peers.TryGetValue(peerId, out var pcu) && pcu.Joined) CatchUpRequested?.Invoke(peerId);
                     break;
                 default:
                     UnknownPackets++;

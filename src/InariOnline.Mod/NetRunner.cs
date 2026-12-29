@@ -774,6 +774,7 @@ namespace InariOnline.Mod
             _gatherHitRects.Clear();
             if (OnlineRuntime.Role == LobbyRole.None) return;
             if (!OnlineRuntime.SelfInBossFight && !OnlineRuntime.CanGoToBoss && OnlineRuntime.PendingInvite == null &&
+                !OnlineRuntime.CatchUpCanUse && !OnlineRuntime.CatchUpForceActive &&
                 string.IsNullOrEmpty(OnlineRuntime.GatherNotice)) return;
             var t = _theme;
             float u = U;
@@ -826,6 +827,27 @@ namespace InariOnline.Mod
                 bx += bw + gap;
             }
             if (bx > x) y += BtnH + 8f * u;
+
+            if (OnlineRuntime.CatchUpCanUse)
+            {
+                string lbl = OnlineRuntime.CatchUpRemainingUses < 0 ? "追赶传送（不限次数）" : $"追赶传送（剩余 {OnlineRuntime.CatchUpRemainingUses} 次）";
+                float cw = Mathf.Min(360f * u, w);
+                var r = new Rect(x, y, cw, BtnH);
+                _gatherHitRects.Add(r);
+                if (Button(r, lbl)) OnlineRuntime.RequestCatchUpFromUi();
+                y += BtnH + 8f * u;
+            }
+            if (OnlineRuntime.CatchUpForceActive)
+            {
+                string ftxt = $"落后过多：{OnlineRuntime.CatchUpForceRemaining:0.0} 秒后强制传送到最新重生点（激活新重生点可取消；当前相差 {OnlineRuntime.CatchUpGap} 个重生点）";
+                float innerWf = w - 24f * u;
+                float fh = t.Text.MeasureHeight(ftxt, PanelScale, innerWf);
+                var fr = new Rect(x, y, w, fh + 16f * u);
+                GUI.Box(fr, GUIContent.none, t.Box);
+                _gatherHitRects.Add(fr);
+                t.Text.DrawWrapped(x + 12f * u, y + 8f * u, ftxt, PanelScale, innerWf, PixelTheme.ColText);
+                y += fr.height + 8f * u;
+            }
 
             if (!string.IsNullOrEmpty(OnlineRuntime.GatherNotice) && Time.unscaledTime < OnlineRuntime.GatherNoticeUntil)
             {

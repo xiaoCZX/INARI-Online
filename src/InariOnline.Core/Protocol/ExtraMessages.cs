@@ -1,3 +1,4 @@
+using System;
 namespace InariOnline.Core.Protocol
 {
     /// <summary>召集（Gather）相关的控制消息，沿用 Control 通道可靠有序。</summary>
@@ -42,17 +43,74 @@ namespace InariOnline.Core.Protocol
     public sealed class RespawnActivatedMsg
     {
         public byte PlayerId;
+        public ushort Index;      // 该玩家本地世界第几个首次激活的重生点（1..N）
+        public float X;
+        public float Y;
+        public string SceneName = string.Empty;
         public byte[] Encode()
         {
-            var w = new PacketWriter(4);
-            w.WriteByte((byte)MsgId.RespawnPointActivated); w.WriteByte(PlayerId);
+            var w = new PacketWriter(100);
+            w.WriteByte((byte)MsgId.RespawnPointActivated); w.WriteByte(PlayerId); w.WriteUShort(Index);
+            w.WriteFloat(X); w.WriteFloat(Y); w.WriteString(SceneName ?? string.Empty, ProtocolConstants.MaxStringBytes);
             return w.ToArray();
         }
         public static bool TryDecode(PacketReader r, out RespawnActivatedMsg msg)
         {
             msg = null;
-            if (!r.TryReadByte(out var pid) || !r.IsAtEnd) return false;
-            msg = new RespawnActivatedMsg { PlayerId = pid };
+            if (!r.TryReadByte(out var pid) || !r.TryReadUShort(out var idx) || !r.TryReadFloat(out var x) || !r.TryReadFloat(out var y) ||
+                !r.TryReadString(ProtocolConstants.MaxStringBytes, out var scene) || !r.IsAtEnd) return false;
+            msg = new RespawnActivatedMsg { PlayerId = pid, Index = idx, X = x, Y = y, SceneName = scene ?? string.Empty };
+            return true;
+        }
+    }
+
+    /// <summary>房主→客人：该客人当前的追赶传送状态（乐观/落后重生点数、剩余次数、强制传送倒计时、是否可主动使用）。</summary>
+    public sealed class CatchUpStateMsg
+    {
+        public int SelfIndex;
+        public int ActiveIndex;
+        public int Gap;
+        public int RemainingUses; // -1 = 不限次数
+        public ushort ForceRemainingMs; // 0 = 未在倒计时
+        public byte Flags; // bit0=可主动追赶传送（已开启、差距达标、有次数）
+        public byte[] Encode()
+        {
+            var w = new PacketWriter(32);
+            w.WriteByte((byte)MsgId.CatchUpState); w.WriteUShort((ushort)Math.Max(0, Math.Min(65535, SelfIndex)));
+            w.WriteUShort((ushort)Math.Max(0, Math.Min(65535, ActiveIndex))); w.WriteUShort((ushort)Math.Max(0, Math.Min(65535, Gap)));
+            w.WriteInt(RemainingUses); w.WriteUShort(ForceRemainingMs); w.WriteByte(Flags);
+            return w.ToArray();
+        }
+        public static bool TryDecode(PacketReader r, out CatchUpStateMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadUShort(out var self) || !r.TryReadUShort(out var active) || !r.TryReadUShort(out var gap) ||
+                !r.TryReadInt(out var remaining) || !r.TryReadUShort(out var forceMs) || !r.TryReadByte(out var flags) || !r.IsAtEnd) return false;
+            msg = new CatchUpStateMsg { SelfIndex = self, ActiveIndex = active, Gap = gap, RemainingUses = remaining, ForceRemainingMs = forceMs, Flags = flags };
+            return true;
+        }
+    }
+
+    /// <summary>房主→客人：执行追赶传送 / 强制传送（客人端按需切换场景，加载完成后传送到最新重生点）。</summary>
+    public sealed class CatchUpTeleportMsg
+    {
+        public float X;
+        public float Y;
+        public byte Forced;
+        public string SceneName = string.Empty;
+        public byte[] Encode()
+        {
+            var w = new PacketWriter(100);
+            w.WriteByte((byte)MsgId.CatchUpTeleport); w.WriteFloat(X); w.WriteFloat(Y); w.WriteByte(Forced);
+            w.WriteString(SceneName ?? string.Empty, ProtocolConstants.MaxStringBytes);
+            return w.ToArray();
+        }
+        public static bool TryDecode(PacketReader r, out CatchUpTeleportMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadFloat(out var x) || !r.TryReadFloat(out var y) || !r.TryReadByte(out var forced) ||
+                !r.TryReadString(ProtocolConstants.MaxStringBytes, out var scene) || !r.IsAtEnd) return false;
+            msg = new CatchUpTeleportMsg { X = x, Y = y, Forced = forced, SceneName = scene ?? string.Empty };
             return true;
         }
     }
@@ -120,6 +178,7 @@ namespace InariOnline.Core.Protocol
     {
         public static byte[] GatherRequest() => new[] { (byte)MsgId.GatherRequest };
         public static byte[] BossGoRequest() => new[] { (byte)MsgId.BossGoRequest };
+        public static byte[] CatchUpRequest() => new[] { (byte)MsgId.CatchUpRequest };
     }
 
     /// <summary>剧情同步事件（供“剧情与房主同步 / 全员共同剧情”使用）：action 0=开始 1=结束 2=手动跳过。</summary>

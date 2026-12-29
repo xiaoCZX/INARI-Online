@@ -210,6 +210,25 @@ namespace InariOnline.Core.Rules
 
         public bool TryGetState(PlayerId player, out PlayerLifeState state) => _states.TryGetValue(player, out state);
 
+        /// <summary>确保玩家在规则表中（迟到加入/重连的客人）。</summary>
+        public void EnsurePlayer(PlayerId player)
+        {
+            if (!_states.ContainsKey(player)) _states[player] = new PlayerLifeState { Player = player, RespawnPointIndex = 0 };
+        }
+
+        /// <summary>同步某玩家本地激活的重生点序号（客人/房主各自本地世界独立推进）；ActiveRespawnPointIndex 取所有玩家最大值。</summary>
+        public void SetPlayerRespawnPointIndex(PlayerId player, int index, float nowSeconds)
+        {
+            EnsurePlayer(player);
+            var s = _states[player];
+            if (index < 0) index = 0;
+            if (index > s.RespawnPointIndex) s.RespawnPointIndex = index; // 追赶传送后本地新点不会让序号倒退
+            if (s.RespawnPointIndex > ActiveRespawnPointIndex) ActiveRespawnPointIndex = s.RespawnPointIndex;
+            UpdateForceCountdowns(nowSeconds);
+        }
+
+        public void RefreshForceCountdowns(float nowSeconds) => UpdateForceCountdowns(nowSeconds);
+
         // ------------------------------------------------------------------ 死亡 / 复活
 
         public DeathOutcome OnPlayerDied(PlayerId player, float nowSeconds)
