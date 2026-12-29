@@ -125,6 +125,23 @@ namespace InariOnline.Mod
         private static readonly GatherRuleEngine _gather = new GatherRuleEngine();
         private static readonly Dictionary<byte, byte> _lastGatherStateSent = new Dictionary<byte, byte>();
         private static readonly Dictionary<byte, bool> _guestBossFight = new Dictionary<byte, bool>(); // 客人本机上报的“在 BOSS 战中”状态
+        private static readonly Dictionary<byte, string> _guestSceneNames = new Dictionary<byte, string>(); // 客人本机上报的当前关卡场景名
+
+        private sealed class PendingLocalTeleport
+        {
+            public bool Active;
+            public string Scene = string.Empty;
+            public float X, Y;
+            public float Deadline;
+            public float ReadyAt;
+            public bool MoveRequested;
+            public bool IsInvite;
+            public byte InviteId;
+            public bool GoToBoss;
+            public string RoleTag = string.Empty;
+        }
+        private static readonly PendingLocalTeleport _pendingHostTp = new PendingLocalTeleport();
+        private static readonly PendingLocalTeleport _pendingGuestTp = new PendingLocalTeleport();
         private static readonly List<PlayerId> _hostBossScratch = new List<PlayerId>(4);
         private static int _lastBossFightCount = -1;
         private static readonly List<byte> _joinedScratch = new List<byte>();
@@ -518,6 +535,9 @@ namespace InariOnline.Mod
         private static void ResetGatherState()
         {
             _guestBossFight.Clear();
+            _guestSceneNames.Clear();
+            _pendingHostTp.Active = false;
+            _pendingGuestTp.Active = false;
             _gather.Cancel();
             _lastGatherStateSent.Clear();
             _nextBossScan = 0f;
@@ -537,10 +557,10 @@ namespace InariOnline.Mod
             return new GatherInviteMsg { InviteId = inviteId, Summoner = summoner, RemainingMs = ms }.Encode();
         }
 
-        private static void BroadcastGatherResolved(byte inviteId, byte responder, bool accepted, bool teleported, float x, float y, byte reason)
+        private static void BroadcastGatherResolved(byte inviteId, byte responder, bool accepted, bool teleported, float x, float y, byte reason, string sceneName = null)
         {
             if (_hostSession == null) return;
-            var bytes = new GatherResolvedMsg { InviteId = inviteId, Responder = responder, Accepted = accepted, Teleported = teleported, X = x, Y = y, Reason = reason }.Encode();
+            var bytes = new GatherResolvedMsg { InviteId = inviteId, Responder = responder, Accepted = accepted, Teleported = teleported, X = x, Y = y, Reason = reason, SceneName = sceneName ?? string.Empty }.Encode();
             _hostSession.GetJoinedPlayerIds(_joinedScratch);
             foreach (var id in _joinedScratch) _hostSession.SendControl(id, bytes);
         }
@@ -646,31 +666,176 @@ namespace InariOnline.Mod
             InariOnlinePlugin.Log.LogInfo($"[Cutscene] 全员共同剧情：广播剧情 {key}（触发者 P{triggerFrom}），已通知 {sent} 位客人");
         }
 
-        private static uint GuestSceneHash(byte pid)
+        private static string LocalSceneName()
         {
-            var h = PlayerCloneService.Find(pid);
-            if (h != null && h.LastAvatar != null) return h.LastAvatar.SceneHash;
-            return 0u;
-        }
-
-        private static uint PlayerSceneHash(PlayerId id)
-        {
-            if (id.Value == 0)
+            try
             {
-                try { return AvatarStateUtil.GetLocalSceneHash(Singleton<GameManager>.Instance); }
-                catch (Exception) { return 0u; }
+                var gm = Singleton<GameManager>.Instance;
+                return gm != null ? (AvatarStateUtil.GetCurrentSceneName(gm) ?? string.Empty) : string.Empty;
             }
-            return GuestSceneHash(id.Value);
+            catch (Exception) { return string.Empty; }
         }
 
-        /// <summary>双方是否处于同一关卡场景（场景哈希未知时放行，由落地安全性检查兜底）。</summary>
-        private static bool SameSceneForTeleport(PlayerId a, PlayerId b)
+        private static bool SameSceneName(string a, string b)
         {
-            uint ha = PlayerSceneHash(a);
-            uint hb = PlayerSceneHash(b);
-            if (ha == 0u || hb == 0u) return true;
-            return ha == hb;
+            if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return true; // 未知时按同场景处理，由落地安全检查兜底
+            return string.Equals(a, b, StringComparison.Ordinal);
         }
+
+        private static string PlayerSceneName(PlayerId id)
+        {
+            if (id.Value == 0) return LocalSceneName();
+            return _guestSceneNames.TryGetValue(id.Value, out var s) ? (s ?? string.Empty) : string.Empty;
+        }
+
+        private static bool IsSceneLoadedNow(string scene)
+        {
+            if (string.IsNullOrEmpty(scene)) return false;
+            try
+            {
+                var sc = SceneManager.GetSceneByName(scene);
+                if (sc.IsValid() && sc.isLoaded) return true;
+                var active = SceneManager.GetActiveScene();
+                return active.IsValid() && string.Equals(active.name, scene, StringComparison.Ordinal);
+            }
+            catch (Exception) { return false; }
+        }
+
+        private static bool IsGameSceneReadyNow(string scene)
+        {
+            try
+            {
+                var gm = Singleton<GameManager>.Instance;
+                if (gm == null || gm.PlayerStateMachine == null) return false;
+                if (gm.PlayMode != PlayMode.GameMode) return false;
+                if (gm.SceneTranslationManager != null && gm.SceneTranslationManager.IsLoadingScene) return false;
+                return IsSceneLoadedNow(scene);
+            }
+            catch (Exception) { return false; }
+        }
+
+        private static void ScheduleHostTeleport(string sceneName, float x, float y, bool isInvite, byte inviteId, bool goToBoss)
+        {
+            var p = _pendingHostTp;
+            p.Active = true;
+            p.Scene = sceneName ?? string.Empty;
+            p.X = x; p.Y = y;
+            p.Deadline = Time.unscaledTime + 35f;
+            p.ReadyAt = 0f;
+            p.MoveRequested = false;
+            p.IsInvite = isInvite;
+            p.InviteId = inviteId;
+            p.GoToBoss = goToBoss;
+            p.RoleTag = "host";
+            InariOnlinePlugin.Log.LogInfo($"[Gather] 房主跨场景传送已排队：目标场景={p.Scene} 坐标=({x:0.0},{y:0.0}) invite={isInvite} goToBoss={goToBoss}（等待场景加载完成后传送）");
+        }
+
+        private static void ScheduleGuestTeleport(string sceneName, float x, float y, bool goToBoss)
+        {
+            var p = _pendingGuestTp;
+            p.Active = true;
+            p.Scene = sceneName ?? string.Empty;
+            p.X = x; p.Y = y;
+            p.Deadline = Time.unscaledTime + 35f;
+            p.ReadyAt = 0f;
+            p.MoveRequested = false;
+            p.IsInvite = !goToBoss;
+            p.InviteId = 0;
+            p.GoToBoss = goToBoss;
+            p.RoleTag = "guest";
+            InariOnlinePlugin.Log.LogInfo($"[Gather] 客人跨场景传送已排队：目标场景={p.Scene} 坐标=({x:0.0},{y:0.0}) goToBoss={goToBoss}（等待场景加载完成后传送）");
+        }
+
+        private static bool TryStartPendingSceneMove(PendingLocalTeleport p)
+        {
+            try
+            {
+                var gm = Singleton<GameManager>.Instance;
+                if (gm == null) return false;
+                if (gm.SceneTranslationManager != null && gm.SceneTranslationManager.IsLoadingScene) return true; // 正在切换中：继续等待
+                InariOnlinePlugin.Log.LogInfo($"[Gather] 开始切换场景：{LocalSceneName()} -> {p.Scene}（{p.RoleTag}）");
+                p.MoveRequested = true;
+                gm.MoveScene(p.Scene, skipTransition: false, isLoad: true);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                InariOnlinePlugin.Log.LogWarning("[Gather] 切换场景异常：" + ex.GetType().Name + ": " + ex.Message);
+                return false;
+            }
+        }
+
+        private static void FinishPendingTeleport(PendingLocalTeleport p, bool isHost, bool ok, string why)
+        {
+            p.Active = false;
+            if (ok)
+            {
+                InariOnlinePlugin.Log.LogInfo($"[Gather] 跨场景传送完成（{p.RoleTag}）：scene={p.Scene} pos=({p.X:0.0},{p.Y:0.0}) invite={p.IsInvite} goToBoss={p.GoToBoss}");
+                SetGatherNotice(p.GoToBoss ? "已前往 BOSS 战" : "已传送到召集者位置", 6f);
+                if (isHost && p.IsInvite)
+                    BroadcastGatherResolved(p.InviteId, 0, true, true, p.X, p.Y, GatherResolveReason.Accepted, p.Scene);
+            }
+            else
+            {
+                string msg = "传送失败：" + (why ?? "目的地没有可站立的地面");
+                SetGatherNotice(msg, 8f);
+                InariOnlinePlugin.Log.LogWarning($"[Gather] {msg}（{p.RoleTag} scene={p.Scene} pos=({p.X:0.0},{p.Y:0.0})）");
+                if (isHost && p.IsInvite)
+                {
+                    _gather.Cancel();
+                    BroadcastGatherResolved(p.InviteId, 0, true, false, 0f, 0f, GatherResolveReason.Failed, p.Scene);
+                }
+            }
+        }
+
+        private static void TickPendingTeleport(PendingLocalTeleport p, bool isHost, float now)
+        {
+            if (!p.Active) return;
+            if (now > p.Deadline)
+            {
+                FinishPendingTeleport(p, isHost, false, "切换场景超时");
+                return;
+            }
+            if (string.IsNullOrEmpty(p.Scene))
+            {
+                FinishPendingTeleport(p, isHost, false, "目标场景未知");
+                return;
+            }
+            if (!p.MoveRequested)
+            {
+                // 已经在目标场景且加载完成 → 不重复 MoveScene，直接等待落地
+                string cur = LocalSceneName();
+                bool alreadyThere = SameSceneName(cur, p.Scene) && IsSceneLoadedNow(p.Scene);
+                if (!alreadyThere)
+                {
+                    if (!TryStartPendingSceneMove(p)) { FinishPendingTeleport(p, isHost, false, "无法切换场景"); return; }
+                    SetGatherNotice($"正在切换到场景 {p.Scene}……", 30f);
+                    return;
+                }
+                p.MoveRequested = true;
+                InariOnlinePlugin.Log.LogInfo($"[Gather] 已处于目标场景 {p.Scene}（{p.RoleTag}），无需切换，准备传送");
+            }
+            if (!IsGameSceneReadyNow(p.Scene)) return;
+            if (p.ReadyAt <= 0f) { p.ReadyAt = now + 0.35f; return; } // 场景加载完成后稍等流式/物理稳定
+            if (now < p.ReadyAt) return;
+
+            bool ok;
+            string failWhy = null;
+            if (isHost)
+            {
+                var gm = Singleton<GameManager>.Instance;
+                ok = gm != null && CoopWorldQuery.TeleportLocalPlayerSafe(gm.PlayerStateMachine, new Vector3(p.X, p.Y, 0f), out failWhy);
+            }
+            else
+            {
+                ok = _clientGame != null && _clientGame.TeleportLocalPlayerTo(p.X, p.Y);
+                if (!ok) failWhy = "目的地没有可站立的地面（场景加载后仍无法落地）";
+            }
+            FinishPendingTeleport(p, isHost, ok, failWhy);
+        }
+
+        private static void TickPendingHostTeleport(float now) => TickPendingTeleport(_pendingHostTp, true, now);
+        private static void TickPendingGuestTeleport(float now) => TickPendingTeleport(_pendingGuestTp, false, now);
 
         private static void NotifyGatherTeleportFailed(byte requesterPid, byte inviteId, byte reason)
         {
@@ -833,26 +998,38 @@ namespace InariOnline.Mod
             {
                 SetGatherNotice("找不到召集者的位置，传送失败");
                 NotifyGatherTeleportFailed(pid, msg.InviteId, GatherResolveReason.Failed);
+                _gather.Cancel();
+                BroadcastGatherResolved(msg.InviteId, 255, false, false, 0f, 0f, GatherResolveReason.Failed);
                 return;
             }
-            if (!SameSceneForTeleport(responder, res.TargetPlayer))
+            string targetScene = PlayerSceneName(res.TargetPlayer);
+            if (pid == 0)
             {
-                string why = "召集传送失败：双方不在同一场景（对方所在区域可能尚未在本地加载）";
-                InariOnlinePlugin.Log.LogInfo($"[Gather] {why} responder=P{pid} target=P{res.TargetPlayer.Value}");
-                if (pid == 0) SetGatherNotice(why);
-                NotifyGatherTeleportFailed(pid, msg.InviteId, GatherResolveReason.Failed);
+                // 房主本人响应：若目标在另一场景，先切换房主本地场景，加载完成后再传送（见 TickPendingHostTeleport）
+                string localScene = LocalSceneName();
+                if (!SameSceneName(localScene, targetScene))
+                {
+                    SetGatherNotice($"正在切换到场景 {targetScene} 后传送到 {GetPlayerDisplayName(res.TargetPlayer.Value)}……", 30f);
+                    ScheduleHostTeleport(targetScene, targetPos.x, targetPos.y, isInvite: true, inviteId: msg.InviteId, goToBoss: false);
+                    return;
+                }
+                bool teleported = CoopWorldQuery.TeleportPlayer(responder, targetPos);
+                if (!teleported)
+                {
+                    string why = "召集传送失败：目的地没有可站立的地面（对方所在区域可能尚未在本地加载）";
+                    SetGatherNotice(why, 8f);
+                    _gather.Cancel();
+                    BroadcastGatherResolved(msg.InviteId, 0, true, false, 0f, 0f, GatherResolveReason.Failed, targetScene);
+                    return;
+                }
+                BroadcastGatherResolved(msg.InviteId, pid, true, true, targetPos.x, targetPos.y, GatherResolveReason.Accepted, targetScene);
+                SetGatherNotice($"已传送到 {GetPlayerDisplayName(res.TargetPlayer.Value)} 的位置");
                 return;
             }
-            bool teleported = CoopWorldQuery.TeleportPlayer(responder, targetPos);
-            if (!teleported)
-            {
-                string why = "召集传送失败：目的地没有可站立的地面（对方所在区域可能尚未在本地加载）";
-                if (pid == 0) SetGatherNotice(why);
-                NotifyGatherTeleportFailed(pid, msg.InviteId, GatherResolveReason.Failed);
-                return;
-            }
-            BroadcastGatherResolved(msg.InviteId, pid, true, teleported, targetPos.x, targetPos.y, GatherResolveReason.Accepted);
-            SetGatherNotice($"{GetPlayerDisplayName(pid)} 同意召集，已传送到 {GetPlayerDisplayName(res.TargetPlayer.Value)} 的位置");
+            // 客人响应：把目标坐标与目标场景名发给客人，由客人在本地按需切换场景、加载完成后再传送
+            try { CoopWorldQuery.TeleportPlayer(responder, targetPos); } catch (Exception) { }
+            BroadcastGatherResolved(msg.InviteId, pid, true, true, targetPos.x, targetPos.y, GatherResolveReason.Accepted, targetScene);
+            SetGatherNotice($"{GetPlayerDisplayName(pid)} 同意召集，正在传送到 {GetPlayerDisplayName(res.TargetPlayer.Value)} 的位置");
         }
 
         private static void HostHandleBossGo(byte pid)
@@ -872,31 +1049,32 @@ namespace InariOnline.Mod
                 NotifyGatherTeleportFailed(pid, 0, GatherResolveReason.Failed);
                 return;
             }
-            if (!SameSceneForTeleport(player, res.TargetPlayer))
-            {
-                string why = "无法前往 BOSS 战：双方不在同一场景";
-                InariOnlinePlugin.Log.LogInfo($"[Gather] {why} requester=P{pid} target=P{res.TargetPlayer.Value}");
-                if (pid == 0) SetGatherNotice(why);
-                NotifyGatherTeleportFailed(pid, 0, GatherResolveReason.Failed);
-                return;
-            }
-            bool tp = CoopWorldQuery.TeleportPlayer(player, pos);
-            if (!tp)
-            {
-                string why = "无法前往 BOSS 战：目的地没有可站立的地面（对方所在区域可能尚未在本地加载）";
-                if (pid == 0) SetGatherNotice(why);
-                NotifyGatherTeleportFailed(pid, 0, GatherResolveReason.Failed);
-                return;
-            }
+            string targetScene = PlayerSceneName(res.TargetPlayer);
             if (pid == 0)
             {
+                string localScene = LocalSceneName();
+                if (!SameSceneName(localScene, targetScene))
+                {
+                    SetGatherNotice($"正在切换到场景 {targetScene} 后前往 BOSS 战……", 30f);
+                    ScheduleHostTeleport(targetScene, pos.x, pos.y, isInvite: false, inviteId: 0, goToBoss: true);
+                    return;
+                }
+                bool tp = CoopWorldQuery.TeleportPlayer(player, pos);
+                if (!tp)
+                {
+                    SetGatherNotice("无法前往 BOSS 战：目的地没有可站立的地面（对方所在区域可能尚未在本地加载）", 8f);
+                    return;
+                }
                 SetGatherNotice($"已前往 BOSS 战（传送到 {GetPlayerDisplayName(res.TargetPlayer.Value)} 的位置）");
             }
             else
             {
+                // 客人请求前往：把目标坐标与目标场景名发给客人，由客人本地按需切换场景、加载完成后传送
+                try { CoopWorldQuery.TeleportPlayer(player, pos); } catch (Exception) { }
                 _hostSession?.SendControl(pid, new GatherResolvedMsg
                 {
-                    InviteId = 0, Responder = pid, Accepted = true, Teleported = tp, X = pos.x, Y = pos.y, Reason = GatherResolveReason.GoToBoss
+                    InviteId = 0, Responder = pid, Accepted = true, Teleported = true, X = pos.x, Y = pos.y,
+                    Reason = GatherResolveReason.GoToBoss, SceneName = targetScene
                 }.Encode());
                 SetGatherNotice($"{GetPlayerDisplayName(pid)} 正在前往 BOSS 战（目标 {GetPlayerDisplayName(res.TargetPlayer.Value)}）");
             }
@@ -1006,6 +1184,7 @@ namespace InariOnline.Mod
                 _hostSession?.Tick(Time.deltaTime);
                 RegisterHostPlayerIfNeeded();
                 HostPollGather();
+                TickPendingHostTeleport(Time.unscaledTime);
                 bool inGame = IsGameMode(out var sceneName);
                 if (inGame && !_hostWasInGameMode)
                 {
@@ -1056,6 +1235,7 @@ namespace InariOnline.Mod
                 _clientPump?.Poll();
                 _clientTransport?.Poll();
                 _clientSession?.Tick(Time.deltaTime);
+                TickPendingGuestTeleport(Time.unscaledTime);
                 // 客人在场状态上报：进入关卡 / 退出存档回标题（会话仍是 InGame，但房主需要据此显示/移除客人克隆角色）
                 if (_clientSession != null && _clientSession.State == SessionState.InGame && _clientGame != null)
                 {
@@ -1349,6 +1529,7 @@ namespace InariOnline.Mod
             {
                 _hostStorySyncedPeers.Remove(pid);
                 _guestBossFight.Remove(pid);
+                _guestSceneNames.Remove(pid);
                 InariOnlinePlugin.Log.LogInfo($"[Session] 客人 P{pid} 离开会话：{reason}（状态 {_hostSession.State}）");
                 HostBroadcastSystemChat($"{GetPlayerDisplayName(pid)} 离开了房间");
                 Status = _hostSession.JoinedPlayerCount > 0 ? $"房间内还有 {_hostSession.JoinedPlayerCount} 位好友" : "等待好友加入……";
@@ -1402,6 +1583,8 @@ namespace InariOnline.Mod
                     _guestBossFight[pid] = inBoss;
                     InariOnlinePlugin.Log.LogInfo($"[Gather] 客人 P{pid} 上报 BOSS 战状态：{(inBoss ? "在 BOSS 战中" : "不在 BOSS 战中")}");
                 }
+                if (msg != null && (msg.Flags & AvatarStateUtil.FlagVisible) != 0 && !string.IsNullOrEmpty(msg.SceneName))
+                    _guestSceneNames[pid] = msg.SceneName;
             };
             CutsceneSync.LocalCutscenePlayed = OnLocalCutscenePlayed;
             ResetGatherState();
@@ -1631,9 +1814,21 @@ namespace InariOnline.Mod
                 {
                     if (msg.Teleported)
                     {
-                        bool ok = _clientGame == null || _clientGame.TeleportLocalPlayerTo(msg.X, msg.Y);
-                        if (ok) SetGatherNotice(msg.Reason == GatherResolveReason.GoToBoss ? "已前往 BOSS 战" : "已传送到召集者位置");
-                        else SetGatherNotice("传送失败：目的地没有可站立的地面（对方所在区域可能尚未在本地加载）");
+                        string targetScene = msg.SceneName ?? string.Empty;
+                        string localScene = LocalSceneName();
+                        if (!string.IsNullOrEmpty(targetScene) && !SameSceneName(localScene, targetScene))
+                        {
+                            // 跨场景：先切换到目标场景，等场景加载完成后再传送到目标坐标
+                            bool goBoss = msg.Reason == GatherResolveReason.GoToBoss;
+                            SetGatherNotice($"正在切换到场景 {targetScene} 后传送……", 30f);
+                            ScheduleGuestTeleport(targetScene, msg.X, msg.Y, goBoss);
+                        }
+                        else
+                        {
+                            bool ok = _clientGame == null || _clientGame.TeleportLocalPlayerTo(msg.X, msg.Y);
+                            if (ok) SetGatherNotice(msg.Reason == GatherResolveReason.GoToBoss ? "已前往 BOSS 战" : "已传送到召集者位置");
+                            else SetGatherNotice("传送失败：目的地没有可站立的地面（对方所在区域可能尚未在本地加载）", 8f);
+                        }
                     }
                     else if (msg.Reason == GatherResolveReason.GoToBoss || msg.Reason == GatherResolveReason.Accepted)
                     {

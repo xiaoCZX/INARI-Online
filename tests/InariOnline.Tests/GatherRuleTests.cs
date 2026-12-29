@@ -148,8 +148,9 @@ namespace InariOnline.Tests
             Assert.True(GatherResponseMsg.TryDecode(new PacketReader(resp, 1, resp.Length - 1), out var gr));
             Assert.True(gr.Accept);
 
-            var resolved = new GatherResolvedMsg { InviteId = 7, Responder = 0, Accepted = true, Teleported = true, X = 12.5f, Y = -3.25f, Reason = GatherResolveReason.Accepted }.Encode();
+            var resolved = new GatherResolvedMsg { InviteId = 7, Responder = 0, Accepted = true, Teleported = true, X = 12.5f, Y = -3.25f, Reason = GatherResolveReason.Accepted, SceneName = "Scene_Kanae_Lv002_Dev" }.Encode();
             Assert.True(GatherResolvedMsg.TryDecode(new PacketReader(resolved, 1, resolved.Length - 1), out var gd));
+            Assert.Equal("Scene_Kanae_Lv002_Dev", gd.SceneName);
             Assert.Equal(12.5f, gd.X);
             Assert.Equal(-3.25f, gd.Y);
             Assert.True(gd.Teleported);

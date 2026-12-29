@@ -56,19 +56,22 @@ namespace InariOnline.Core.Protocol
         public float X;
         public float Y;
         public byte Reason;
+        public string SceneName = string.Empty; // 目标位置所在关卡场景名（跨场景时客人端先切换到该场景，加载完成后再传送）
         public byte[] Encode()
         {
-            var w = new PacketWriter(20);
+            var w = new PacketWriter(100);
             w.WriteByte((byte)MsgId.GatherResolved); w.WriteByte(InviteId); w.WriteByte(Responder); w.WriteBool(Accepted);
             w.WriteBool(Teleported); w.WriteFloat(X); w.WriteFloat(Y); w.WriteByte(Reason);
+            w.WriteString(SceneName ?? string.Empty, ProtocolConstants.MaxStringBytes);
             return w.ToArray();
         }
         public static bool TryDecode(PacketReader r, out GatherResolvedMsg msg)
         {
             msg = null;
             if (!r.TryReadByte(out var id) || !r.TryReadByte(out var resp) || !r.TryReadBool(out var acc) || !r.TryReadBool(out var tp) ||
-                !r.TryReadFloat(out var x) || !r.TryReadFloat(out var y) || !r.TryReadByte(out var reason) || !r.IsAtEnd) return false;
-            msg = new GatherResolvedMsg { InviteId = id, Responder = resp, Accepted = acc, Teleported = tp, X = x, Y = y, Reason = reason };
+                !r.TryReadFloat(out var x) || !r.TryReadFloat(out var y) || !r.TryReadByte(out var reason) ||
+                !r.TryReadString(ProtocolConstants.MaxStringBytes, out var scene) || !r.IsAtEnd) return false;
+            msg = new GatherResolvedMsg { InviteId = id, Responder = resp, Accepted = acc, Teleported = tp, X = x, Y = y, Reason = reason, SceneName = scene ?? string.Empty };
             return true;
         }
     }

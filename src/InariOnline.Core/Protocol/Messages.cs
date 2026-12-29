@@ -597,8 +597,9 @@ namespace InariOnline.Core.Protocol
     {
         public byte PlayerId;
         public ushort Seq;
-        public byte Flags;       // bit0 = 在游戏中且可见（存活/在场）；0 表示在标题/加载中
+        public byte Flags;       // bit0 = 在游戏中且可见（存活/在场）；bit1 = 在 BOSS 战中；0 表示在标题/加载中
         public uint SceneHash;   // 当前关卡场景名 CRC32；场景不同的双方互相隐藏对方模型
+        public string SceneName = string.Empty; // 当前关卡场景名（跨场景召集传送时用于切换到对方面前加载场景）
         public float PosX;
         public float PosY;
         public float VelX;
@@ -610,7 +611,7 @@ namespace InariOnline.Core.Protocol
         public byte Stamina;
         public ushort ActionSeq;
 
-        public const int EncodedBytes = 32;
+        public const int EncodedBytes = 32 + 2 + ProtocolConstants.MaxStringBytes; // 最大编码长度
 
         public byte[] Encode()
         {
@@ -620,6 +621,7 @@ namespace InariOnline.Core.Protocol
             w.WriteUShort(Seq);
             w.WriteByte(Flags);
             w.WriteUInt(SceneHash);
+            w.WriteString(SceneName ?? string.Empty, ProtocolConstants.MaxStringBytes);
             w.WriteFloat(PosX);
             w.WriteFloat(PosY);
             w.WriteFloat(VelX);
@@ -637,13 +639,14 @@ namespace InariOnline.Core.Protocol
         {
             msg = null;
             if (!r.TryReadByte(out var pid) || !r.TryReadUShort(out var seq) || !r.TryReadByte(out var flags) ||
-                !r.TryReadUInt(out var sceneHash) || !r.TryReadFloat(out var px) || !r.TryReadFloat(out var py) ||
+                !r.TryReadUInt(out var sceneHash) || !r.TryReadString(ProtocolConstants.MaxStringBytes, out var sceneName) ||
+                !r.TryReadFloat(out var px) || !r.TryReadFloat(out var py) ||
                 !r.TryReadFloat(out var vx) || !r.TryReadFloat(out var vy) || !r.TryReadByte(out var facing) ||
                 !r.TryReadByte(out var state) || !r.TryReadByte(out var climb) || !r.TryReadByte(out var hp) ||
                 !r.TryReadByte(out var stamina) || !r.TryReadUShort(out var actionSeq) || !r.IsAtEnd) return false;
             msg = new AvatarStateMsg
             {
-                PlayerId = pid, Seq = seq, Flags = flags, SceneHash = sceneHash,
+                PlayerId = pid, Seq = seq, Flags = flags, SceneHash = sceneHash, SceneName = sceneName ?? string.Empty,
                 PosX = px, PosY = py, VelX = vx, VelY = vy, Facing = facing, State = state,
                 ClimbMode = climb, Hp = hp, Stamina = stamina, ActionSeq = actionSeq
             };

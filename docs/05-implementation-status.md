@@ -316,6 +316,23 @@
 - **打怪同步状态（明确回答）**：**尚未实现**。`CoopHostGame.CollectEntities` 目前为空（M6 未做），敌人/BOSS/机关/投射物/拾取/伤害/血量都没有同步；客人端只是本地单机世界 + 自己角色权威姿态上报/房主端显示代理，客人打怪只作用于客人本地世界，不会同步到房主世界，反之亦然。这是下一个大项（需要实体 ID 对齐、生成/销毁、血量/韧性/状态、伤害归属与房主权威结算）。
 - 单测仍为 **100 通过 / 0 失败**；协议保持 v6（使用既有 `GatherResolvedMsg.Reason` 新增值 4，两端需同时更新）。
 
+## 3.30 跨场景召集传送：先加载目标场景，加载完成后再传送（2026-12-29，协议 v7）
+
+- 需求：同意召集/前往 BOSS 战时双方可能不在同一场景，不能直接传送到另一场景坐标；应先切换到对方所在场景，等场景加载完成后再传送。
+- 协议 v7：
+  - `AvatarStateMsg` 新增 `SceneName`（客人 30Hz 上报自己当前关卡场景名；房主记录到 `_guestSceneNames[pid]`）；`EncodedBytes` 改为最大长度。
+  - `GatherResolvedMsg` 新增 `SceneName`（房主下发的传送目标所在场景名）。
+- 房主侧（`OnlineRuntime`）：
+  - `HostHandleGatherResponse`（房主本人响应）/`HostHandleBossGo`（房主前往）：目标场景名与房主当前场景不同时不再直接传送，而是 `ScheduleHostTeleport` 排队：`PendingLocalTeleport` 记录 scene/x/y/类型/邀请Id/35 秒超时；`TickPendingHostTeleport` 每帧驱动：`SceneTranslationManager.IsLoadingScene` 空闲时调用 `GameManager.MoveScene(targetScene, skipTransition:false, isLoad:true)`；等待 `PlayMode==GameMode` 且 `SceneManager.GetSceneByName(targetScene).isLoaded`（`IsGameSceneReadyNow`）后再等 0.35 秒让流式/物理稳定；最后调用 `TeleportLocalPlayerSafe` 落地传送。完成后广播 `GatherResolved`（带给客人的 `SceneName`）。
+  - 失败/超时（场景切换异常、超时 35s、目的地无地面）会回滚/不传送并提示，同时取消当前召集 (`_gather.Cancel()`) 并广播 `Failed`。
+  - 房主响应的邀请：等跨场景传送成功后才广播 `Accepted/Teleported=true`，失败广播 `Failed`。
+- 客人侧：
+  - 收到 `GatherResolved` 且自己是响应者：若 `SceneName` 与本地当前场景不同，`ScheduleGuestTeleport` 排队；`TickPendingGuestTeleport` 调用 `GameManager.MoveScene(targetScene, false, isLoad:true)`，等目标场景真正加载完成 + 0.35s 后调用 `CoopClientGame.TeleportLocalPlayerTo(x,y)`（内部使用 `TeleportLocalPlayerSafe` 落地/防虚空回滚）。
+  - 同场景时保持立即安全传送；`GatherResolvedMsg.Reason=Failed` 显示“传送失败：双方不在同一场景或目的地不可达 / 目的地没有可站立的地面”。
+  - 场景切换期间 `Presence` 会自动上报退出/进入游戏，房主端客人显示代理随之隐藏/重建；客人已加入同步状态 `_joinSyncCompleted` 不会触发再次剧情/场景同步。
+- 日志：`[Gather] 房主/客人跨场景传送已排队：目标场景=…（等待场景加载完成后传送）`、`[Gather] 开始切换场景：旧 -> 新`、`[Gather] 跨场景传送完成…`、`[Gather] 已处于目标场景…`、`[Gather] 传送失败：…`。
+- 单测更新 `AvatarStateTests`/`GatherRuleTests` 的 SceneName 编解码，共 **100 通过 / 0 失败**；协议版本升至 **v7**（两端必须同时更新）。
+
 ## 4. 尚未实现 / 下一步（按优先级）
 
 1. **E1/E2/E3：双人角色同场与输入接管（最大工作项）**

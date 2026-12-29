@@ -461,6 +461,7 @@ namespace InariOnline.Game.Coop
                 }
                 catch (Exception) { }
                 msg.SceneHash = sceneHash;
+                msg.SceneName = AvatarStateUtil.GetCurrentSceneName(gm) ?? string.Empty;
                 msg.PosX = px; msg.PosY = py; msg.VelX = vx; msg.VelY = vy;
                 msg.Facing = facing; msg.State = state; msg.ClimbMode = climbMode;
             }

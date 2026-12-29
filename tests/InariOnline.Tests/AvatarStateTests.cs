@@ -13,18 +13,19 @@ namespace InariOnline.Tests
         {
             var msg = new AvatarStateMsg
             {
-                PlayerId = 2, Seq = 1234, Flags = 1, SceneHash = 0xDEADBEEF,
+                PlayerId = 2, Seq = 1234, Flags = 1, SceneHash = 0xDEADBEEF, SceneName = "Scene_Kanae_Lv001_Dev",
                 PosX = 123.5f, PosY = -45.25f, VelX = 3.5f, VelY = -1.25f,
                 Facing = 0, State = 9, ClimbMode = 6, Hp = 87, Stamina = 42, ActionSeq = 77
             };
             var bytes = msg.Encode();
             Assert.Equal((byte)MsgId.AvatarState, bytes[0]);
-            Assert.Equal(AvatarStateMsg.EncodedBytes, bytes.Length);
+            Assert.True(bytes.Length <= AvatarStateMsg.EncodedBytes);
             Assert.True(AvatarStateMsg.TryDecode(new PacketReader(bytes, 1, bytes.Length - 1), out var d));
             Assert.Equal(2, d.PlayerId);
             Assert.Equal(1234, d.Seq);
             Assert.Equal((byte)1, d.Flags);
             Assert.Equal(0xDEADBEEFu, d.SceneHash);
+            Assert.Equal("Scene_Kanae_Lv001_Dev", d.SceneName);
             Assert.Equal(123.5f, d.PosX);
             Assert.Equal(-45.25f, d.PosY);
             Assert.Equal(3.5f, d.VelX);
