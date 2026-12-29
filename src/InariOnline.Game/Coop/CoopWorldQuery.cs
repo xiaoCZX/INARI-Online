@@ -90,6 +90,13 @@ namespace InariOnline.Game.Coop
                 }
                 var h = PlayerCloneService.Find(id.Value);
                 if (h == null || h.Machine == null) return false;
+                if (h.IsProxy)
+                {
+                    targetPosition.z = h.Root.transform.position.z;
+                    PlayerCloneService.TeleportProxy(id.Value, targetPosition);
+                    CoopLog.I($"[Gather] 客人显示代理 P{id.Value} 传送到 ({targetPosition.x:0.0},{targetPosition.y:0.0})");
+                    return true;
+                }
                 var cloneCur = h.Machine.transform.position;
                 targetPosition.z = cloneCur.z;
                 h.Machine.OnTeleport(targetPosition, false);

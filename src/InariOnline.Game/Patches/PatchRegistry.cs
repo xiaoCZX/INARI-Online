@@ -57,6 +57,11 @@ namespace InariOnline.Game.Patches
             new Descriptor { Name = "EnemyWeakPoint.ResetWeakPoint (mark reset)", PatchType = typeof(Patch_EnemyWeakPoint_Reset), Required = true },
             new Descriptor { Name = "DamageReactionModule.TriggerWeakPointExplosion (detonation eligibility)", PatchType = typeof(Patch_DamageReaction_TriggerWeakPointExplosion), Required = true },
             new Descriptor { Name = "TimelineModulePlayer.Play (all-player cutscene sync, optional)", PatchType = typeof(Patch_TimelineModulePlayer_Play), Required = false },
+            new Descriptor { Name = "PlayerInputController attack mouse hijack (optional)", PatchType = typeof(Patch_PlayerInputController_AttackMouseHijack), Required = false },
+            new Descriptor { Name = "PlayerInputController throw mouse hijack (optional)", PatchType = typeof(Patch_PlayerInputController_ThrowMouseHijack), Required = false },
+            new Descriptor { Name = "InputManager mouse event hijack (optional)", PatchType = typeof(Patch_InputManager_PublishInputEventMouseHijack), Required = false },
+            new Descriptor { Name = "CustomUIInputModule mouse buttons hijack (optional)", PatchType = typeof(Patch_CustomUIInputModule_MouseButtonsHijack), Required = false },
+            new Descriptor { Name = "CustomUIInputModule scroll hijack (optional)", PatchType = typeof(Patch_CustomUIInputModule_ScrollHijack), Required = false },
         };
 
         public static PatchReport ApplyAll(Harmony harmony)

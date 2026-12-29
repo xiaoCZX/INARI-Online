@@ -1,0 +1,102 @@
+using System.Collections.Generic;
+using System.Linq;
+using InariOnline.Core.Net;
+using InariOnline.Core.Protocol;
+using Xunit;
+
+namespace InariOnline.Tests
+{
+    public class AvatarStateTests
+    {
+        [Fact]
+        public void AvatarState_Codec_RoundTrip_And_Truncation_Fails()
+        {
+            var msg = new AvatarStateMsg
+            {
+                PlayerId = 2, Seq = 1234, Flags = 1, SceneHash = 0xDEADBEEF,
+                PosX = 123.5f, PosY = -45.25f, VelX = 3.5f, VelY = -1.25f,
+                Facing = 0, State = 9, ClimbMode = 6, Hp = 87, Stamina = 42, ActionSeq = 77
+            };
+            var bytes = msg.Encode();
+            Assert.Equal((byte)MsgId.AvatarState, bytes[0]);
+            Assert.Equal(AvatarStateMsg.EncodedBytes, bytes.Length);
+            Assert.True(AvatarStateMsg.TryDecode(new PacketReader(bytes, 1, bytes.Length - 1), out var d));
+            Assert.Equal(2, d.PlayerId);
+            Assert.Equal(1234, d.Seq);
+            Assert.Equal((byte)1, d.Flags);
+            Assert.Equal(0xDEADBEEFu, d.SceneHash);
+            Assert.Equal(123.5f, d.PosX);
+            Assert.Equal(-45.25f, d.PosY);
+            Assert.Equal(3.5f, d.VelX);
+            Assert.Equal(-1.25f, d.VelY);
+            Assert.Equal((byte)0, d.Facing);
+            Assert.Equal((byte)9, d.State);
+            Assert.Equal((byte)6, d.ClimbMode);
+            Assert.Equal((byte)87, d.Hp);
+            Assert.Equal((byte)42, d.Stamina);
+            Assert.Equal((ushort)77, d.ActionSeq);
+
+            for (int cut = 0; cut < bytes.Length - 1; cut++)
+            {
+                var slice = bytes.Take(cut + 1).ToArray();
+                Assert.False(AvatarStateMsg.TryDecode(new PacketReader(slice, 1, slice.Length - 1), out _), $"truncated {cut} must fail");
+            }
+        }
+
+        [Fact]
+        public void Snapshot_Codec_RoundTrip_Preserves_SceneHash_And_ClimbMode()
+        {
+            var snap = new Snapshot
+            {
+                Tick = 10, Seq = 3, SceneHash = 0x1234ABCD,
+                Players = new[]
+                {
+                    new PlayerSnapshot { PlayerId = 0, PosX = 5f, PosY = 6f, Facing = 1, State = 9, ClimbMode = 6, Hp = 100, Stamina = 90 }
+                }
+            };
+            var bytes = snap.Encode();
+            Assert.True(Snapshot.TryDecode(new PacketReader(bytes, 1, bytes.Length - 1), out var d));
+            Assert.Equal(0x1234ABCDu, d.SceneHash);
+            Assert.Single(d.Players);
+            Assert.Equal((byte)6, d.Players[0].ClimbMode);
+            Assert.Equal((byte)9, d.Players[0].State);
+        }
+
+        [Fact]
+        public void Client_AvatarState_Is_Sent_Only_In_Game_And_Host_Overrides_Spoofed_PlayerId()
+        {
+            using var h = new SessionHarness(maxPlayers: 2);
+            var got = new List<(byte Peer, AvatarStateMsg Msg)>();
+            h.Host.AvatarStateReceived += (peer, msg) => got.Add((peer, msg));
+            var c = h.AddClient(1);
+            Assert.Equal(SessionState.Lobby, c.Session.State);
+
+            // 尚未 InGame：SendAvatarState 被会话层忽略
+            c.Session.SendAvatarState(new AvatarStateMsg { PlayerId = 1, Seq = 1, Flags = 1, SceneHash = 7, PosX = 3f }.Encode());
+            h.Network.DeliverAll();
+            Assert.Empty(got);
+            Assert.Equal(0, c.Session.AvatarStatesSent);
+
+            c.Session.SetReady(true);
+            h.Network.DeliverAll();
+            Assert.True(h.Host.BeginLoad("SceneX"));
+            h.Network.DeliverAll();
+            Assert.Equal(SessionState.InGame, c.Session.State);
+
+            // 伪造 PlayerId=3，房主按隧道分配的 P1 覆盖
+            c.Session.SendAvatarState(new AvatarStateMsg
+            {
+                PlayerId = 3, Seq = 10, Flags = 1, SceneHash = 0xAABBCCDD,
+                PosX = 7.5f, PosY = -2.25f, VelX = 1f, VelY = 2f, Facing = 1, State = 9, ClimbMode = 5
+            }.Encode());
+            h.Network.DeliverAll();
+            Assert.Single(got);
+            Assert.Equal((byte)1, got[0].Peer);
+            Assert.Equal((byte)1, got[0].Msg.PlayerId);
+            Assert.Equal(0xAABBCCDDu, got[0].Msg.SceneHash);
+            Assert.Equal(7.5f, got[0].Msg.PosX);
+            Assert.Equal((byte)5, got[0].Msg.ClimbMode);
+            Assert.Equal(1, c.Session.AvatarStatesSent);
+        }
+    }
+}

@@ -132,6 +132,8 @@ namespace InariOnline.Mod
         private static string _guestAutoLeaveStatus = "房主已退出，已离开房间";
         private static bool _guestPresenceInGame;
         private static bool _guestRejoinPending; // 客人断线重连中：重连成功后按“回到会话”处理（不重复剧情/场景同步）
+        private static float _nextAvatarSendAt;
+        private static ushort _avatarSeq;
         private static int _clientConnectAttempts;
         private const int MaxClientConnectAttempts = 6;
         private static float _clientRetryAt;
@@ -870,6 +872,7 @@ namespace InariOnline.Mod
             }
 
             SteamGateway.Pump();
+            CoopRemotePlayerView.Tick(); // 客人端房主镜像位置插值（每帧平滑）
 
             float now = Time.unscaledTime;
             if (now >= _nextRelayPoll)
@@ -958,6 +961,17 @@ namespace InariOnline.Mod
                         try { _clientSession.SendControl(new PlayerPresenceMsg { InGame = inGameMode }.Encode()); } catch (Exception) { }
                         InariOnlinePlugin.Log.LogInfo($"[Presence] 客人上报：{(inGameMode ? "已进入游戏" : "已退出存档回到标题")}");
                     }
+                }
+                // 客人自身角色的权威姿态/动画状态上报（30Hz）：房主端据此驱动客人显示代理（位置平滑插值 + 状态动画）
+                if (_clientSession != null && _clientSession.State == SessionState.InGame && _clientGame != null && Time.unscaledTime >= _nextAvatarSendAt)
+                {
+                    _nextAvatarSendAt = Time.unscaledTime + 1f / 30f;
+                    try
+                    {
+                        var avatar = _clientGame.BuildAvatarState(unchecked(++_avatarSeq));
+                        if (avatar != null) _clientSession.SendAvatarState(avatar.Encode());
+                    }
+                    catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[Avatar] 上报姿态异常：" + ex.Message); }
                 }
                 if (PendingInvite != null && Time.unscaledTime > PendingInviteDeadline) { PendingInvite = null; PendingInviteDeadline = 0f; }
                 if (_guestAutoLeaveAt > 0f && Time.unscaledTime >= _guestAutoLeaveAt)
@@ -1264,6 +1278,11 @@ namespace InariOnline.Mod
                 InariOnlinePlugin.Log.LogInfo($"[Presence] 客人 P{pid} {(inGame ? "进入游戏" : "退出存档回到标题")}");
                 try { _hostGame?.SetPlayerPresent(pid, inGame); } catch (Exception) { }
             };
+            _hostSession.AvatarStateReceived += (pid, msg) =>
+            {
+                try { PlayerCloneService.ApplyAvatarState(pid, msg); }
+                catch (Exception ex) { InariOnlinePlugin.Log.LogWarning($"[Avatar] 应用客人 P{pid} 姿态异常：{ex.Message}"); }
+            };
             CutsceneSync.LocalCutscenePlayed = OnLocalCutscenePlayed;
             ResetGatherState();
             ResetChatState();
@@ -1334,6 +1353,8 @@ namespace InariOnline.Mod
         {
             bool rejoin = isRetry && _guestRejoinPending;
             if (!isRetry) _guestRejoinPending = false;
+            _avatarSeq = 0;
+            _nextAvatarSendAt = 0f;
             DisposeClientTunnel();
             if (!isRetry) { _clientConnectAttempts = 0; _clientRetryAt = 0f; _clientRetryScheduled = false; _hostLostChecks = 0; }
             _clientConnectAttempts++;

@@ -1,0 +1,152 @@
+using System;
+using System.Text;
+using DHUtil.Player.Animation;
+using InariOnline.Core.Net;
+using InariOnline.Core.Protocol;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+namespace InariOnline.Game.Coop
+{
+    /// <summary>角色姿态/场景哈希采集工具：房主快照、客人 AvatarState 上报、双端镜像/代理共用同一套编码。</summary>
+    public static class AvatarStateUtil
+    {
+        public const byte FlagVisible = 1;
+
+        public static string GetCurrentSceneName(GameManager gm)
+        {
+            try
+            {
+                if (gm != null && gm.DataManager != null && gm.DataManager.OutGameData != null)
+                {
+                    string s = gm.DataManager.OutGameData.CurrentSceneName;
+                    if (!string.IsNullOrEmpty(s)) return s;
+                }
+                var active = SceneManager.GetActiveScene();
+                if (active.IsValid()) return active.name ?? string.Empty;
+            }
+            catch (Exception) { }
+            return string.Empty;
+        }
+
+        public static uint HashScene(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return 0u;
+            var bytes = Encoding.UTF8.GetBytes(name);
+            return Crc32.Compute(bytes, 0, bytes.Length);
+        }
+
+        /// <summary>本地当前关卡场景哈希；不在游戏关卡（标题/加载中）返回 0。</summary>
+        public static uint GetLocalSceneHash(GameManager gm)
+        {
+            if (gm == null) return 0u;
+            try { if (gm.PlayMode != PlayMode.GameMode) return 0u; } catch (Exception) { return 0u; }
+            return HashScene(GetCurrentSceneName(gm));
+        }
+
+        /// <summary>复刻 PlayerClimbState 的动画子状态判定（与 PlayerSnapshot.ClimbMode 编码一致）。</summary>
+        public static byte ComputeClimbMode(PlayerStateMachine machine)
+        {
+            try
+            {
+                var col = machine != null ? machine.Collision2D : null;
+                if (col == null) return 4;
+                if (col.IsClimbTransitionPending)
+                    return col.PendingClimbTransition == PlayerCollision2D.ClimbTransitionKind.CeilToWall ? (byte)8 : (byte)7;
+                var ci = col.CollisionInfo;
+                Vector3 v = machine.Velocity;
+                if (ci.climbingCeil)
+                {
+                    if ((!ci.right && v.x > 0.05f) || (!ci.left && v.x < -0.05f)) return 6; // CeilingMove
+                    return 5; // ClimbCeiling
+                }
+                if (!ci.above && v.y > 0.05f) return 1;  // ClimbUp
+                if (!ci.above && v.y < -0.05f) return 2; // ClimbDown
+                if ((ci.right && !ci.bottomRight) || (ci.left && !ci.bottomLeft)) return 3; // ClimbCorner
+                return 4; // ClimbIdle
+            }
+            catch (Exception) { return 4; }
+        }
+
+        /// <summary>采集角色姿态（位置/速度/朝向/状态/爬墙子状态）。</summary>
+        public static void CapturePose(PlayerStateMachine machine, out float posX, out float posY, out float velX, out float velY,
+            out byte facing, out byte state, out byte climbMode)
+        {
+            posX = 0f; posY = 0f; velX = 0f; velY = 0f; facing = 1; state = 0; climbMode = 0;
+            if (machine == null) return;
+            Vector3 pos = machine.transform.position;
+            posX = pos.x; posY = pos.y;
+            try { Vector3 v = machine.Velocity; velX = v.x; velY = v.y; } catch (Exception) { }
+            try { facing = (byte)(machine.GetFaceDirection() < 0 ? 0 : 1); } catch (Exception) { }
+            try { state = (byte)(int)machine.CurrentStateType; } catch (Exception) { }
+            try { if ((PlayerStateType)state == PlayerStateType.Climb) climbMode = ComputeClimbMode(machine); } catch (Exception) { }
+        }
+    }
+
+    /// <summary>按状态+爬墙子状态驱动只做显示的角色 CustomAnimator（客人端房主镜像、房主端客人代理共用）。</summary>
+    public static class PlayerAvatarAnimator
+    {
+        public static void Apply(CustomAnimator animator, int state, int climbMode, float velY, ref int lastState, ref int lastClimbMode)
+        {
+            if (animator == null) { lastState = state; return; }
+            try
+            {
+                if ((PlayerStateType)state == PlayerStateType.Climb)
+                {
+                    int mode = climbMode;
+                    if (mode <= 0) mode = velY > 0.15f ? 1 : velY < -0.15f ? 2 : 4;
+                    if (state == lastState && mode == lastClimbMode) return;
+                    lastState = state;
+                    lastClimbMode = mode;
+                    switch (mode)
+                    {
+                        case 1: animator.SetTrigger(AnimationParameter.ClimbUp); break;
+                        case 2: animator.SetTrigger(AnimationParameter.ClimbDown); break;
+                        case 3: animator.SetTrigger(AnimationParameter.ClimbCorner); break;
+                        case 5: animator.SetTrigger(AnimationParameter.ClimbCeiling); break;
+                        case 6: animator.SetTrigger(AnimationParameter.CeilingMove); break;
+                        case 7: animator.Play(AnimationParameter.WallToCeilChange); break;
+                        case 8: animator.Play(AnimationParameter.CeilToWallChange); break;
+                        case 4:
+                        default: animator.SetTrigger(AnimationParameter.ClimbIdle); break;
+                    }
+                    return;
+                }
+                lastClimbMode = -1;
+                if (state == lastState) return;
+                lastState = state;
+                switch ((PlayerStateType)state)
+                {
+                    case PlayerStateType.Idle: animator.SetTrigger(AnimationParameter.Idle); break;
+                    case PlayerStateType.RunReady: animator.SetTrigger(AnimationParameter.RunReady); break;
+                    case PlayerStateType.Run: animator.SetTrigger(AnimationParameter.Run); break;
+                    case PlayerStateType.RunBraking: animator.SetTrigger(AnimationParameter.RunBreak); break;
+                    case PlayerStateType.Jump: animator.SetTrigger(AnimationParameter.Jump); break;
+                    case PlayerStateType.AirJump: animator.SetTrigger(AnimationParameter.AirJump); break;
+                    case PlayerStateType.Falling: animator.SetTrigger(AnimationParameter.FallLoop); break;
+                    case PlayerStateType.Landing: animator.SetTrigger(AnimationParameter.Land); break;
+                    case PlayerStateType.Dash: animator.SetTrigger(AnimationParameter.Dash); break;
+                    case PlayerStateType.DashAttack: animator.SetTrigger(AnimationParameter.Dash); break;
+                    case PlayerStateType.Attack: animator.SetTrigger(AnimationParameter.NormalAttack); break;
+                    case PlayerStateType.JumpAttack: animator.SetTrigger(AnimationParameter.JumpAttack); break;
+                    case PlayerStateType.Throw: animator.SetTrigger(AnimationParameter.ThrowStand); break;
+                    case PlayerStateType.ShurikenDash: animator.SetTrigger(AnimationParameter.ShurikenDash); break;
+                    case PlayerStateType.LedgeClimb: animator.SetTrigger(AnimationParameter.LedgeClimb); break;
+                    case PlayerStateType.Sit: animator.SetTrigger(AnimationParameter.Sit); break;
+                    case PlayerStateType.Dead: animator.SetTrigger(AnimationParameter.Dead); break;
+                    case PlayerStateType.StaminaDrainAttack: animator.SetTrigger(AnimationParameter.StaminaDrainAttack); break;
+                    case PlayerStateType.Assassinate: animator.SetTrigger(AnimationParameter.Assassination); break;
+                    case PlayerStateType.Stealth: animator.SetTrigger(AnimationParameter.Idle); break;
+                    case PlayerStateType.Spawn: animator.SetTrigger(AnimationParameter.Idle); break;
+                }
+            }
+            catch (Exception) { }
+        }
+
+        public static void Reset(ref int lastState, ref int lastClimbMode)
+        {
+            lastState = -1;
+            lastClimbMode = -1;
+        }
+    }
+}

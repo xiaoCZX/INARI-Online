@@ -13,7 +13,8 @@ namespace InariOnline.Transport
         Events = 1,
         Snapshots = 2,
         Input = 3,
-        Baseline = 4
+        Baseline = 4,
+        Avatar = 5
     }
 
     public enum TransportDelivery : byte

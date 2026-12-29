@@ -57,6 +57,7 @@ namespace InariOnline.Core.Protocol
         CutsceneTrigger = 0x6A,
         ReturnToLobby = 0x6B,
         PlayerPresence = 0x6C,
+        AvatarState = 0x6D,
         RejoinRequest = 0x50,
         RejoinAccepted = 0x51,
         RejoinRejected = 0x52
@@ -68,7 +69,8 @@ namespace InariOnline.Core.Protocol
         Events = 1,
         Snapshots = 2,
         Input = 3,
-        Baseline = 4
+        Baseline = 4,
+        Avatar = 5
     }
 
     public enum PacketDelivery : byte
@@ -586,6 +588,69 @@ namespace InariOnline.Core.Protocol
         }
     }
 
+    /// <summary>
+    /// 客人 → 房主：客人自己角色的权威姿态/动画状态（30Hz，不可靠保序，Avatar 通道）。
+    /// 每个玩家本地完整模拟自己的角色（动作手感零延迟、苦无瞬移等本地技能完整生效），
+    /// 房主侧客人形象（代理克隆）与客人端房主镜像都按对方上报的权威姿态做平滑插值显示。
+    /// </summary>
+    public sealed class AvatarStateMsg
+    {
+        public byte PlayerId;
+        public ushort Seq;
+        public byte Flags;       // bit0 = 在游戏中且可见（存活/在场）；0 表示在标题/加载中
+        public uint SceneHash;   // 当前关卡场景名 CRC32；场景不同的双方互相隐藏对方模型
+        public float PosX;
+        public float PosY;
+        public float VelX;
+        public float VelY;
+        public byte Facing;      // 0 左 1 右
+        public byte State;       // PlayerStateType
+        public byte ClimbMode;   // 爬墙/天花板子状态（与 PlayerSnapshot.ClimbMode 相同编码）
+        public byte Hp;
+        public byte Stamina;
+        public ushort ActionSeq;
+
+        public const int EncodedBytes = 32;
+
+        public byte[] Encode()
+        {
+            var w = new PacketWriter(EncodedBytes);
+            w.WriteByte((byte)MsgId.AvatarState);
+            w.WriteByte(PlayerId);
+            w.WriteUShort(Seq);
+            w.WriteByte(Flags);
+            w.WriteUInt(SceneHash);
+            w.WriteFloat(PosX);
+            w.WriteFloat(PosY);
+            w.WriteFloat(VelX);
+            w.WriteFloat(VelY);
+            w.WriteByte(Facing);
+            w.WriteByte(State);
+            w.WriteByte(ClimbMode);
+            w.WriteByte(Hp);
+            w.WriteByte(Stamina);
+            w.WriteUShort(ActionSeq);
+            return w.ToArray();
+        }
+
+        public static bool TryDecode(PacketReader r, out AvatarStateMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadByte(out var pid) || !r.TryReadUShort(out var seq) || !r.TryReadByte(out var flags) ||
+                !r.TryReadUInt(out var sceneHash) || !r.TryReadFloat(out var px) || !r.TryReadFloat(out var py) ||
+                !r.TryReadFloat(out var vx) || !r.TryReadFloat(out var vy) || !r.TryReadByte(out var facing) ||
+                !r.TryReadByte(out var state) || !r.TryReadByte(out var climb) || !r.TryReadByte(out var hp) ||
+                !r.TryReadByte(out var stamina) || !r.TryReadUShort(out var actionSeq) || !r.IsAtEnd) return false;
+            msg = new AvatarStateMsg
+            {
+                PlayerId = pid, Seq = seq, Flags = flags, SceneHash = sceneHash,
+                PosX = px, PosY = py, VelX = vx, VelY = vy, Facing = facing, State = state,
+                ClimbMode = climb, Hp = hp, Stamina = stamina, ActionSeq = actionSeq
+            };
+            return true;
+        }
+    }
+
     // ------------------------------------------------------------------ 快照
 
     public struct PlayerSnapshot
@@ -626,6 +691,7 @@ namespace InariOnline.Core.Protocol
         public ushort BaselineTick;
         public ushort LastProcessedInputSeq; // 针对接收该快照的玩家
         public ulong HostTimeMs;
+        public uint SceneHash;    // 房主当前关卡场景名 CRC32（客人端据此判断是否与房主同场景，不同则隐藏房主镜像）
         public PlayerSnapshot[] Players = Array.Empty<PlayerSnapshot>();
         public EntitySnapshot[] Entities = Array.Empty<EntitySnapshot>();
 
@@ -646,6 +712,7 @@ namespace InariOnline.Core.Protocol
             w.WriteUShort(BaselineTick);
             w.WriteUShort(LastProcessedInputSeq);
             w.WriteULong(HostTimeMs);
+            w.WriteUInt(SceneHash);
             w.WriteByte((byte)players.Length);
             for (int i = 0; i < players.Length; i++)
             {
@@ -686,7 +753,7 @@ namespace InariOnline.Core.Protocol
         {
             snap = null;
             if (!r.TryReadUInt(out var tick) || !r.TryReadUShort(out var seq) || !r.TryReadUShort(out var baselineTick) ||
-                !r.TryReadUShort(out var ack) || !r.TryReadULong(out var time) || !r.TryReadByte(out var playerCount)) return false;
+                !r.TryReadUShort(out var ack) || !r.TryReadULong(out var time) || !r.TryReadUInt(out var sceneHash) || !r.TryReadByte(out var playerCount)) return false;
             if (playerCount > ProtocolConstants.MaxPlayersInSnapshot) return false;
             var players = new PlayerSnapshot[playerCount];
             for (int i = 0; i < playerCount; i++)
@@ -709,7 +776,7 @@ namespace InariOnline.Core.Protocol
                 entities[i] = e;
             }
             if (!r.IsAtEnd) return false;
-            snap = new Snapshot { Tick = tick, Seq = seq, BaselineTick = baselineTick, LastProcessedInputSeq = ack, HostTimeMs = time, Players = players, Entities = entities };
+            snap = new Snapshot { Tick = tick, Seq = seq, BaselineTick = baselineTick, LastProcessedInputSeq = ack, HostTimeMs = time, SceneHash = sceneHash, Players = players, Entities = entities };
             return true;
         }
     }

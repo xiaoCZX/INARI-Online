@@ -28,6 +28,12 @@ namespace InariOnline.Core.Net
         void OnSessionStarted(SessionRules rules);
     }
 
+    /// <summary>可选接口：房主游戏提供当前场景哈希，随快照下发给客人用于判断双方是否处于同一场景。</summary>
+    public interface IHostSceneHash
+    {
+        uint GetSceneHash();
+    }
+
     /// <summary>客人侧游戏接口。</summary>
     public interface IClientGame
     {

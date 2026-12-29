@@ -69,6 +69,7 @@ namespace InariOnline.Core.Net
         public long InvalidPackets { get; private set; }
         public long UnknownPackets { get; private set; }
         public long InputFramesSent { get; private set; }
+        public long AvatarStatesSent { get; private set; }
         public bool InGame => State == SessionState.InGame;
 
         public event Action<SessionState> StateChanged;
@@ -131,6 +132,14 @@ namespace InariOnline.Core.Net
         }
 
         /// <summary>向房主发送一条可靠有序的控制消息（召集响应/请求、前往 BOSS 战等）。</summary>
+        /// <summary>发送客人自身角色的权威姿态/动画状态（Avatar 通道，不可靠保序，约 30Hz）。</summary>
+        public void SendAvatarState(byte[] data)
+        {
+            if (data == null || State != SessionState.InGame) return;
+            _transport.Send(HostPeerId, PacketChannel.Avatar, PacketDelivery.UnreliableSequenced, data);
+            AvatarStatesSent++;
+        }
+
         public void SendControl(byte[] data)
         {
             if (data != null && State != SessionState.Closed) _transport.Send(HostPeerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, data);

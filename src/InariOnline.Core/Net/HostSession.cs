@@ -87,6 +87,7 @@ namespace InariOnline.Core.Net
         public event Action<byte, ChatSendMsg> ChatSendRequested;
         public event Action<byte, CutsceneTriggerMsg> CutsceneTriggerReceived;
         public event Action<byte, bool> PlayerPresenceReceived;
+        public event Action<byte, AvatarStateMsg> AvatarStateReceived;
 
         public HostSession(IPacketTransport transport, IHostGame game, HostOptions options)
         {
@@ -143,6 +144,9 @@ namespace InariOnline.Core.Net
                     break;
                 case PacketChannel.Input:
                     HandleInput(peerId, id, ref r);
+                    break;
+                case PacketChannel.Avatar:
+                    HandleAvatar(peerId, id, ref r);
                     break;
                 default:
                     UnknownPackets++;
@@ -225,6 +229,15 @@ namespace InariOnline.Core.Net
                     UnknownPackets++;
                     break;
             }
+        }
+
+        private void HandleAvatar(byte peerId, MsgId id, ref PacketReader r)
+        {
+            if (id != MsgId.AvatarState) { UnknownPackets++; return; }
+            if (!AvatarStateMsg.TryDecode(r, out var msg)) { InvalidPackets++; return; }
+            if (!_peers.TryGetValue(peerId, out var peer) || !peer.Joined) return;
+            if (msg.PlayerId != peerId) msg.PlayerId = peerId; // 身份以隧道分配为准，防止伪造
+            AvatarStateReceived?.Invoke(peerId, msg);
         }
 
         private void HandleInput(byte peerId, MsgId id, ref PacketReader r)
@@ -540,6 +553,7 @@ namespace InariOnline.Core.Net
                     BaselineTick = 0,
                     LastProcessedInputSeq = p.LastConsumedInputSeq,
                     HostTimeMs = NowMs(),
+                    SceneHash = (_game as IHostSceneHash) != null ? (_game as IHostSceneHash).GetSceneHash() : 0u,
                     Players = players.ToArray(),
                     Entities = entities.ToArray()
                 };

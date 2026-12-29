@@ -213,6 +213,23 @@
 - 协议版本升至 **v5**（快照新增 ClimbMode 字段），两端需同时更新。
 - 单测仍为 **97 通过 / 0 失败**（快照编解码测试覆盖新字段）。
 
+## 3.22 角色权威姿态复制（不再拉回客人）、滑鼠劫持与留言板穿透（2026-12-29，协议 v6）
+
+- **彻底移除客人的位置拉回**（上一版 3.21 的持续位置对齐设计被否决：延迟/苦无瞬移后会把客人硬拖回原地，体验极差）：
+  - 改为“每个玩家本地完整模拟自己的角色 + 权威姿态复制”：客人本地角色完全自主模拟（移动/爬墙/苦无瞬移/技能零延迟、不被任何网络位置拉回）；访客加入时仅对齐到房主位置一次。
+  - 客人以 30Hz 在独立 `Avatar` 通道（`PacketChannel.Avatar=5`，不可靠保序）向房主上报 `AvatarStateMsg`（PlayerId/Seq/Flags/SceneHash/位置/速度/朝向/PlayerStateType/ClimbMode/Hp/Stamina）；房主 `HostSession` 校验隧道身份后触发 `AvatarStateReceived`。
+  - 房主端客人形象改为**纯显示代理克隆**（`PlayerCloneService.SpawnProxy`，关闭玩法/输入/碰撞/物理/相机，只留 SpriteRenderer+CustomAnimator），按客人上报的权威姿态用 `RemoteAvatarSmoother` 插值（回看 60ms，位移突变 >2 单位直接吸附 = 苦无瞬移/传送立即同步）；动画由共用 `PlayerAvatarAnimator` 按 `State+ClimbMode` 驱动（爬墙/天花板子状态与客人本地完全一致）。不再用 `RemoteInputApplier` 驱动网络客人克隆（该管线保留给本地调试克隆实验）。
+  - 客人端房主镜像也用同一个 `RemoteAvatarSmoother`（回看 80ms，20Hz 快照平滑显示；>2 单位瞬移直接吸附），不再每快照 Lerp 0.72。
+  - 场景哈希（`AvatarStateUtil.GetLocalSceneHash`，关卡场景名 CRC32）：房主快照新增 `SceneHash`（`IHostSceneHash`），客人 `AvatarStateMsg` 携带 `SceneHash`；双方只在同一场景时显示对方模型/名牌，任一方切到别的场景时隐藏对方模型（避免幽灵模型），切回同场景后自动恢复并吸附到权威位置。
+  - 断线重连恢复：不再重复剧情/场景同步；房主在客人断线（Timeout/TransportClosed）时保留其最后权威位置，重连后代理按最后位置恢复。
+  - 首次加入同步目标从“房主端客人克隆位置”改为房主角色（P0）位置；之后客人本地角色只受本地输入控制。
+- **鼠标点击劫持 / 留言板穿透**：新增 `UiInputGate`（`InariOnline.Game.Input`）与 5 个可选 Harmony 补丁：
+  - 指针位于 F8 联机面板 / 设置页 / F9 诊断 / 左上“联机 F8”按钮 / 密码输入弹窗（全屏遮罩）上时：`PlayerInputController.HandleAttackPerformed`/`HandleThrowPerformed` 跳过（左/右键点击不会触发攻击/投掷），`InputManager.PublishInputEvent` 不广播 `MS_Attack/MS_Throw/Attack/Throw`，`CustomUIInputModule.ProcessMouseButtonEvents/ProcessScrollEvents` 跳过（不会点穿到游戏底层 UI）。
+  - 留言板（F8 显示历史，无边框/背景）不加入命中区域：鼠标点击/右键/滚轮完全穿透给游戏；T 输入状态下仍暂停角色输入。
+  - 所有命中判定实时用 `Mouse.current.position`（InputSystem 左下原点换算为 IMGUI 左上坐标）与当前 UI 窗口屏幕矩形，窗口拖动后也正确。
+- 协议版本升至 **v6**（新增 `AvatarState` 消息与通道、快照 `SceneHash`），两端必须同时更新。
+- 单测新增 `AvatarStateTests`（姿态消息编解码与截断、快照 SceneHash/ClimbMode、仅 InGame 发送、隧道身份覆盖伪造 PlayerId），共 **100 通过 / 0 失败**。
+
 ## 4. 尚未实现 / 下一步（按优先级）
 
 1. **E1/E2/E3：双人角色同场与输入接管（最大工作项）**

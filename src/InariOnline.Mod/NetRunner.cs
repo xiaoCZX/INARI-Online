@@ -6,6 +6,7 @@ using InariOnline.Core.Protocol;
 using InariOnline.Core.Rules;
 using InariOnline.Game;
 using InariOnline.Game.Coop;
+using InariOnline.Game.Input;
 using InariOnline.Steam;
 using UnityEngine;
 using UnityEngine.InputSystem;
@@ -74,6 +75,45 @@ namespace InariOnline.Mod
             OnlineRuntime.JoinPasswordPrompt = (lobbyId, message) =>
                 OpenPrompt(message + "\n请输入房间密码（Enter 确认，Esc 取消）", true,
                     pwd => OnlineRuntime.JoinFromUi(lobbyId, pwd));
+            UiInputGate.IsPointerOverPanel = IsPointerOverBlockingPanel;
+            UiInputGate.LeftClickHijacked = IsLeftClickHijacked;
+            UiInputGate.RightClickHijacked = IsRightClickHijacked;
+        }
+
+        // ------------------------------------------------------------------ 鼠标点击劫持（联机面板/设置/弹窗/左上按钮劫持；留言板穿透）
+
+        private static readonly Rect LauncherRect = new Rect(18f, 16f, 188f, 54f);
+
+        /// <summary>
+        /// 指针是否位于需要劫持鼠标点击的联机 UI 上：
+        /// - 联机面板（F8=1）、设置页（F8=3）、诊断面板（F9）、左上“联机 F8”按钮、任意输入弹窗：劫持，避免点击穿透触发游戏攻击/投掷/底层 UI；
+        /// - 留言板（F8=2，无边框/背景）：不劫持，鼠标点击直接穿透给游戏。
+        /// </summary>
+        private bool IsPointerOverBlockingPanel()
+        {
+            var mouse = Mouse.current;
+            if (mouse == null) return false;
+            Vector2 mp = mouse.position.ReadValue();
+            var p = new Vector2(mp.x, Screen.height - mp.y); // Input System 原点在左下，IMGUI 在左上
+            if (LauncherRect.Contains(p)) return true;
+            if (_promptActive) return true;
+            if (_showOverlay && _diagRect.Contains(p)) return true;
+            if (_f8Mode == 2) return false; // 留言板穿透
+            if (_f8Mode == 1 && _lobbyRect.Contains(p)) return true;
+            if (_f8Mode == 3 && _settingsRect.Contains(p)) return true;
+            return false;
+        }
+
+        private bool IsLeftClickHijacked()
+        {
+            var mouse = Mouse.current;
+            return mouse != null && mouse.leftButton.wasPressedThisFrame && IsPointerOverBlockingPanel();
+        }
+
+        private bool IsRightClickHijacked()
+        {
+            var mouse = Mouse.current;
+            return mouse != null && mouse.rightButton.wasPressedThisFrame && IsPointerOverBlockingPanel();
         }
 
         private void Update()
@@ -178,6 +218,9 @@ namespace InariOnline.Mod
 
         private void OnDisable()
         {
+            UiInputGate.IsPointerOverPanel = null;
+            UiInputGate.LeftClickHijacked = null;
+            UiInputGate.RightClickHijacked = null;
             _promptActive = false;
             _promptOnSubmit = null;
             if (Keyboard.current != null) Keyboard.current.onTextInput -= OnPromptTextInput;
