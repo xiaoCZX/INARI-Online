@@ -126,6 +126,7 @@ namespace InariOnline.Mod
         private static readonly Dictionary<byte, byte> _lastGatherStateSent = new Dictionary<byte, byte>();
         private static readonly Dictionary<byte, CatchUpStateMsg> _lastCatchUpStateSent = new Dictionary<byte, CatchUpStateMsg>();
         private static float _guestLobbyExitRetryAt;
+        private static float _nextLobbyMetaMaintain;
         private static readonly Dictionary<byte, bool> _guestBossFight = new Dictionary<byte, bool>(); // 客人本机上报的“在 BOSS 战中”状态
         private static readonly Dictionary<byte, string> _guestSceneNames = new Dictionary<byte, string>(); // 客人本机上报的当前关卡场景名
 
@@ -1559,6 +1560,11 @@ namespace InariOnline.Mod
             {
                 _hostAdapter?.Poll();
                 _hostSession?.Tick(Time.deltaTime);
+                if (Time.unscaledTime >= _nextLobbyMetaMaintain)
+                {
+                    _nextLobbyMetaMaintain = Time.unscaledTime + 1f;
+                    try { Lobby?.MaintainHostMetadata(); } catch (Exception) { }
+                }
                 RegisterHostPlayerIfNeeded();
                 HostPollGather();
                 HostPollCatchUp(Time.unscaledTime);
@@ -1778,6 +1784,12 @@ namespace InariOnline.Mod
                 {
                     StartHostTunnel();
                     Status = HostListening ? $"大厅已就绪（2 人合作）：{id}" : $"大厅已创建（{id}），但 P2P 监听失败";
+                try
+                {
+                    var lb = new CSteamID(id);
+                    InariOnlinePlugin.Log.LogInfo($"[Lobby] 房主大厅元数据：proto={SteamMatchmaking.GetLobbyData(lb, SteamLobbyService.KeyProto)} mod={SteamMatchmaking.GetLobbyData(lb, SteamLobbyService.KeyMod)} game={SteamMatchmaking.GetLobbyData(lb, SteamLobbyService.KeyGame)} mode={SteamMatchmaking.GetLobbyData(lb, SteamLobbyService.KeyMode)} join={SteamMatchmaking.GetLobbyData(lb, SteamLobbyService.KeyJoin)} vis={SteamMatchmaking.GetLobbyData(lb, SteamLobbyService.KeyVis)} host={SteamMatchmaking.GetLobbyData(lb, SteamLobbyService.KeyHost)} nonce={SteamMatchmaking.GetLobbyData(lb, SteamLobbyService.KeyNonce)} max={SteamMatchmaking.GetLobbyData(lb, SteamLobbyService.KeyMax)} pw={(string.IsNullOrEmpty(SteamMatchmaking.GetLobbyData(lb, SteamLobbyService.KeyPw)) ? "无" : "有")}");
+                }
+                catch (Exception) { }
                 }
                 catch (Exception ex)
                 {

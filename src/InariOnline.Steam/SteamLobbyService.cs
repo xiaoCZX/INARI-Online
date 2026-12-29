@@ -78,7 +78,10 @@ namespace InariOnline.Steam
         private TaskCompletionSource<List<LobbySummary>> _pendingSearch;
         private string _pendingRoomPassword = string.Empty;
         private bool _pendingPublicLobby;
+        private bool _isPublicLobby;
         private string _pendingJoinPassword = string.Empty;
+        private readonly HashSet<string> _loggedIncompat = new HashSet<string>();
+        private string _lastMetaRepairLog = string.Empty;
 
         public LobbyRole Role { get; private set; } = LobbyRole.None;
         public ulong CurrentLobbyId { get; private set; }
@@ -189,7 +192,8 @@ namespace InariOnline.Steam
             ok &= SteamMatchmaking.SetLobbyData(lobby, KeyMax, MaxPlayers.ToString(CultureInfo.InvariantCulture));
             ok &= SteamMatchmaking.SetLobbyData(lobby, KeyHost, HostSteamId.ToString(CultureInfo.InvariantCulture));
             ok &= SteamMatchmaking.SetLobbyData(lobby, KeyNonce, SessionNonce.ToString("x16", CultureInfo.InvariantCulture));
-            ok &= SteamMatchmaking.SetLobbyData(lobby, KeyVis, _pendingPublicLobby ? "public" : "private");
+            _isPublicLobby = _pendingPublicLobby;
+            ok &= SteamMatchmaking.SetLobbyData(lobby, KeyVis, _isPublicLobby ? "public" : "private");
             if (!string.IsNullOrEmpty(_pendingRoomPassword))
             {
                 PasswordProof = InariOnline.Core.Protocol.RoomPassword.ComputeProof(_pendingRoomPassword, SessionNonce);
@@ -304,24 +308,80 @@ namespace InariOnline.Steam
             {
                 summary.Compatible = false;
                 summary.Incompatibility = "房主已离开（僵尸大厅）";
+                LogIncompatible(summary, protoStr, mode, tag, owner, host, "房主已离开（owner≠io_host）");
                 return summary; // 在 UI 层过滤
             }
             if (!int.TryParse(protoStr, out var proto) || proto != GameBuildCatalog.ProtocolVersion)
             {
                 summary.Compatible = false;
                 summary.Incompatibility = $"协议版本不一致（{protoStr}）";
+                LogIncompatible(summary, protoStr, mode, tag, owner, host, summary.Incompatibility);
             }
             else if (!string.Equals(mode, "coop", StringComparison.Ordinal))
             {
                 summary.Compatible = false;
                 summary.Incompatibility = $"不支持的模式（{mode}）";
+                LogIncompatible(summary, protoStr, mode, tag, owner, host, summary.Incompatibility);
             }
             else if (!string.Equals(tag, _gameTag, StringComparison.OrdinalIgnoreCase))
             {
                 summary.Compatible = false;
                 summary.Incompatibility = $"游戏版本不一致（{tag} ≠ {_gameTag}）";
+                LogIncompatible(summary, protoStr, mode, tag, owner, host, summary.Incompatibility);
             }
             return summary;
+        }
+
+        private void LogIncompatible(LobbySummary s, string protoStr, string mode, string tag, ulong owner, ulong host, string reason)
+        {
+            string key = $"{s.LobbyId}|{reason}";
+            if (!_loggedIncompat.Add(key)) return;
+            SteamGateway.Log($"[Lobby] 发现不兼容公开大厅 lobby={s.LobbyId} 名称={s.HostName} 人数={s.Members}/{s.MaxPlayers} 状态={s.State} 可见={s.IsPublic} " +
+                             $"proto={protoStr}(本地 {GameBuildCatalog.ProtocolVersion}) mode={mode} tag={tag}(本地 {_gameTag}) owner={owner} io_host={host} 原因：{reason}");
+        }
+
+        /// <summary>
+        /// 房主端大厅元数据自检与修复：Steam 的 SetLobbyData 在创建瞬间连续写入多个键时可能有个别写入失败/未生效，
+        /// 定期对比大厅数据与期望值，缺失/不一致的键重新写入（避免客人搜到房间却显示“版本不同/不可加入”）。
+        /// </summary>
+        public void MaintainHostMetadata()
+        {
+            if (Role != LobbyRole.Host || CurrentLobbyId == 0) return;
+            try
+            {
+                var lobby = new CSteamID(CurrentLobbyId);
+                string pwHex = PasswordProof != null && PasswordProof.Length > 0 ? InariOnline.Core.Protocol.RoomPassword.ToHex(PasswordProof) : string.Empty;
+                var expected = new[]
+                {
+                    KeyProto, GameBuildCatalog.ProtocolVersion.ToString(CultureInfo.InvariantCulture),
+                    KeyMod, GameBuildCatalog.ModVersion,
+                    KeyGame, _gameTag ?? string.Empty,
+                    KeyMode, "coop",
+                    KeyHost, HostSteamId.ToString(CultureInfo.InvariantCulture),
+                    KeyNonce, SessionNonce.ToString("x16", CultureInfo.InvariantCulture),
+                    KeyMax, MaxPlayers.ToString(CultureInfo.InvariantCulture),
+                    KeyVis, _isPublicLobby ? "public" : "private",
+                    KeyPw, pwHex
+                };
+                int repaired = 0;
+                for (int i = 0; i + 1 < expected.Length; i += 2)
+                {
+                    string key = expected[i];
+                    string want = expected[i + 1];
+                    string cur = SteamMatchmaking.GetLobbyData(lobby, key) ?? string.Empty;
+                    if (string.Equals(cur, want, StringComparison.Ordinal)) continue;
+                    bool ok = SteamMatchmaking.SetLobbyData(lobby, key, want);
+                    repaired++;
+                    string log = $"[Lobby] 修复大厅元数据 {key}：'{cur}' -> '{want}' ok={ok}";
+                    if (_lastMetaRepairLog != log)
+                    {
+                        _lastMetaRepairLog = log;
+                        SteamGateway.Log(log);
+                    }
+                }
+                if (repaired == 0) _lastMetaRepairLog = string.Empty;
+            }
+            catch (Exception ex) { SteamGateway.LogThrottled("meta-repair", "[Lobby] MaintainHostMetadata 异常：" + ex.Message); }
         }
 
         // ------------------------------------------------------------------ 客人：加入
@@ -484,6 +544,7 @@ namespace InariOnline.Steam
             try
             {
                 bool ok = SteamMatchmaking.SetLobbyType(new CSteamID(CurrentLobbyId), publicLobby ? ELobbyType.k_ELobbyTypePublic : ELobbyType.k_ELobbyTypeFriendsOnly);
+                _isPublicLobby = publicLobby;
                 ok &= SteamMatchmaking.SetLobbyData(new CSteamID(CurrentLobbyId), KeyVis, publicLobby ? "public" : "private");
                 SteamGateway.Log($"[Lobby] 房间可见性设为 {(publicLobby ? "公开" : "私密")} ok={ok}");
                 return ok;
@@ -537,6 +598,7 @@ namespace InariOnline.Steam
             IsJoinable = false;
             LobbyState = "lobby";
             PasswordProof = System.Array.Empty<byte>();
+            _isPublicLobby = false;
             _pendingRoomPassword = string.Empty;
             _pendingJoinPassword = string.Empty;
         }

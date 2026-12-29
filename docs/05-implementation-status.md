@@ -563,3 +563,13 @@ Start-Process "D:\project\INARI-Online\.tools\game-run\Inari.exe" -WorkingDirect
 - 客人端防护：`ApplyStoryDataToLocalSave` 只写入有效关卡场景名（`PersistableGameScene`/空 一律写空）；`AutoEnterGame` 目标场景为空或持久场景时回退到 `GameSettingManager.FirstGameScene`（反射读取），`TrySyncScene`/`ApplyBaseline` 拒绝非法场景名，避免再次加载持久场景卡死。
 - `CutsceneSync.PlayRemote` 增加 `TimelineModulePlayer.IsPlaybackActive` 检查：目标剧情正在本地播放时跳过重复触发，防止客人端触发同一开篇剧情时房主正播放中的 CG 被重入打断。
 - 单测 115 通过 / 0 失败。
+
+## 3.47 公开大厅“版本不同”导致无法加入：大厅元数据自检修复 + 不兼容原因明细（2026-12-29，协议仍 v14）
+
+- 现象（截图/`LogOutput (14).log`）：同协议 v14、同构建指纹的房主公开房间出现在客人“可加入的房间”列表里，但被标记为“版本不同”且“加入”按钮禁用（实际 `ReadSummary` 的任何不兼容原因——协议/模式/游戏指纹/僵尸大厅——UI 都统一显示成“版本不同”）。
+- 修复/增强：
+  - `SteamLobbyService.MaintainHostMetadata()`：房主端每秒自检大厅数据（`io_proto/io_mod/io_game/io_mode/io_host/io_nonce/io_max/io_vis/io_pw`），发现与期望不一致立即重写并输出 `[Lobby] 修复大厅元数据 key：旧值 -> 新值 ok=...`；避免创建大厅瞬间连续写入多个 `SetLobbyData` 键时个别键失败/未生效导致客人看到房间却判定为版本不符。
+  - 房主创建大厅/进入监听后日志打印完整大厅元数据快照（proto/mod/game/mode/join/vis/host/nonce/max/pw），便于对照两端。
+  - 客人大厅列表 `ReadSummary` 对不兼容大厅只记录一次明细日志：`[Lobby] 发现不兼容公开大厅 lobby=… proto=…(本地 14) mode=… tag=…(本地 …) owner=… io_host=… 原因：…`。
+  - 房间列表 UI 按原因显示标签：`协议不同 / 模式不同 / 版本不同 / 房主已离开 / 不可加入`，不再全部显示“版本不同”。
+- 单测 115 通过 / 0 失败。

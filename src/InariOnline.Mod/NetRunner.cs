@@ -1085,7 +1085,17 @@ namespace InariOnline.Mod
                     GUI.Box(new Rect(0f, y, W, BtnH + 2f), GUIContent.none, t.Box);
                     string stateText = s.State == "playing" ? "游戏中" : "等待中";
                     string lockText = s.HasPassword ? Gold("加密") : Muted("无密码");
-                    string compat = s.Compatible ? Success("可加入") : Danger("版本不同");
+                    string reasonShort = "不可加入";
+                    if (!s.Compatible)
+                    {
+                        string inc = s.Incompatibility ?? string.Empty;
+                        if (inc.Contains("协议")) reasonShort = "协议不同";
+                        else if (inc.Contains("模式")) reasonShort = "模式不同";
+                        else if (inc.Contains("游戏版本")) reasonShort = "版本不同";
+                        else if (inc.Contains("房主")) reasonShort = "房主已离开";
+                        else if (!string.IsNullOrEmpty(inc)) reasonShort = inc;
+                    }
+                    string compat = s.Compatible ? Success("可加入") : Danger(reasonShort);
                     t.Text.DrawSingle(12f * U, y + 12f * U, $"{s.HostName} · {s.Members}/{s.MaxPlayers} 人 · {stateText} · {lockText} · {compat}", PanelScale, PixelTheme.ColText, W - 140f * U);
                     if (Button(new Rect(W - 116f * U, y + 6f * U, 108f * U, BtnH - 10f * U), "加入", s.Compatible && !OnlineRuntime.Busy))
                     {
