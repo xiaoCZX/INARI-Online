@@ -55,7 +55,7 @@ namespace InariOnline.Transport
     public sealed class LiteNetTransport : INetEventListener, ITransport
     {
         public const int Mtu = 1024;
-        public const byte ChannelCount = 5;
+        public const byte ChannelCount = 6; // Control/Events/Snapshots/Input/Baseline/Avatar
 
         private NetManager _net;
         private IPeerTokenSource _tokens;

@@ -230,6 +230,14 @@
 - 协议版本升至 **v6**（新增 `AvatarState` 消息与通道、快照 `SceneHash`），两端必须同时更新。
 - 单测新增 `AvatarStateTests`（姿态消息编解码与截断、快照 SceneHash/ClimbMode、仅 InGame 发送、隧道身份覆盖伪造 PlayerId），共 **100 通过 / 0 失败**。
 
+## 3.23 修复 Avatar 通道发送越界（LogOutput (10)）
+
+- 现象：客人日志每 33ms 刷 `[Avatar] 上报姿态异常：Specified argument was out of the range of valid values. Parameter name: channel`，房主收不到任何客人姿态（位置/动画复制实际未生效）。
+- 根因：新增 `TransportChannel.Avatar = 5`，但 `LiteNetTransport.ChannelCount` 仍为 5，`Send` 校验 `(byte)channel >= ChannelCount` 直接抛 `ArgumentOutOfRangeException(nameof(channel))`；接收端过滤同样会丢弃通道 5。
+- 修复：`ChannelCount = 6`（Control/Events/Snapshots/Input/Baseline/Avatar），NetManager 的 `ChannelsCount` 随之为 6，接收过滤放行通道 5。
+- 回归测试：`PumpTunnelTests.Packets_Flow_BothWays_OnCorrectChannels_AndChunkedReliablePayload` 增加在 `TransportChannel.Avatar` 上发送并校验房主收到的包内容；共 **100 通过 / 0 失败**。
+- 协议版本保持 **v6**（仅修复传输层通道数，协议格式未变；两端仍须同时使用新包）。
+
 ## 4. 尚未实现 / 下一步（按优先级）
 
 1. **E1/E2/E3：双人角色同场与输入接管（最大工作项）**

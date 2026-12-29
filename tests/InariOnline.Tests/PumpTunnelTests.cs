@@ -265,10 +265,14 @@ namespace InariOnline.Tests
             // P1 → 房主：8 KB 大消息走可靠有序（LNL 自动分片，经隧道逐数据报传送）
             var big = Bytes(8192, 11);
             n1.Transport.Send(n1.Peer, TransportChannel.Baseline, TransportDelivery.ReliableUnordered, big, 0, big.Length);
+            // P1 → 房主：客人权威姿态通道（Avatar=5，不可靠保序）
+            var avatar = Bytes(32, 13);
+            n1.Transport.Send(n1.Peer, TransportChannel.Avatar, TransportDelivery.UnreliableSequenced, avatar, 0, avatar.Length);
 
             Assert.True(h.WaitUntil(() =>
                 h.HostReceivedFrom.Any(x => x.Player.Value == 1 && x.Channel == TransportChannel.Input) &&
                 h.HostReceivedFrom.Any(x => x.Player.Value == 2 && x.Channel == TransportChannel.Events) &&
+                h.HostReceivedFrom.Any(x => x.Player.Value == 1 && x.Channel == TransportChannel.Avatar) &&
                 h.HostReceivedFrom.Any(x => x.Player.Value == 1 && x.Channel == TransportChannel.Baseline && x.Data.Length == 8192), 8000, "all packets"), "host did not receive all packets: " + string.Join(", ", h.HostReceivedFrom.Select(x => $"P{x.Player.Value}/{x.Channel}/{x.Data.Length}")) + " | all=" + string.Join(", ", h.HostReceived.Select(x => $"{x.Channel}/{x.Data.Length}")));
             var fromP1Input = h.HostReceivedFrom.Single(x => x.Player.Value == 1 && x.Channel == TransportChannel.Input);
             Assert.Equal(input, fromP1Input.Data);
@@ -277,6 +281,7 @@ namespace InariOnline.Tests
             var fromP1Big = h.HostReceivedFrom.Single(x => x.Player.Value == 1 && x.Channel == TransportChannel.Baseline);
             Assert.Equal(8192, fromP1Big.Data.Length);
             Assert.Equal(big, fromP1Big.Data);
+            Assert.Equal(avatar, h.HostReceivedFrom.Single(x => x.Player.Value == 1 && x.Channel == TransportChannel.Avatar).Data);
 
             // 房主 → P2：快照（Sequenced）与给 P1 的另一个包互不串线
             var snap = Bytes(300, 21);
