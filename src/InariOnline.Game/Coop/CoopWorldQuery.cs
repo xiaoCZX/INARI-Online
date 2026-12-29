@@ -114,6 +114,30 @@ namespace InariOnline.Game.Coop
             }
         }
 
+        private static float _nextCutsceneScan;
+        private static bool _cutsceneScanActive;
+
+        /// <summary>本地当前是否有 TimelineModulePlayer 正在播放过场（用于过场期间隐藏远端玩家镜像/代理，避免多余错位模型）。</summary>
+        public static bool IsLocalCutsceneActive()
+        {
+            try
+            {
+                float now = Time.unscaledTime;
+                if (now < _nextCutsceneScan) return _cutsceneScanActive;
+                _nextCutsceneScan = now + 0.15f;
+                var all = UnityEngine.Resources.FindObjectsOfTypeAll<TimelineModulePlayer>();
+                bool active = false;
+                for (int i = 0; i < all.Length; i++)
+                {
+                    var t = all[i];
+                    if (t != null && t.gameObject != null && t.gameObject.activeInHierarchy && t.IsPlaybackActive) { active = true; break; }
+                }
+                _cutsceneScanActive = active;
+                return active;
+            }
+            catch (Exception) { return false; }
+        }
+
         /// <summary>
         /// 安全传送本地主角到目标坐标：OnTeleport → 吸附到脚下地面/墙面；若目标位置在本地世界里是虚空
         /// （例如对方所在 BOSS 房/区域在本地尚未加载）找不到任何可站立地面，则回滚到原位置并返回 false，避免掉入虚空。

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Reflection;
 using System.Text;
 using UnityEngine;
@@ -6,17 +7,28 @@ using UnityEngine;
 namespace InariOnline.Game.Coop
 {
     /// <summary>
-    /// 全员共同剧情：任意玩家本地触发一段过场时间线时，通知房主广播给所有玩家，其他玩家在本地找到同一段剧情并同时播放。
-    /// 通过 Harmony 在 TimelineModulePlayer.Play 之后调用 NotifyLocalPlayed；远程播放时用抑制标记避免再次广播形成回环。
+    /// 全员共同剧情（所有玩家都触发同一段剧情后再共同播放）：
+    /// - 开启规则且联机会话中：本地 TimelineModulePlayer.Play 被拦截，记录“本地已触发 key”并上报房主，暂不播放；
+    /// - 房主收集所有在房间内玩家（含自己）的触发记录，全部触发后广播 CutsceneSync(Action=0) 并同步播放；
+    /// - 收到房主“开始播放”后 PlayRemote(key) 授权并播放本地同一段 Timeline（抑制再次拦截/上报）。
     /// </summary>
     public static class CutsceneSync
     {
         private static bool _suppress;
         private static FieldInfo _playModeField;
         private static bool _playModeFieldInit;
+        private static readonly HashSet<string> _authorized = new HashSet<string>();
+        private static readonly HashSet<string> _reportedLocal = new HashSet<string>();
 
-        /// <summary>由 Mod 层注入：本地触发剧情后的上报入口（房主直接广播 / 客人发给房主）。</summary>
+        /// <summary>由 Mod 层注入：本地触发剧情后的上报入口（房主本地处理 / 客人发给房主）。</summary>
         public static Action<string> LocalCutscenePlayed;
+
+        public static void ResetSession()
+        {
+            _suppress = false;
+            _authorized.Clear();
+            _reportedLocal.Clear();
+        }
 
         public static string KeyOf(TimelineModulePlayer t)
         {
@@ -41,7 +53,7 @@ namespace InariOnline.Game.Coop
             return sb.ToString();
         }
 
-        private static bool IsCutscene(TimelineModulePlayer t)
+        public static bool IsCutscene(TimelineModulePlayer t)
         {
             try
             {
@@ -60,33 +72,45 @@ namespace InariOnline.Game.Coop
             }
         }
 
-        /// <summary>TimelineModulePlayer.Play 的后置调用：仅当“全员共同剧情”开启且不是远程同步播放时上报。</summary>
-        public static void NotifyLocalPlayed(TimelineModulePlayer t)
+        /// <summary>
+        /// Harmony Prefix 调用：返回 true 表示拦截本地 Play（等待全员触发后由房主统一放行）。
+        /// 首次拦截时上报本地触发事件（每 key 仅上报一次）。
+        /// </summary>
+        public static bool ShouldBlockLocalPlay(TimelineModulePlayer t)
         {
-            if (_suppress || t == null) return;
-            if (!CoopRuntime.InSession) return;
-            var rules = CoopRuntime.Rules;
-            if (rules == null || !rules.CoopCutsceneAllPlayers) return;
-            if (!IsCutscene(t)) return;
-            string key = KeyOf(t);
-            if (string.IsNullOrEmpty(key)) return;
+            if (_suppress || t == null) return false;
             try
             {
-                CoopLog.I($"[Cutscene] 本地上报剧情触发：{key}");
-                LocalCutscenePlayed?.Invoke(key);
+                if (!CoopRuntime.InSession) return false;
+                if (!t.isActiveAndEnabled) return false;
+                var rules = CoopRuntime.Rules;
+                if (rules == null || !rules.CoopCutsceneAllPlayers) return false;
+                if (!IsCutscene(t)) return false;
+                string key = KeyOf(t);
+                if (string.IsNullOrEmpty(key)) return false;
+                if (_authorized.Contains(key)) return false;
+                if (_reportedLocal.Add(key))
+                {
+                    CoopLog.I($"[Cutscene] 本地已触发剧情 {key}，等待所有玩家触发后共同播放");
+                    try { LocalCutscenePlayed?.Invoke(key); } catch (Exception ex) { CoopLog.W("[Cutscene] 上报剧情触发异常：" + ex.Message); }
+                }
+                return true;
             }
-            catch (Exception ex)
-            {
-                CoopLog.W("[Cutscene] 上报剧情触发异常：" + ex.Message);
-            }
+            catch (Exception) { return false; }
         }
 
-        /// <summary>按 key 在本地场景中找到同一段剧情并播放（不触发再次上报）。</summary>
+        /// <summary>保留给旧 Postfix 调用：拦截机制启用后不再在 Play 后置里直接广播（由 ShouldBlockLocalPlay 上报）。</summary>
+        public static void NotifyLocalPlayed(TimelineModulePlayer t)
+        {
+        }
+
+        /// <summary>房主全员触发完毕 / 客人收到房主广播：按 key 找到本地同一段剧情并播放（授权，不再拦截/上报）。</summary>
         public static bool PlayRemote(string key)
         {
             if (string.IsNullOrEmpty(key)) return false;
             try
             {
+                _authorized.Add(key);
                 var all = UnityEngine.Resources.FindObjectsOfTypeAll<TimelineModulePlayer>();
                 TimelineModulePlayer target = null;
                 for (int i = 0; i < all.Length; i++)
@@ -97,7 +121,7 @@ namespace InariOnline.Game.Coop
                 }
                 if (target == null)
                 {
-                    CoopLog.W($"[Cutscene] 本地找不到对应剧情 {key}，无法同步播放（可能双方不在同一场景）");
+                    CoopLog.W($"[Cutscene] 本地找不到对应剧情 {key}，无法同步播放（可能双方不在同一场景或仍在加载）");
                     return false;
                 }
                 if (target.IsPlaybackActive)
@@ -110,7 +134,7 @@ namespace InariOnline.Game.Coop
                 try
                 {
                     target.Play();
-                    CoopLog.I($"[Cutscene] 全员共同剧情：本地同步播放 {key}");
+                    CoopLog.I($"[Cutscene] 全员共同剧情：本地开始播放 {key}");
                 }
                 finally
                 {

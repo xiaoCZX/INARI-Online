@@ -641,3 +641,24 @@ Start-Process "D:\project\INARI-Online\.tools\game-run\Inari.exe" -WorkingDirect
   - `HostSession.KickInternal` 改为先发送可靠 `Kick` 消息，延迟 0.4 秒（Tick 中）再断开底层传输，避免客人先收到 `RemoteClosed` 而误判为“房主退出”。
   - 客人收到 Kicked 或隧道握手 `NotMember(kicked by host)` 时记录 `_kickedLobbyId`；`JoinFromUi` 对同一大厅直接拦截并提示“你已被该房间房主移出，无法再次加入”，公开列表该房间显示“已被踢出”且禁用加入，不再反复加入大厅/握手；房主在好友列表重新主动邀请该好友时（`InviteFriend` 清除黑名单）或客人收到该房间新邀请时解除拦截；加入其他新大厅自动清除。
 - 单测仍为 118 通过 / 0 失败（协议仍 v16）。
+
+## 3.53 全员共同剧情等待全员触发 / 剧情同步开关实时生效 / 跨场景传送防掉虚空 / 踢出申请审批 / 模式1全灭修正 / 高频日志降级（2026-12-30，协议 v17）
+
+- **高频日志降级**：客人/房主隧道收包日志中 `Snapshots / Voice / Avatar` 通道改为 `LogDebug`，不再写入 Info 日志；控制/事件/基线仍保留 Info（排查日志更干净）。
+- **全员共同剧情改为“所有人触发后再共同播放”**：
+  - `CutsceneSync` 重写：`TimelineModulePlayer.Play` Prefix 拦截本地过场播放；本地首次触发时上报（每 key 一次）并等待房主放行；`PlayRemote` 授权后实际播放（抑制再次拦截）。
+  - 房主 `OnlineRuntime` 新增 CutsceneGate：收集房主+当时房间内所有玩家的触发集合，全部触发后房主本地播放并广播 `CutsceneSync(Action=0)`；显示触发进度日志；某客人离开时从等待集合移除并重新判定；15 秒仍有人未触发时超时强制共同播放（防止卡死）；已播放过的 key 若后来有客人触发则补发播放指令。
+  - 过场/开篇动画播放期间隐藏远端玩家镜像/显示代理（`CoopWorldQuery.IsLocalCutsceneActive`），避免开场动画中多余/偏移的房主模型。
+- **剧情与房主同步开关实时生效 + 关闭时保留客人自身进度**：
+  - `NetRunner.SaveSettings/ToggleStorySetting` 调用 `OnlineRuntime.OnLocalSettingsChanged()` 实时更新运行中的 `_clientGame.SyncStoryEnabled`（此前只在创建隧道时读取一次配置，房间内切换无效）。
+  - 关闭剧情同步时，`AutoEnterGame` 仍使用临时存档 #99，但先把客人自己最新本地存档（0–3 号）文件及 Zone 快照复制到 #99，保留自己的进度/能力，再进入房主场景；不写入房主剧情/解锁/重生点数据，也不修改客人原存档。
+- **跨场景追赶/传送防掉虚空**：
+  - 目的地无地面时短暂重试（2.5 秒，期间若当前角色不在可行走地面先救回当前场景默认出生点 `CurrentSceneRoot.GetSpawnPoint()`），重试后仍无可站地面则回退到当前场景默认出生点并提示，不再回滚到旧场景坐标留在新场景掉虚空。
+  - 检查点激活补丁（`SaveTriggerAction` / `TimelineSaveMoudle`）改用 `AvatarStateUtil.GetCurrentSceneName(gm)` 记录真实场景名（修复房主重生点 SceneName 与坐标来源不一致导致跨场景目标错误）。
+- **被踢出后申请式重新加入（协议 v17 / Pump v2）**：
+  - `PumpRejectReason.PendingApproval=9`；房主 `LobbyValidator` 对曾被踢 SteamID 返回 PendingApproval 并创建 10 秒有效加入申请（`_joinRequests`），不再直接永久拒绝；
+  - 房主 HUD 显示“【加入申请】… 剩 N 秒 按 Y 同意 / N 拒绝”（含可点击同意/拒绝按钮）；键盘 Y/N 快捷处理；同意后从 `_kickedSteamIds` 移除该 SteamID（本次房间后续无需再申请），拒绝则标记一次拒绝让客人收到被拒提示；
+  - 客人收到 PendingApproval 后保留在大厅、状态显示等待房主同意与剩余秒数，每 ~1 秒重试握手；房主同意后进入房间并清除本地被踢标记；10 秒超时自动离开并提示；公开列表对曾被踢房间显示“需申请/申请”按钮。
+- **死亡模式1 卡死修正**：`HostPollTeamWipe` 不再要求房主会话必须为 `InGame`（房主单独进入存档时 HostSession 可能仍为 Lobby），房内无客人或客人未进入游戏时房主阵亡也判定全体阵亡并立即在上一重生点复活；客人加入后 `_hostBeginLoadPending` 使用 `IsHostInGameScene` 判断。
+- 单测 118 通过 / 0 失败。
+- 协议升至 **v17**（Pump 协议 **v2**，两端必须同时更新）。

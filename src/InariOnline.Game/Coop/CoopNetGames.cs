@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.IO;
 using System.Reflection;
 using System.Text;
 using DHUtil;
@@ -514,6 +515,8 @@ namespace InariOnline.Game.Coop
             {
                 var gm = Singleton<GameManager>.Instance;
                 if (gm == null || gm.PlayMode != PlayMode.GameMode) return;
+                // 过场/开篇动画播放期间隐藏房主显示镜像，避免与过场自身模型重叠产生错位
+                if (CoopWorldQuery.IsLocalCutsceneActive()) { CoopRemotePlayerView.SetVisible(false); return; }
                 // 只在与房主同一场景时显示房主镜像；场景不同（任一方领先/切换场景）时隐藏，避免在错误场景里出现幽灵模型
                 bool sameScene = _hostSceneHash != 0 && _hostSceneHash == AvatarStateUtil.GetLocalSceneHash(gm);
                 if (!sameScene)
@@ -1070,6 +1073,43 @@ namespace InariOnline.Game.Coop
         /// 房主开始游戏后，客人自动进入游戏：每次都用全新临时存档槽位 #99，由房主 StorySync 写入进度/解锁数据后直接进入房主场景；
         /// 客人自己的 0–3 号本地存档不会被读取或覆盖，退出时删除临时存档。
         /// </summary>
+        private static bool CopyUserSaveToTempSlot(GameManager gm, int sourceSlot)
+        {
+            try
+            {
+                if (gm == null || gm.DataManager == null) return false;
+                gm.DataManager.DeleteSaveDataFile(GuestTempSaveSlot);
+                string root = Application.persistentDataPath;
+                string src = Path.Combine(root, SavePaths.SlotFile(sourceSlot));
+                string dst = Path.Combine(root, SavePaths.SlotFile(GuestTempSaveSlot));
+                if (!File.Exists(src)) return false;
+                string dir = Path.GetDirectoryName(dst);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                File.Copy(src, dst, true);
+                try
+                {
+                    string folder = SavePaths.AbsoluteSaveFolder;
+                    if (Directory.Exists(folder))
+                    {
+                        string prefix = "GameSaveData" + sourceSlot;
+                        foreach (var f in Directory.GetFiles(folder, prefix + "_Zone_*"))
+                        {
+                            string name = Path.GetFileName(f);
+                            string newName = "GameSaveData" + GuestTempSaveSlot + name.Substring(prefix.Length);
+                            File.Copy(f, Path.Combine(folder, newName), true);
+                        }
+                    }
+                }
+                catch (Exception) { }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                CoopLog.W("[StorySync] 复制客人本地存档到临时存档失败：" + ex.Message);
+                return false;
+            }
+        }
+
         public void AutoEnterGame(string hostSceneId)
         {
             AutoEnterAttempted = true;
@@ -1090,15 +1130,25 @@ namespace InariOnline.Game.Coop
                     return;
                 }
 
-                // 每次加入/开局都重建临时存档：先删除上一次残留的临时存档，再加载全新默认 OutGameData（SaveDataIndex=99）
-                try { gm.DataManager.DeleteSaveDataFile(GuestTempSaveSlot); } catch (Exception) { }
-                gm.LoadSlot(GuestTempSaveSlot);
+                // 每次加入/开局都重建临时存档：先删除上一次残留的临时存档
                 bool storyApplied = false;
                 if (PendingStorySync != null && SyncStoryEnabled)
                 {
+                    try { gm.DataManager.DeleteSaveDataFile(GuestTempSaveSlot); } catch (Exception) { }
+                    gm.LoadSlot(GuestTempSaveSlot);
                     ApplyStoryDataToLocalSave(gm, PendingStorySync);
                     _storySyncApplied = true;
                     storyApplied = true;
+                }
+                else
+                {
+                    // 关闭“剧情与房主同步”：不写入房主进度，复制客人自己最新的本地存档到临时槽位（保留自己的进度/能力），仍不修改原存档
+                    int ownSlot = -1;
+                    for (int i = 0; i < 4; i++) { if (gm.DataManager != null && gm.DataManager.HasSaveDataFile(i)) { ownSlot = i; break; } }
+                    bool copied = ownSlot >= 0 && CopyUserSaveToTempSlot(gm, ownSlot);
+                    if (!copied) { try { gm.DataManager.DeleteSaveDataFile(GuestTempSaveSlot); } catch (Exception) { } }
+                    gm.LoadSlot(GuestTempSaveSlot);
+                    CoopLog.I($"[StorySync] 关闭剧情同步：{(copied ? $"已复制客人本地存档 #{ownSlot} 到临时存档 #{GuestTempSaveSlot}（保留自己进度，不写入房主数据）" : "未找到客人本地存档，使用全新临时存档")}");
                 }
                 var og = gm.DataManager != null ? gm.DataManager.OutGameData : null;
                 if (og != null && (!storyApplied || !AvatarStateUtil.IsValidGameplaySceneName(og.CurrentSceneName)))

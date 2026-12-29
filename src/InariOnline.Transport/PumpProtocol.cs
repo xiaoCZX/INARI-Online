@@ -8,7 +8,7 @@ namespace InariOnline.Transport
     {
         /// <summary>ASCII "IOP1" 的小端表示。</summary>
         public const uint Magic = 0x314F5049;
-        public const ushort Version = 1;
+        public const ushort Version = 2;
         public const int MaxDatagramBytes = 1500;
         public const int TokenBytes = 16;
         public const int GameTagBytes = 8;
@@ -32,7 +32,9 @@ namespace InariOnline.Transport
         StaleSession = 5,
         InternalError = 6,
         InvalidHandshake = 7,
-        GameBuildMismatch = 8
+        GameBuildMismatch = 8,
+        /// <summary>曾被房主踢出的客人已提交加入申请，等待房主在 10 秒内按 Y 同意 / N 拒绝。</summary>
+        PendingApproval = 9
     }
 
     public sealed class PumpHello

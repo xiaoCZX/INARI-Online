@@ -300,6 +300,7 @@ namespace InariOnline.Game.Coop
                     }
                     bool vis = h.HasAvatarState && (h.AvatarFlags & AvatarStateUtil.FlagVisible) != 0 &&
                                hostHash != 0 && h.SceneHash == hostHash;
+                    if (vis && CoopWorldQuery.IsLocalCutsceneActive()) vis = false; // 过场期间隐藏客人代理，避免多余错位模型
                     SetProxyVisible(h, vis);
                     if (vis)
                     {

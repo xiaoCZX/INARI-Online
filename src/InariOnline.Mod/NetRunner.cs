@@ -314,6 +314,12 @@ namespace InariOnline.Mod
                     if (kb.tKey.wasPressedThisFrame) OpenChatInput();
                     // Q 快捷键：收到召集时 Q = 同意前往；自己在 BOSS 战中时 Q = 发起召集（F8 面板/设置页/聊天输入时无效）
                     if (kb.qKey.wasPressedThisFrame && _f8Mode != 1 && _f8Mode != 3) TryQuickGatherKey();
+                    // 房主处理被踢客人加入申请：Y 同意 / N 拒绝（10 秒有效；聊天输入/弹窗时不触发）
+                    if (OnlineRuntime.HasPendingJoinRequest)
+                    {
+                        if (kb.yKey.wasPressedThisFrame) OnlineRuntime.RespondJoinRequestFromUi(true);
+                        else if (kb.nKey.wasPressedThisFrame) OnlineRuntime.RespondJoinRequestFromUi(false);
+                    }
                 }
             }
 
@@ -350,6 +356,7 @@ namespace InariOnline.Mod
             DrawChatBoard();
             DrawLauncherButton();
             DrawGatherHud();
+            DrawJoinRequestHud();
             DrawRespawnHud();
             DrawVoiceHud();
             float winW = WinW;
@@ -870,6 +877,37 @@ namespace InariOnline.Mod
             }
         }
 
+        private void DrawJoinRequestHud()
+        {
+            if (!OnlineRuntime.HasPendingJoinRequest) return;
+            var t = _theme;
+            float u = U;
+            float rem = OnlineRuntime.PendingJoinRequestRemaining;
+            string name = OnlineRuntime.PendingJoinRequestName;
+            string prompt = $"{Gold("【加入申请】")}{name} 曾被踢出，请求重新加入房间（剩 {rem:0} 秒）\n按 <color=#{Hex(PixelTheme.ColGold)}>Y</color> 同意 / 按 <color=#{Hex(PixelTheme.ColDanger)}>N</color> 拒绝（同意后本次房间后续无需再申请）";
+            float w = Mathf.Min(620f * u, Mathf.Max(240f, Screen.width - 40f));
+            float innerW = w - 24f * u;
+            float th = t.Text.MeasureHeight(prompt, PanelScale, innerW);
+            float boxH = th + 12f * u + BtnH + 12f * u;
+            float x = (Screen.width - w) * 0.5f;
+            float y = 96f;
+            // 与死亡/召集 HUD 错开一点（避免重叠时看不清）
+            if (RespawnRuleRuntime.WaitingRespawn) y += 70f * u;
+            var boxRect = new Rect(x, y, w, boxH);
+            GUI.Box(boxRect, GUIContent.none, t.Box);
+            _gatherHitRects.Add(boxRect);
+            t.Text.DrawWrapped(x + 12f * u, y + 8f * u, prompt, PanelScale, innerW, PixelTheme.ColText);
+            float by = y + boxH - BtnH - 8f * u;
+            float okW = Mathf.Min(220f * u, (innerW - 8f * u) * 0.55f);
+            float noW = Mathf.Min(160f * u, (innerW - 8f * u) * 0.4f);
+            var okRect = new Rect(x + 12f * u, by, okW, BtnH);
+            var noRect = new Rect(okRect.xMax + 8f * u, by, noW, BtnH);
+            _gatherHitRects.Add(okRect);
+            _gatherHitRects.Add(noRect);
+            if (Button(okRect, "同意 (Y)")) OnlineRuntime.RespondJoinRequestFromUi(true);
+            if (Button(noRect, "拒绝 (N)", true, true)) OnlineRuntime.RespondJoinRequestFromUi(false);
+        }
+
         private static readonly List<byte> _voiceSpeakScratch = new List<byte>(4);
         private static readonly List<byte> _voicePeerScratch = new List<byte>(4);
 
@@ -921,6 +959,7 @@ namespace InariOnline.Mod
         {
             entry.Value = !entry.Value;
             InariOnlinePlugin.Cfg.Save();
+            OnlineRuntime.OnLocalSettingsChanged();
             if (isRoomRule) OnlineRuntime.UpdateHostRulesFromUi();
             ShowToast(isRoomRule
                 ? $"全员共同剧情：{(entry.Value ? "开启" : "关闭")}（只取房主设置）"
@@ -1104,9 +1143,9 @@ namespace InariOnline.Mod
                         else if (!string.IsNullOrEmpty(inc)) reasonShort = inc;
                     }
                     bool kickedHere = OnlineRuntime.IsKickedFromLobby(s.LobbyId);
-                    string compat = kickedHere ? Danger("已被踢出") : (s.Compatible ? Success("可加入") : Danger(reasonShort));
+                    string compat = kickedHere ? Teal("需申请") : (s.Compatible ? Success("可加入") : Danger(reasonShort));
                     t.Text.DrawSingle(12f * U, y + 12f * U, $"{s.HostName} · {s.Members}/{s.MaxPlayers} 人 · {stateText} · {lockText} · {compat}", PanelScale, PixelTheme.ColText, W - 140f * U);
-                    if (Button(new Rect(W - 116f * U, y + 6f * U, 108f * U, BtnH - 10f * U), "加入", s.Compatible && !kickedHere && !OnlineRuntime.Busy))
+                    if (Button(new Rect(W - 116f * U, y + 6f * U, 108f * U, BtnH - 10f * U), kickedHere ? "申请" : "加入", s.Compatible && !OnlineRuntime.Busy))
                     {
                         if (s.HasPassword)
                         {
@@ -1279,6 +1318,7 @@ namespace InariOnline.Mod
         private void SaveSettings()
         {
             InariOnlinePlugin.Cfg.Save();
+            OnlineRuntime.OnLocalSettingsChanged();
             OnlineRuntime.UpdateHostRulesFromUi();
         }
 
