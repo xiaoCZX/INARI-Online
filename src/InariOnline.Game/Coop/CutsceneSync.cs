@@ -100,6 +100,11 @@ namespace InariOnline.Game.Coop
                     CoopLog.W($"[Cutscene] 本地找不到对应剧情 {key}，无法同步播放（可能双方不在同一场景）");
                     return false;
                 }
+                if (target.IsPlaybackActive)
+                {
+                    CoopLog.I($"[Cutscene] 目标剧情 {key} 正在本地播放，跳过重复同步播放");
+                    return true;
+                }
                 bool wasActive = _suppress;
                 _suppress = true;
                 try

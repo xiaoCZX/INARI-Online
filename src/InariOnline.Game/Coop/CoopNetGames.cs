@@ -182,8 +182,11 @@ namespace InariOnline.Game.Coop
             try
             {
                 var gm = Singleton<GameManager>.Instance;
-                _sceneName = gm != null && gm.DataManager != null && gm.DataManager.OutGameData != null ? gm.DataManager.OutGameData.CurrentSceneName : null;
+                _sceneName = gm != null ? AvatarStateUtil.GetCurrentSceneName(gm) : string.Empty;
+                if (string.IsNullOrEmpty(_sceneName) && gm != null && gm.DataManager != null && gm.DataManager.OutGameData != null)
+                    _sceneName = gm.DataManager.OutGameData.CurrentSceneName;
                 if (string.IsNullOrEmpty(_sceneName)) _sceneName = SceneManager.GetActiveScene().name;
+                if (string.Equals(_sceneName, AvatarStateUtil.PersistableSceneName, StringComparison.Ordinal)) _sceneName = string.Empty;
             }
             catch (Exception) { _sceneName = string.Empty; }
             return Encoding.UTF8.GetBytes(_sceneName ?? string.Empty);
@@ -206,9 +209,14 @@ namespace InariOnline.Game.Coop
                     Vector3 spawn = og.SpawnPoint;
                     if (spawn == Vector3.zero && gm.PlayerStateMachine != null) spawn = gm.PlayerStateMachine.transform.position;
                     msg.SpawnX = spawn.x; msg.SpawnY = spawn.y; msg.SpawnZ = spawn.z;
-                    msg.Scene = og.CurrentSceneName ?? string.Empty;
+                    msg.Scene = AvatarStateUtil.GetCurrentSceneName(gm);
+                    if (string.IsNullOrEmpty(msg.Scene)) msg.Scene = og.CurrentSceneName ?? string.Empty;
                 }
-                if (string.IsNullOrEmpty(msg.Scene)) { try { msg.Scene = SceneManager.GetActiveScene().name; } catch (Exception) { } }
+                if (string.IsNullOrEmpty(msg.Scene))
+                {
+                    try { string active = SceneManager.GetActiveScene().name; if (AvatarStateUtil.IsValidGameplaySceneName(active)) msg.Scene = active; } catch (Exception) { }
+                }
+                if (!AvatarStateUtil.IsValidGameplaySceneName(msg.Scene)) msg.Scene = string.Empty;
 
                 var keys = new List<string>();
                 try
@@ -607,7 +615,8 @@ namespace InariOnline.Game.Coop
                 if (scene != _hostSceneName)
                 {
                     if (_hostSceneName != scene) { _lastRequestedHostScene = string.Empty; _sceneSyncMoveCount = 0; }
-                    _hostSceneName = scene;
+                    _hostSceneName = AvatarStateUtil.IsValidGameplaySceneName(scene) ? scene : string.Empty;
+                    if (string.IsNullOrEmpty(_hostSceneName)) return;
                     _sceneSynced = false;
                     CoopLog.I($"[SceneSync] 收到房主当前场景（仅首次加入同步使用）：{_hostSceneName}");
                     TrySyncScene();
@@ -765,7 +774,8 @@ namespace InariOnline.Game.Coop
             if (og != null)
             {
                 og.SpawnPoint = new Vector3(msg.SpawnX, msg.SpawnY, msg.SpawnZ);
-                if (!string.IsNullOrEmpty(msg.Scene)) og.CurrentSceneName = msg.Scene;
+                // 只写入真正可加载的关卡场景名；绝不能把持久化引导场景 PersistableGameScene 当关卡场景保存/加载
+                og.CurrentSceneName = AvatarStateUtil.IsValidGameplaySceneName(msg.Scene) ? msg.Scene : string.Empty;
 
                 // 同步能力解锁：技能（投掷苦无/特殊苦无等）与技能槽装备
                 if (og.PlayerSkills == null) og.PlayerSkills = new Dictionary<PlayerSkillType, bool>();
@@ -803,7 +813,7 @@ namespace InariOnline.Game.Coop
         public void TrySyncScene()
         {
             if (_joinSyncCompleted) return;
-            if (string.IsNullOrEmpty(_hostSceneName)) return;
+            if (!AvatarStateUtil.IsValidGameplaySceneName(_hostSceneName)) return;
             try
             {
                 var gm = Singleton<GameManager>.Instance;
@@ -941,6 +951,22 @@ namespace InariOnline.Game.Coop
             AutoEnterGame(sceneId);
         }
 
+        private static string ResolveConfiguredSceneName(GameManager gm, string fieldName)
+        {
+            try
+            {
+                var gsm = gm != null ? gm.GameSettingManager : null;
+                if (gsm == null) return string.Empty;
+                object data = gsm.GetType().GetField(fieldName)?.GetValue(gsm);
+                if (data == null) return string.Empty;
+                object sceneRef = data.GetType().GetProperty("SceneReference")?.GetValue(data);
+                if (sceneRef == null) return string.Empty;
+                string name = sceneRef.GetType().GetProperty("Name")?.GetValue(sceneRef) as string;
+                return AvatarStateUtil.IsValidGameplaySceneName(name) ? name : string.Empty;
+            }
+            catch (Exception) { return string.Empty; }
+        }
+
         private static bool IsAtMainMenu(GameManager gm)
         {
             if (gm == null) return false;
@@ -1014,7 +1040,10 @@ namespace InariOnline.Game.Coop
                 if (PendingStorySync != null && SyncStoryEnabled)
                 {
                     int useSlot = slot >= 0 ? slot : 0;
-                    string targetScene = !string.IsNullOrEmpty(PendingStorySync.Scene) ? PendingStorySync.Scene : (!string.IsNullOrEmpty(_hostSceneName) ? _hostSceneName : hostSceneId);
+                    string targetScene = AvatarStateUtil.IsValidGameplaySceneName(PendingStorySync.Scene) ? PendingStorySync.Scene
+                        : (AvatarStateUtil.IsValidGameplaySceneName(_hostSceneName) ? _hostSceneName
+                        : (AvatarStateUtil.IsValidGameplaySceneName(hostSceneId) ? hostSceneId : string.Empty));
+                    if (string.IsNullOrEmpty(targetScene)) targetScene = ResolveConfiguredSceneName(gm, "FirstGameScene");
                     gm.LoadSlot(useSlot);
                     ApplyStoryDataToLocalSave(gm, PendingStorySync);
                     _storySyncApplied = true;
@@ -1024,8 +1053,9 @@ namespace InariOnline.Game.Coop
                     _hostSceneName = targetScene;
                     try { Singleton<BGMManager>.Instance.BeginLoadRestore(gm.DataManager.OutGameData); } catch (Exception) { }
                     LastAutoEnterInfo = $"剧情同步进入房主场景 {targetScene}（存档 #{useSlot}）";
-                    CoopLog.I($"[StorySync] 客人加入同步：跳过房主已过的剧情，直接进入房主场景 {targetScene}（使用本地存档 #{useSlot}），随后传送到房主位置");
-                    gm.MoveScene(targetScene, skipTransition: false, isLoad: true);
+                    CoopLog.I($"[StorySync] 客人加入同步：跳过房主已过的剧情，直接进入房主场景 {(string.IsNullOrEmpty(targetScene) ? "(默认首场景)" : targetScene)}（使用本地存档 #{useSlot}），随后传送到房主位置");
+                    if (!string.IsNullOrEmpty(targetScene)) gm.MoveScene(targetScene, skipTransition: false, isLoad: true);
+                    else { LastAutoEnterInfo = "自动进入异常：无法解析房主关卡场景名"; CoopLog.W("[StorySync] 无法解析房主场景名且 FirstGameScene 为空，取消进入"); }
                     return;
                 }
 

@@ -460,13 +460,32 @@ namespace InariOnline.Mod
             {
                 var gm = Singleton<GameManager>.Instance;
                 if (gm == null || gm.PlayMode != PlayMode.GameMode) return false;
-                activeScene = SceneManager.GetActiveScene().name;
-                return true;
+                activeScene = AvatarStateUtil.GetCurrentSceneName(gm);
+                return !string.IsNullOrEmpty(activeScene);
             }
             catch (Exception)
             {
                 return false;
             }
+        }
+
+        /// <summary>房主是否已进入真实关卡场景（含开场/剧情 CG 的 CutSceneMode，便于客人与房主导入场景并行加载，不等 CG 播完）。</summary>
+        private static bool IsHostInGameScene(out string sceneName)
+        {
+            sceneName = string.Empty;
+            try
+            {
+                var gm = Singleton<GameManager>.Instance;
+                if (gm == null) return false;
+                if (IsMainMenuSceneLoaded()) return false;
+                var mode = gm.PlayMode;
+                if (mode == PlayMode.MenuMode || mode == PlayMode.LoadingMode || mode == PlayMode.ReStartMode) return false;
+                string scene = AvatarStateUtil.GetCurrentSceneName(gm);
+                if (!AvatarStateUtil.IsValidGameplaySceneName(scene)) return false;
+                sceneName = scene;
+                return true;
+            }
+            catch (Exception) { return false; }
         }
 
         private static void ResetChatState()
@@ -1544,7 +1563,7 @@ namespace InariOnline.Mod
                 HostPollGather();
                 HostPollCatchUp(Time.unscaledTime);
                 TickPendingHostTeleport(Time.unscaledTime);
-                bool inGame = IsGameMode(out var sceneName);
+                bool inGame = IsHostInGameScene(out var sceneName);
                 if (inGame && !_hostWasInGameMode)
                 {
                     InariOnlinePlugin.Log.LogInfo($"[Session] 检测到房主进入游戏模式（场景 {sceneName}），会话状态={(_hostSession != null ? _hostSession.State.ToString() : "null")}");
@@ -1571,9 +1590,10 @@ namespace InariOnline.Mod
                     }
                 }
                 _hostWasInGameMode = inGame;
-                if (_hostBeginLoadPending && _hostSession != null && _hostSession.State == SessionState.Lobby && _hostSession.JoinedPlayerCount > 0 && inGame)
+                bool inHostScene = IsHostInGameScene(out var hostScene);
+                if (_hostBeginLoadPending && _hostSession != null && _hostSession.State == SessionState.Lobby && _hostSession.JoinedPlayerCount > 0 && inHostScene)
                 {
-                    TryBeginHostLoad(sceneName);
+                    TryBeginHostLoad(hostScene);
                 }
             }
             else if (Role == LobbyRole.Guest)

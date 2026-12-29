@@ -14,17 +14,54 @@ namespace InariOnline.Game.Coop
         public const byte FlagVisible = 1;
         public const byte FlagInBossFight = 2; // 客人本机正在 BOSS 战场地中（本地世界自行判定，随姿态上报给房主用于召集/前往BOSS战）
 
+        public const string PersistableSceneName = "PersistableGameScene";
+
+        public static bool IsValidGameplaySceneName(string name)
+        {
+            return !string.IsNullOrEmpty(name) && !string.Equals(name, PersistableSceneName, StringComparison.Ordinal);
+        }
+
+        /// <summary>
+        /// 当前实际关卡场景名：依次取 CurrentGameSequenceManager 的 SceneRoot（最可靠，新存档开局/剧情 CG 期间
+        /// OutGameData.CurrentSceneName 可能为空而 ActiveScene 仍是 PersistableGameScene）、SceneTranslationManager 的
+        /// CurrentSceneRoot、OutGameData.CurrentSceneName、ActiveScene；忽略持久化引导场景 PersistableGameScene。
+        /// </summary>
         public static string GetCurrentSceneName(GameManager gm)
         {
+            if (gm == null) return string.Empty;
             try
             {
-                if (gm != null && gm.DataManager != null && gm.DataManager.OutGameData != null)
+                var seq = gm.CurrentGameSequenceManager;
+                if (seq != null && seq.CurrentSceneRoot != null)
+                {
+                    string n = seq.CurrentSceneRoot.SceneName;
+                    if (IsValidGameplaySceneName(n)) return n;
+                }
+            }
+            catch (Exception) { }
+            try
+            {
+                var stm = gm.SceneTranslationManager;
+                if (stm != null && stm.CurrentSceneRoot != null)
+                {
+                    string n = stm.CurrentSceneRoot.SceneName;
+                    if (IsValidGameplaySceneName(n)) return n;
+                }
+            }
+            catch (Exception) { }
+            try
+            {
+                if (gm.DataManager != null && gm.DataManager.OutGameData != null)
                 {
                     string s = gm.DataManager.OutGameData.CurrentSceneName;
-                    if (!string.IsNullOrEmpty(s)) return s;
+                    if (IsValidGameplaySceneName(s)) return s;
                 }
+            }
+            catch (Exception) { }
+            try
+            {
                 var active = SceneManager.GetActiveScene();
-                if (active.IsValid()) return active.name ?? string.Empty;
+                if (active.IsValid() && IsValidGameplaySceneName(active.name)) return active.name ?? string.Empty;
             }
             catch (Exception) { }
             return string.Empty;

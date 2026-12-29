@@ -554,3 +554,12 @@ Start-Process "D:\project\INARI-Online\.tools\game-run\Inari.exe" -WorkingDirect
   - 抖动缓冲节拍改为自适应 Steam Voice 实际帧间隔（EMA，约 80–100ms/帧，不再假设 20ms/帧导致过早排空缓冲/断续）。
   - 诊断增强：日志输出 `[Voice] 收到首个语音包`、`[Voice] 语音播放器已创建 P… srcRate=… outRate=… listener=…`、`[Voice] 首帧解码成功：in=…B pcm=…B rate=…`、解码失败前 3 次输出 `DecompressVoice 失败 res=…`；设置→语音页签新增 PCM 解码字节数与失败计数显示。
 - 单测 115 通过 / 0 失败（VoiceReceiver 时序测试随自适应节拍调整通过）。
+
+## 3.46 新存档开篇 CG 期间客人并发进入 + 修复客人卡 Loading（2026-12-29，协议仍 v14）
+
+- 根因（`LogOutput (13).log`）：房主新存档开局时 `OutGameData.CurrentSceneName` 为空、Unity `SceneManager.GetActiveScene()` 仍是引导持久场景 `PersistableGameScene`，`AvatarStateUtil.GetCurrentSceneName`/`BuildStorySync`/`BuildBaseline` 都取到了 `PersistableGameScene`；客人据此调用 `gm.MoveScene("PersistableGameScene")` 去重载持久场景失败，卡在 Loading；同时房主只在 `PlayMode.GameMode` 才发 `BeginLoad`，开篇 CG（CutSceneMode）期间客人只能干等。
+- 场景名解析统一改为 `AvatarStateUtil.GetCurrentSceneName`：优先 `GameManager.CurrentGameSequenceManager.CurrentSceneRoot.SceneName` → `SceneTranslationManager.CurrentSceneRoot.SceneName` → `OutGameData.CurrentSceneName` → ActiveScene，并过滤 `PersistableGameScene`；`BuildStorySync`/`BuildBaseline`/`AvatarStateMsg` 均使用该解析结果。
+- 房主 `OnlineRuntime.IsHostInGameScene` 代替原先仅 `PlayMode.GameMode` 的判定：进入真实关卡场景后的 `CutSceneMode/InGameCutSceneMode/FreeCutSceneMode/GameMode` 都视为已进入游戏场景，房主在开篇 CG 开始播放时即发送 `BeginLoad`/会话开始，客人并发加载场景，不再等房主动画播完。
+- 客人端防护：`ApplyStoryDataToLocalSave` 只写入有效关卡场景名（`PersistableGameScene`/空 一律写空）；`AutoEnterGame` 目标场景为空或持久场景时回退到 `GameSettingManager.FirstGameScene`（反射读取），`TrySyncScene`/`ApplyBaseline` 拒绝非法场景名，避免再次加载持久场景卡死。
+- `CutsceneSync.PlayRemote` 增加 `TimelineModulePlayer.IsPlaybackActive` 检查：目标剧情正在本地播放时跳过重复触发，防止客人端触发同一开篇剧情时房主正播放中的 CG 被重入打断。
+- 单测 115 通过 / 0 失败。
