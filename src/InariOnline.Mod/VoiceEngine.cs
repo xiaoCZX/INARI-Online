@@ -34,6 +34,10 @@ namespace InariOnline.Mod
         public static long PacketsReceived { get; private set; }
         public static long FramesDecoded { get; private set; }
         public static long DecodeErrors { get; private set; }
+        public static long PcmBytesDecoded { get; private set; }
+        private static bool _loggedFirstPacket;
+        private static bool _loggedFirstDecode;
+        private static int _decodeErrorLogs;
         public static long RouterDroppedRate => _router.DroppedRate;
 
         private static readonly VoiceRouter _router = new VoiceRouter();
@@ -249,6 +253,7 @@ namespace InariOnline.Mod
                 return;
             }
             PacketsReceived++;
+            LogFirstPacket(peerId, rewritten.Length);
             try { HostBroadcastExcept?.Invoke(peerId, rewritten, rewritten.Length); } catch (Exception) { }
             FeedRaw(rewritten, now);
         }
@@ -265,7 +270,15 @@ namespace InariOnline.Mod
             }
             if (pkt.Sender == LocalSenderId) return; // 不回放自己
             PacketsReceived++;
+            LogFirstPacket(pkt.Sender, data.Length);
             FeedPacket(pkt, now);
+        }
+
+        private static void LogFirstPacket(byte sender, int bytes)
+        {
+            if (_loggedFirstPacket) return;
+            _loggedFirstPacket = true;
+            InariOnlinePlugin.Log?.LogInfo($"[Voice] 收到首个语音包：sender=P{sender} bytes={bytes} role={OnlineRuntime.Role}");
         }
 
         private static void FeedRaw(byte[] data, long now)
@@ -504,10 +517,21 @@ namespace InariOnline.Mod
                 var res = SteamUser.DecompressVoice(compressed, (uint)compressed.Length, _pcmBuf, (uint)_pcmBuf.Length, out uint written, rate);
                 if (res != EVoiceResult.k_EVoiceResultOK || written == 0)
                 {
-                    if (res != EVoiceResult.k_EVoiceResultNoData) DecodeErrors++;
+                    if (res != EVoiceResult.k_EVoiceResultNoData)
+                    {
+                        DecodeErrors++;
+                        if (_decodeErrorLogs++ < 3)
+                            InariOnlinePlugin.Log?.LogWarning($"[Voice] DecompressVoice 失败：res={res} in={compressed.Length}B outBuf={_pcmBuf.Length}B rate={rate} written={written}");
+                    }
                     return;
                 }
                 FramesDecoded++;
+                PcmBytesDecoded += written;
+                if (!_loggedFirstDecode)
+                {
+                    _loggedFirstDecode = true;
+                    InariOnlinePlugin.Log?.LogInfo($"[Voice] 首帧解码成功：sender=P{sender} in={compressed.Length}B pcm={written}B rate={rate} 播放器数={_playbacks.Count}");
+                }
                 var pb = GetPlayback(sender, (int)rate, volume);
                 if (pb != null) pb.EnqueuePcm16(_pcmBuf, (int)written);
             }

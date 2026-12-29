@@ -774,6 +774,7 @@ namespace InariOnline.Mod
         {
             _gatherHitRects.Clear();
             if (OnlineRuntime.Role == LobbyRole.None) return;
+            if (!OnlineRuntime.LocalInGameplay) return; // 标题/主菜单/加载中不显示游戏内按键
             if (!OnlineRuntime.SelfInBossFight && !OnlineRuntime.CanGoToBoss && OnlineRuntime.PendingInvite == null &&
                 !OnlineRuntime.CatchUpCanUse && !OnlineRuntime.CatchUpForceActive &&
                 string.IsNullOrEmpty(OnlineRuntime.GatherNotice)) return;
@@ -866,7 +867,7 @@ namespace InariOnline.Mod
 
         private void DrawVoiceHud()
         {
-            if (!InariOnlinePlugin.Cfg.VoiceEnabled.Value || !OnlineRuntime.VoiceAllowed) return;
+            if (!InariOnlinePlugin.Cfg.VoiceEnabled.Value || !OnlineRuntime.VoiceAllowed || !OnlineRuntime.LocalInGameplay) return;
             bool rec = VoiceEngine.IsRecording;
             _voiceSpeakScratch.Clear();
             VoiceEngine.GetSpeakingSenders(_voiceSpeakScratch);
@@ -890,6 +891,7 @@ namespace InariOnline.Mod
         {
             if (!RespawnRuleRuntime.WaitingRespawn) return;
             if (OnlineRuntime.Role == LobbyRole.None) return;
+            if (!OnlineRuntime.LocalInGameplay) return;
             var t = _theme;
             float u = U;
             string text = RespawnRuleRuntime.Spectating
@@ -1489,7 +1491,7 @@ namespace InariOnline.Mod
                 if (ChoiceRow(0f, ref y, W, $"自己静音：{(VoiceEngine.SelfMuted ? "静音中" : "正常")}（快捷键 {cfg.VoiceSelfMuteKey.Value}）点击切换", step))
                     VoiceEngine.ToggleSelfMute();
                 string speaking = VoiceEngine.IsRecording ? Success("说话中") : (VoiceEngine.IsAnyRemoteSpeaking() ? Teal("队友说话中") : Muted("安静"));
-                Label(0f, ref y, W, $"状态：{VoiceEngine.Status} · 本机 {speaking} · 远端 {VoiceEngine.ActivePlaybacks} 人 · 已发 {VoiceEngine.PacketsSent} 包 / 收 {VoiceEngine.PacketsReceived} 包 / 解码 {VoiceEngine.FramesDecoded} 帧", PanelScale, null, 6f);
+                Label(0f, ref y, W, $"状态：{VoiceEngine.Status} · 本机 {speaking} · 远端 {VoiceEngine.ActivePlaybacks} 人 · 已发 {VoiceEngine.PacketsSent} 包 / 收 {VoiceEngine.PacketsReceived} 包 / 解码 {VoiceEngine.FramesDecoded} 帧（PCM {VoiceEngine.PcmBytesDecoded / 1024} KB，失败 {VoiceEngine.DecodeErrors}）", PanelScale, null, 6f);
                 _voicePeerScratch.Clear();
                 OnlineRuntime.GetVoicePeerCandidates(_voicePeerScratch);
                 if (_voicePeerScratch.Count == 0)

@@ -124,6 +124,8 @@ namespace InariOnline.Mod
         // ---- BOSS 战召集 / 前往 BOSS 战 ----
         private static readonly GatherRuleEngine _gather = new GatherRuleEngine();
         private static readonly Dictionary<byte, byte> _lastGatherStateSent = new Dictionary<byte, byte>();
+        private static readonly Dictionary<byte, CatchUpStateMsg> _lastCatchUpStateSent = new Dictionary<byte, CatchUpStateMsg>();
+        private static float _guestLobbyExitRetryAt;
         private static readonly Dictionary<byte, bool> _guestBossFight = new Dictionary<byte, bool>(); // 客人本机上报的“在 BOSS 战中”状态
         private static readonly Dictionary<byte, string> _guestSceneNames = new Dictionary<byte, string>(); // 客人本机上报的当前关卡场景名
 
@@ -430,6 +432,16 @@ namespace InariOnline.Mod
             catch (Exception) { return false; }
         }
 
+        /// <summary>本机是否处于联机关卡可行玩状态（用于 HUD 显示判断：标题页/主菜单/加载中不显示追赶等游戏内按键）。</summary>
+        public static bool LocalInGameplay
+        {
+            get
+            {
+                try { return Role != LobbyRole.None && IsLocalInGameMode() && !IsMainMenuSceneLoaded(); }
+                catch (Exception) { return false; }
+            }
+        }
+
         public static bool CanEnterGameFromPanel => Role == LobbyRole.Guest && _clientSession != null && _clientSession.State == SessionState.InGame && !IsLocalInGameMode();
         public static bool CanHostReenterGame => Role == LobbyRole.Host && _hostSession != null && _hostSession.State == SessionState.Lobby && !IsLocalInGameMode();
 
@@ -581,17 +593,35 @@ namespace InariOnline.Mod
         {
             try
             {
-                // 房主端 P0 就是本机玩家；客人端 P0 是房主，必须从大厅成员数据里按槽位 0 取房主昵称（不能返回客人自己的名字）
-                if (playerId == 0 && Role == LobbyRole.Host) return SteamGateway.LocalPersonaName;
-                if (Lobby != null)
+                // 本机玩家一律直接返回自己的 Steam 昵称（避免大厅成员槽位数据尚未刷新时显示成“队友 1”）
+                if (Role != LobbyRole.None && playerId == LocalPlayerIdValue) return SteamGateway.LocalPersonaName;
+                var members = Lobby != null ? Lobby.GetMembers() : null;
+                if (members != null)
                 {
-                    var members = Lobby.GetMembers();
                     string slot = playerId.ToString(CultureInfo.InvariantCulture);
                     for (int i = 0; i < members.Count; i++)
                         if (members[i].Slot == slot) return members[i].Name;
                     if (playerId == 0)
                         for (int i = 0; i < members.Count; i++)
                             if (members[i].IsHost) return members[i].Name;
+                    // 房主端按隧道分配的 PlayerId 反查 SteamID 再匹配成员/好友昵称
+                    if (Role == LobbyRole.Host && _hostPump != null && _hostPump.TryGetSteamIdByPlayerId(playerId, out ulong sid) && sid != 0)
+                    {
+                        for (int i = 0; i < members.Count; i++)
+                            if (members[i].SteamId == sid) return members[i].Name;
+                        string friendName = SteamGateway.GetPersonaName(sid);
+                        if (!string.IsNullOrEmpty(friendName)) return friendName;
+                    }
+                }
+                if (Role == LobbyRole.Host && playerId != 0 && _hostPump != null && _hostPump.TryGetSteamIdByPlayerId(playerId, out ulong sid2) && sid2 != 0)
+                {
+                    string friendName2 = SteamGateway.GetPersonaName(sid2);
+                    if (!string.IsNullOrEmpty(friendName2)) return friendName2;
+                }
+                if (Role == LobbyRole.Guest && playerId == 0 && Lobby != null)
+                {
+                    string hostName = SteamGateway.GetPersonaName(Lobby.HostSteamId);
+                    if (!string.IsNullOrEmpty(hostName)) return hostName;
                 }
             }
             catch (Exception) { }
@@ -607,6 +637,7 @@ namespace InariOnline.Mod
             _pendingGuestTp.Active = false;
             _gather.Cancel();
             _lastGatherStateSent.Clear();
+            _lastCatchUpStateSent.Clear();
             _nextBossScan = 0f;
             _hostSelfInBoss = false;
             SelfInBossFight = false;
@@ -823,9 +854,22 @@ namespace InariOnline.Mod
             }
         }
 
+        private static bool SameCatchUpState(CatchUpStateMsg a, CatchUpStateMsg b)
+        {
+            return a != null && b != null && a.SelfIndex == b.SelfIndex && a.ActiveIndex == b.ActiveIndex && a.Gap == b.Gap &&
+                   a.RemainingUses == b.RemainingUses && a.ForceRemainingMs == b.ForceRemainingMs && a.Flags == b.Flags;
+        }
+
         private static void HostPollCatchUp(float now)
         {
             if (_catchUpEngine == null || _hostSession == null || Lobby == null || Lobby.Role != LobbyRole.Host) return;
+            // 只有会话真正处于游戏进行中才发送追赶状态；房主回到标题/房间里时不向客人发送游戏内 HUD 数据
+            if (_hostSession.State != SessionState.InGame)
+            {
+                if (CatchUpCanUse || CatchUpForceActive) ClearCatchUpUi();
+                _lastCatchUpStateSent.Clear();
+                return;
+            }
             try
             {
                 if (_catchUpEngine.CatchUp.Enabled && _catchUpEngine.CatchUp.ForceTeleportEnabled)
@@ -849,6 +893,8 @@ namespace InariOnline.Mod
                 try
                 {
                     var st = BuildCatchUpState(new PlayerId(pid), now);
+                    if (_lastCatchUpStateSent.TryGetValue(pid, out var last) && SameCatchUpState(last, st)) continue;
+                    _lastCatchUpStateSent[pid] = st;
                     _hostSession.SendControl(pid, st.Encode());
                 }
                 catch (Exception) { }
@@ -942,8 +988,9 @@ namespace InariOnline.Mod
                 InariOnlinePlugin.Log.LogInfo($"[Cutscene] 全员共同剧情未开启，忽略剧情同步 {key}");
                 return;
             }
-            // 房主本地也播放同一段剧情（抑制再次上报）
-            CutsceneSync.PlayRemote(key);
+            // 仅当剧情由客人触发时，房主本地才需要同步播放同一段（抑制再次上报）；
+            // 房主自己触发的剧情已经在播，若再次 PlayRemote 会重入 Play 导致开篇/当前剧情被重置或跳过。
+            if (triggerFrom != 0) CutsceneSync.PlayRemote(key);
             var bytes = new CutsceneSyncMsg { Action = 0, Key = key }.Encode();
             _hostSession.GetJoinedPlayerIds(_joinedScratch);
             int sent = 0;
@@ -1518,6 +1565,7 @@ namespace InariOnline.Mod
                         try { _hostSession.SuspendSessionToLobby("房主结束了本轮游戏"); } catch (Exception) { }
                         try { _hostGame?.ResetRound(); } catch (Exception) { }
                         ResetGatherState();
+                        ClearCatchUpUi();
                         _hostBeginLoadPending = false;
                         Status = "房主已退出游戏，房间保持开放；再次开始游戏时好友可重新进入";
                     }
@@ -1548,6 +1596,13 @@ namespace InariOnline.Mod
                 _clientTransport?.Poll();
                 _clientSession?.Tick(Time.deltaTime);
                 TickPendingGuestTeleport(Time.unscaledTime);
+                // 房主结束本轮后若客人仍停留在旧存档场景（原生回主菜单事件偶发未生效），定时重试退出到标题页，避免停留在旧存档里
+                if (_clientSession != null && _clientSession.State == SessionState.Lobby && _clientGame != null &&
+                    IsLocalInGameMode() && !IsMainMenuSceneLoaded() && Time.unscaledTime >= _guestLobbyExitRetryAt)
+                {
+                    _guestLobbyExitRetryAt = Time.unscaledTime + 2f;
+                    try { _clientGame.ExitSaveToMainMenu(); } catch (Exception) { }
+                }
                 // 客人在场状态上报：进入关卡 / 退出存档回标题（会话仍是 InGame，但房主需要据此显示/移除客人克隆角色）
                 if (_clientSession != null && _clientSession.State == SessionState.InGame && _clientGame != null)
                 {
@@ -2174,7 +2229,9 @@ namespace InariOnline.Mod
                 _guestPresenceInGame = false;
                 _guestRejoinPending = false;
                 _guestStorySyncDone = false;
+                _guestLobbyExitRetryAt = 0f;
                 ResetGatherState();
+                ClearCatchUpUi();
                 CanGoToBoss = false; SelfInBossFight = false; BossFightActive = false;
                 Status = "房主结束了本轮游戏，房间保持开放，等待房主再次开始游戏";
                 AddLocalSystemChat("房主结束了本轮游戏，房间保持开放，等待房主再次开始");

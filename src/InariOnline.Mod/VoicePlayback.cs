@@ -46,6 +46,22 @@ namespace InariOnline.Mod
             _gain = Mathf.Clamp01(gain);
             try
             {
+                bool createdListener = false;
+                try
+                {
+                    // 游戏音频主要走 FMOD，场景里可能没有任何启用的 Unity AudioListener，导致 Unity AudioSource（OnAudioFilterRead）完全无声。
+                    var listeners = UnityEngine.Object.FindObjectsByType<AudioListener>(FindObjectsSortMode.None);
+                    bool hasActive = false;
+                    for (int i = 0; i < listeners.Length; i++)
+                        if (listeners[i] != null && listeners[i].enabled && listeners[i].gameObject.activeInHierarchy) { hasActive = true; break; }
+                    if (!hasActive)
+                    {
+                        var l = gameObject.AddComponent<AudioListener>();
+                        l.enabled = true;
+                        createdListener = true;
+                    }
+                }
+                catch (Exception) { }
                 _clip = AudioClip.Create("inari_voice_silence", Mathf.Max(1, _srcRate), 1, _srcRate, false);
                 _source = gameObject.AddComponent<AudioSource>();
                 _source.playOnAwake = false;
@@ -53,8 +69,13 @@ namespace InariOnline.Mod
                 _source.spatialBlend = 0f;
                 _source.volume = 1f;
                 _source.priority = 64;
+                _source.ignoreListenerPause = true;
+                _source.bypassEffects = true;
+                _source.bypassListenerEffects = true;
+                _source.bypassReverbZones = true;
                 _source.clip = _clip;
                 _source.Play();
+                InariOnlinePlugin.Log?.LogInfo($"[Voice] 语音播放器已创建 P{PlayerId}：srcRate={_srcRate} outRate={_outRate} listener={(createdListener ? "新建AudioListener" : "复用现有")}");
             }
             catch (Exception ex)
             {

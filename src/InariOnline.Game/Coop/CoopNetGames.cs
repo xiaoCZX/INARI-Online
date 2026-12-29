@@ -386,6 +386,8 @@ namespace InariOnline.Game.Coop
         private bool _storySyncApplied;
         private bool _storySyncReceivedThisRound; // 本轮是否已收到/执行过剧情同步（同一轮重复数据必须忽略，不能覆盖客人本地重生点/场景/进度）
         private bool _joinSyncCompleted;      // 首次加入同步（跳过房主已过剧情 + 传送到房主位置）是否已完成
+        private string _pendingNewRoundScene;  // 收到房主 BeginLoad 后，等待本轮 StorySync 到达并让客人回到标题页后再进入游戏
+        private float _pendingNewRoundDeadline;
         public StorySyncMsg PendingStorySync { get; private set; }
         public StorySyncMsg LastStorySync { get; private set; }
         public bool SyncStoryEnabled { get; set; } = true;
@@ -437,6 +439,7 @@ namespace InariOnline.Game.Coop
         public void ApplySnapshot(Snapshot snap)
         {
             LastSnapshot = snap;
+            if (!string.IsNullOrEmpty(_pendingNewRoundScene)) TryEnterPendingNewRound();
             SnapshotsReceived++;
             _hostSceneHash = snap.SceneHash;
             EntitySyncRuntime.ApplyGuestSnapshot(snap);
@@ -519,7 +522,16 @@ namespace InariOnline.Game.Coop
             _sceneSyncMoveCount = 0;
             IsRejoin = false;
             _hostSceneHash = 0;
-            PendingStorySync = SyncStoryEnabled ? LastStorySync : null;
+            _hostSceneName = string.Empty;
+            _nextSceneSyncTry = 0f;
+            _nextTeleportAllowed = 0f;
+            AutoEnterAttempted = false;
+            // 新一轮必须等待房主重新下发本轮的剧情同步数据：绝不能复用上一轮旧存档/旧进度数据，
+            // 否则房主开新存档时客人会把旧存档进度写回本地并切到旧场景，导致两个存档进度互相串改。
+            PendingStorySync = null;
+            LastStorySync = null;
+            _pendingNewRoundScene = null;
+            _pendingNewRoundDeadline = 0f;
             CoopRemotePlayerView.Destroy();
             CoopLog.I("[Session] 客人已回到房间，等待房主再次开始游戏（进入游戏时会重新同步）");
         }
@@ -659,6 +671,13 @@ namespace InariOnline.Game.Coop
             PendingStorySync = msg;
             _storySyncApplied = false;
             CoopLog.I($"[StorySync] 收到房主剧情同步：场景={msg.Scene} 重生点=({msg.SpawnX:0.0},{msg.SpawnY:0.0}) 已过剧情记录={msg.PlayedKeys.Length} 条");
+            // 新一轮（或迟到加入）尚未进入游戏：先记下目标场景，等客人回到标题页后再用这份新数据直接进入（避免先加载旧存档场景）
+            if (!AutoEnterAttempted && string.IsNullOrEmpty(_pendingNewRoundScene))
+            {
+                _pendingNewRoundScene = !string.IsNullOrEmpty(msg.Scene) ? msg.Scene : (_hostSceneName ?? string.Empty);
+                _pendingNewRoundDeadline = Time.unscaledTime + 12f;
+            }
+            TryEnterPendingNewRound();
             // 若客人已经在游戏模式且尚未应用，立即尝试写入（场景切换由 TrySyncScene 处理）
             TryApplyStorySyncToCurrentSave();
         }
@@ -711,16 +730,35 @@ namespace InariOnline.Game.Coop
         private void ApplyStoryDataToLocalSave(GameManager gm, StorySyncMsg msg)
         {
             var dm = gm.DataManager;
-            var dict = new Dictionary<string, object>();
+            var hostKeys = new HashSet<string>();
             if (msg.PlayedKeys != null)
             {
                 for (int i = 0; i < msg.PlayedKeys.Length; i++)
                 {
                     string key = msg.PlayedKeys[i];
                     if (string.IsNullOrEmpty(key) || !key.EndsWith("_IsPlayed", StringComparison.Ordinal)) continue;
-                    dict[key] = true;
+                    hostKeys.Add(key);
                 }
             }
+            var dict = new Dictionary<string, object>();
+            // 以房主进度为准：已有但房主未播放的剧情记录全部置为 false（切到房主新存档时清掉客人旧存档残留记录）
+            try
+            {
+                var field = typeof(DataManager).GetField("_currentInGameSaveData", BindingFlags.Instance | BindingFlags.NonPublic);
+                var saveDict = field != null ? field.GetValue(dm) as IDictionary : null;
+                if (saveDict != null)
+                {
+                    var existing = new List<string>();
+                    foreach (DictionaryEntry kv in saveDict)
+                    {
+                        string k = kv.Key as string;
+                        if (k != null && k.EndsWith("_IsPlayed", StringComparison.Ordinal)) existing.Add(k);
+                    }
+                    for (int i = 0; i < existing.Count; i++) dict[existing[i]] = hostKeys.Contains(existing[i]);
+                }
+            }
+            catch (Exception) { }
+            foreach (var k in hostKeys) dict[k] = true;
             if (dict.Count > 0) dm.SaveInGameDataPartial(dict);
             var og = dm.OutGameData;
             int unlockedSkills = 0;
@@ -746,17 +784,13 @@ namespace InariOnline.Game.Coop
                     og.EquippedSkills = newEquip;
                 }
                 og.Difficulty = (DifficultyLevel)msg.Difficulty;
-                UnionInto(og.UnlockedShopItemIds ?? (og.UnlockedShopItemIds = new HashSet<string>()), msg.UnlockedShopItems);
-                UnionInto(og.CollectedItemIds ?? (og.CollectedItemIds = new HashSet<string>()), msg.CollectedItems);
-                UnionInto(og.CollectedHiddenIds ?? (og.CollectedHiddenIds = new HashSet<string>()), msg.CollectedHidden);
-                UnionInto(og.SeenTutorialStepIds ?? (og.SeenTutorialStepIds = new HashSet<string>()), msg.SeenTutorialSteps);
-                UnionInto(og.UnlockedHubIDs ?? (og.UnlockedHubIDs = new HashSet<string>()), msg.UnlockedHubs);
-                if (og.EnteredZones == null) og.EnteredZones = new List<string>();
-                if (msg.EnteredZones != null)
-                {
-                    for (int i = 0; i < msg.EnteredZones.Length; i++)
-                        if (!string.IsNullOrEmpty(msg.EnteredZones[i]) && !og.EnteredZones.Contains(msg.EnteredZones[i])) og.EnteredZones.Add(msg.EnteredZones[i]);
-                }
+                // 以房主当前存档进度为准整体替换（不再做并集），避免客人旧存档的收集/商店/重生点/区域残留串到房主新存档进度里
+                og.UnlockedShopItemIds = new HashSet<string>(msg.UnlockedShopItems ?? Array.Empty<string>());
+                og.CollectedItemIds = new HashSet<string>(msg.CollectedItems ?? Array.Empty<string>());
+                og.CollectedHiddenIds = new HashSet<string>(msg.CollectedHidden ?? Array.Empty<string>());
+                og.SeenTutorialStepIds = new HashSet<string>(msg.SeenTutorialSteps ?? Array.Empty<string>());
+                og.UnlockedHubIDs = new HashSet<string>(msg.UnlockedHubs ?? Array.Empty<string>());
+                og.EnteredZones = new List<string>(msg.EnteredZones ?? Array.Empty<string>());
                 dm.SaveOutGameData();
                 // 通知 UI/模型技能已变化：PlayerStaminaUI 等 HUD 会在收到 OutGameData 的 SkillChanged 事件后显示（否则客人端体力条不出现）
                 try { og.OnEvent(ModelEventType.SkillChanged); } catch (Exception ex) { CoopLog.W("[StorySync] 触发 SkillChanged 事件异常：" + ex.Message); }
@@ -893,8 +927,71 @@ namespace InariOnline.Game.Coop
 
         public void OnBeginLoad(BeginLoadMsg msg)
         {
-            OnBeginLoadCallback?.Invoke(msg != null ? msg.SceneId : string.Empty);
-            AutoEnterGame(msg != null ? msg.SceneId : string.Empty);
+            string sceneId = msg != null ? msg.SceneId : string.Empty;
+            OnBeginLoadCallback?.Invoke(sceneId);
+            if (SyncStoryEnabled && !IsRejoin)
+            {
+                // 先等房主本轮的 StorySync（含新存档进度/场景）到达后再进入，不能先加载客人旧存档/复用上一轮数据
+                _pendingNewRoundScene = sceneId ?? string.Empty;
+                _pendingNewRoundDeadline = Time.unscaledTime + 12f;
+                CoopLog.I($"[StorySync] 收到 BeginLoad（场景 {sceneId}），等待房主剧情/存档同步后再进入游戏");
+                TryEnterPendingNewRound();
+                return;
+            }
+            AutoEnterGame(sceneId);
+        }
+
+        private static bool IsAtMainMenu(GameManager gm)
+        {
+            if (gm == null) return false;
+            if (gm.PlayMode == PlayMode.MenuMode) return true;
+            try
+            {
+                string menuScene = null;
+                try
+                {
+                    var gsm = gm.GameSettingManager;
+                    if (gsm != null)
+                    {
+                        object menuObj = gsm.GetType().GetProperty("MainMenuScene")?.GetValue(gsm);
+                        if (menuObj != null)
+                        {
+                            object sceneRef = menuObj.GetType().GetProperty("SceneReference")?.GetValue(menuObj);
+                            if (sceneRef != null) menuScene = sceneRef.GetType().GetProperty("Name")?.GetValue(sceneRef) as string;
+                        }
+                    }
+                }
+                catch (Exception) { }
+                if (!string.IsNullOrEmpty(menuScene))
+                {
+                    var sc = SceneManager.GetSceneByName(menuScene);
+                    if (sc.IsValid() && sc.isLoaded) return true;
+                }
+            }
+            catch (Exception) { }
+            return false;
+        }
+
+        private void TryEnterPendingNewRound()
+        {
+            if (string.IsNullOrEmpty(_pendingNewRoundScene)) return;
+            try
+            {
+                var gm = Singleton<GameManager>.Instance;
+                if (gm == null) return;
+                bool atMenu = IsAtMainMenu(gm);
+                bool expired = Time.unscaledTime >= _pendingNewRoundDeadline;
+                // 剧情同步开启时必须等本轮 StorySync 到达后再进入（不能提前加载客人旧存档）；仅超时兜底
+                if (SyncStoryEnabled && PendingStorySync == null && !expired) return;
+                if (!atMenu && !(expired && gm.PlayMode != PlayMode.GameMode)) return;
+                string target = _pendingNewRoundScene;
+                _pendingNewRoundScene = null;
+                _pendingNewRoundDeadline = 0f;
+                if (gm.PlayMode == PlayMode.GameMode) return; // 仍停留在旧存档游戏中：等自动退出标题后重试
+                CoopLog.I($"[Session] 客人已回到标题页，按房主本轮同步直接进入游戏（场景 {target}）");
+                AutoEnterGame(target);
+            }
+            catch (Exception ex) { CoopLog.W("[Session] 进入新一轮游戏异常：" + ex.Message); }
         }
 
         /// <summary>房主开始游戏后，客人自动进入游戏：优先续玩本地已有存档；没有存档则开始新游戏（创建 0 号存档）。</summary>

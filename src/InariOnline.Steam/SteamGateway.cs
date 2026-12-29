@@ -58,6 +58,19 @@ namespace InariOnline.Steam
             }
         }
 
+        public static string GetPersonaName(ulong steamId)
+        {
+            try
+            {
+                if (steamId == 0) return null;
+                if (steamId == LocalSteamId) return LocalPersonaName;
+                string name = SteamFriends.GetFriendPersonaName(new CSteamID(steamId));
+                if (!string.IsNullOrEmpty(name) && name != "[unknown]") return name;
+            }
+            catch (Exception) { }
+            return null;
+        }
+
         public static bool IsOverlayEnabled
         {
             get

@@ -538,3 +538,19 @@ Start-Process "D:\project\INARI-Online\.tools\game-run\Inari.exe" -WorkingDirect
   - 20 类核心消息各 1000 次随机变异（截断/位翻转/扩长/破坏字节）不抛异常（20,000+ 次）；
   - 1500+ 恶意随机包注入房主/客人会话所有通道（含未知通道）不崩溃。
 - 发布合规：新增 `PRIVACY.md`（说明读取的 Steam 信息、网络连接、本地文件与语音数据，默认不收集遥测）；`tools/pack-test.ps1` 打包时附带 `THIRD-PARTY-NOTICES.md` 与 `PRIVACY.md`；新增 `docs/test-reports/M9-security.md` 记录本阶段审计结果与剩余项。
+
+## 3.45 联机体验修复批次（2026-12-29，协议仍 v14）
+
+- **客人名字显示“队友 1”**：`OnlineRuntime.GetPlayerDisplayName` 改为本机玩家（含客人自己 P1）直接返回本地 Steam 昵称；房主端通过 `HostPump.TryGetSteamIdByPlayerId` 反查 SteamID 后从大厅成员/Steam 好友昵称匹配；客人端房主昵称也增加 `SteamGateway.GetPersonaName(HostSteamId)` 兜底。
+- **房主退出存档/开新存档的轮次切换修复**：
+  - `CoopClientGame.ResetForNextRound` 彻底清空 `PendingStorySync`/`LastStorySync`/`HostSceneName`/同步标志，不再复用上一轮旧存档剧情同步数据（此前导致房主开新存档时客人把旧存档 4 条进度写回并切到旧场景，进度互串）。
+  - 新一轮收到 `BeginLoad` 时若开启“剧情与房主同步”，先记录待进入场景并等待本轮 `StorySync` 到达；客人回到标题页后再用本轮新同步数据（新存档进度）直接进入房主当前场景并切场景，避免先加载客人旧存档场景（超时 12 秒兜底）。
+  - `ApplyStoryDataToLocalSave` 改为以房主进度为准：已存在但房主未播放的 `*_IsPlayed` 全部置 false、房主已播放置 true；商店/收集/隐藏/教程/重生点/区域集合整体替换（不再并集），避免旧存档进度残留。
+  - 客人 `ReturnToLobby` 后若原生回主菜单事件偶发未生效（仍停在旧存档游戏中），`OnlineRuntime` 每 2 秒重试 `ExitSaveToMainMenu`，直到真正回到标题页或新一轮 `BeginLoad` 到来。
+  - `CutsceneSync`：修复房主自己触发“全员共同剧情”时 `HostBroadcastCutsceneStart` 又对本机 `PlayRemote` 重入 `Play` 的问题（会导致房主开篇/当前剧情被重置或跳过）——仅当剧情由客人触发时房主本地才同步播放。
+- **主菜单显示追赶传送按钮**：`DrawGatherHud/DrawRespawnHud/DrawVoiceHud` 增加 `OnlineRuntime.LocalInGameplay` 守卫（仅在联机关卡游戏模式且非主菜单显示）；`HostPollCatchUp` 仅在宿主会话 InGame 时下发追赶状态，离开游戏立即停止并清空客人状态；追赶状态改为仅在内容变化时发送（不再每 0.25 秒刷一条 14 字节控制包，日志更干净）。
+- **语音听不到声音**：
+  - 根因：游戏音频走 FMOD，主相机只禁用了 FMOD `StudioListener`，场景中可能不存在启用中的 Unity `AudioListener`，导致 `AudioSource` + `OnAudioFilterRead` 无输出。`VoicePlayback.Init` 现检测启用中的 Unity AudioListener，不存在时自动在语音播放器所在对象上挂一个 AudioListener；并设置 `ignoreListenerPause/bypassEffects/bypassListenerEffects/bypassReverbZones`。
+  - 抖动缓冲节拍改为自适应 Steam Voice 实际帧间隔（EMA，约 80–100ms/帧，不再假设 20ms/帧导致过早排空缓冲/断续）。
+  - 诊断增强：日志输出 `[Voice] 收到首个语音包`、`[Voice] 语音播放器已创建 P… srcRate=… outRate=… listener=…`、`[Voice] 首帧解码成功：in=…B pcm=…B rate=…`、解码失败前 3 次输出 `DecompressVoice 失败 res=…`；设置→语音页签新增 PCM 解码字节数与失败计数显示。
+- 单测 115 通过 / 0 失败（VoiceReceiver 时序测试随自适应节拍调整通过）。

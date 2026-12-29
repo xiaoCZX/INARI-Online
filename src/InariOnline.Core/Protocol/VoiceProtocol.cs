@@ -215,6 +215,8 @@ namespace InariOnline.Core.Protocol
         private long _dueMs;
         private long _emptySince;
         private long _firstArrivalMs;
+        private long _lastEnqueueMs = -1;
+        private double _intervalEmaMs = VoiceConstants.FrameIntervalMs;
         private int _targetDelayMs = VoiceConstants.DefaultJitterTargetMs;
 
         public int TargetDelayMs { get => _targetDelayMs; set => _targetDelayMs = Math.Max(40, Math.Min(150, value)); }
@@ -230,6 +232,7 @@ namespace InariOnline.Core.Protocol
         public void Reset()
         {
             _frags.Clear(); _queue.Clear(); _started = false; _dueMs = 0; _emptySince = 0;
+            _lastEnqueueMs = -1; _intervalEmaMs = VoiceConstants.FrameIntervalMs;
         }
 
         public void OnPacket(VoicePacket pkt, long nowMs)
@@ -281,6 +284,12 @@ namespace InariOnline.Core.Protocol
                 if (_queue[i].Seq == seq) { FramesDropped++; return; }
             }
             if (_queue.Count >= 64) { FramesDropped++; return; }
+            if (_lastEnqueueMs >= 0)
+            {
+                long dt = nowMs - _lastEnqueueMs;
+                if (dt >= 5 && dt <= 500) _intervalEmaMs = _intervalEmaMs * 0.7 + dt * 0.3; // 自适应 Steam Voice 实际帧间隔（常见约 80–100ms/帧）
+            }
+            _lastEnqueueMs = nowMs;
             if (_queue.Count == 0) _firstArrivalMs = nowMs;
             _queue.Add(new Done { FrameId = frameId, Seq = seq, Flags = flags, Payload = payload ?? Array.Empty<byte>() });
             FramesCompleted++;
@@ -309,7 +318,7 @@ namespace InariOnline.Core.Protocol
             if (output == null) return;
             if (_queue.Count == 0)
             {
-                if (_started && nowMs - _emptySince > 250) { _started = false; _dueMs = 0; }
+                if (_started && nowMs - _emptySince > 250) { _started = false; _dueMs = 0; _lastEnqueueMs = -1; }
                 return;
             }
             if (!_started)
@@ -352,8 +361,11 @@ namespace InariOnline.Core.Protocol
                 output.Add(new VoiceFrameData { Sender = 0, FrameId = done.FrameId, Seq = done.Seq, Flags = done.Flags, Payload = done.Payload });
                 FramesEmitted++;
                 _nextSeq = (ushort)(_nextSeq + 1);
-                _dueMs += VoiceConstants.FrameIntervalMs;
-                if (_dueMs < nowMs - 100) _dueMs = nowMs;
+                long interval = (long)Math.Round(_intervalEmaMs);
+                if (interval < 12) interval = 12;
+                if (interval > 150) interval = 150;
+                _dueMs += interval;
+                if (_dueMs < nowMs) _dueMs = nowMs; // 落后于实时节奏时以当前时间为下一节拍基准，避免用过期 due 立即跳过新缺口
                 _emptySince = nowMs;
             }
         }
