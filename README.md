@@ -10,7 +10,7 @@
 <img src="https://img.shields.io/badge/Windows-64--bit-0078D6?style=flat-square&logo=windows" alt="Windows 64-bit" />
 <img src="https://img.shields.io/badge/Steam-P2P%20%2F%20SDR-1b2838?style=flat-square&logo=steam&logoColor=white" alt="Steam P2P and SDR" />
 <img src="https://img.shields.io/badge/合作-2%E2%80%934%20%E4%BA%BA-36a269?style=flat-square" alt="2–4 人合作" />
-<img src="https://img.shields.io/badge/界面-中文-dc5264?style=flat-square" alt="中文界面" />
+<img src="https://img.shields.io/badge/界面-四语-dc5264?style=flat-square" alt="四语界面" />
 <img src="https://img.shields.io/badge/非官方-社区模组-e89b45?style=flat-square" alt="非官方社区模组" />
 </p>
 
@@ -103,7 +103,7 @@
 
 - 可以静音自己、调整队友音量或单独静音，并通过语音 HUD 查看发言状态。
 
-- 中文像素风界面以 Zpix 呈现。
+- 界面支持简体中文、日本語、한국어和 English，默认跟随游戏语言，也可在联机设置中切换。
 
 - 按 `F8` 打开联机面板，查看留言板、设置分页和房间状态。
 

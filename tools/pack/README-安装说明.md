@@ -11,9 +11,11 @@ INARI Online 是非官方社区模组，与 1HP STUDIO、Devolver Digital 和 Va
 3. 更新模组时，先移走旧的 `BepInEx/plugins/InariOnline/`。将 ZIP 内容解压到上一步找到的目录，合并 `BepInEx` 文件夹。
 4. 从 Steam 启动游戏。使用本机测试副本时，登录 Steam 后在副本目录运行 `启动游戏.ps1`。
 
+`BepInEx/plugins/InariOnline/lang/` 随包安装简体中文（`zh-CN.json`）、日本語（`ja-JP.json`）、한국어（`ko-KR.json`）和 English（`en-US.json`）四份词表。界面默认跟随游戏语言，可在 `F8` 的「设置 → 界面/剧情」即时切换。
+
 ## 验证与联机
 
-1. 按 `F9` 打开诊断。确认显示「协议 24」「Pump 3」「版本门禁 Supported」「必需补丁 8/8」。使用中文界面时，检查「Zpix 位图字体已加载」。大厅入口被禁用时，`F8` 会给出原因，`F9` 列出失败的补丁。仍可单机游玩。
+1. 按 `F9` 打开诊断。确认显示「协议 24」「Pump 3」「游戏构建受支持」和「必需补丁 8/8」。简体中文、日本語和 English 的字体栏正常显示 Zpix 及字形数，한국어显示系统字体。大厅入口被禁用时，`F8` 会给出原因，`F9` 列出失败的补丁。仍可单机游玩。
 2. 房主按 `F8` 创建房间。可通过同一面板邀请 Steam 好友，也可把加入码私下发给对方。
 3. 客人接受 Steam 邀请或在 `F8` 输入加入码。确认双方都显示隧道已连接，再进入联机游戏。
 4. 测试结束后点击「关闭房间」或「离开房间」。
@@ -24,6 +26,6 @@ INARI Online 是非官方社区模组，与 1HP STUDIO、Devolver Digital 和 Va
 
 删除 `BepInEx/plugins/InariOnline/` 即可卸载模组。参照 [隐私说明](PRIVACY.md) 清理模组的本地配置和语音偏好。
 
-中文像素风界面使用随包的 Zpix v3.3.0 位图图集。图集和 [Zpix 授权说明](BepInEx/plugins/InariOnline/zpix-LICENSE-NOTICE.md) 与插件一起安装。个人和教育项目可免费使用，商业使用需作者授权。发布预烘焙图集前须另行取得作者对转换和分发的许可。
+Zpix v3.3.0 位图图集与插件一起安装，缺少字形时会使用系统字体。个人和教育项目可免费使用，商业使用需作者授权。发布预烘焙图集前须另行取得作者对转换和分发的许可。[Zpix 授权说明](BepInEx/plugins/InariOnline/zpix-LICENSE-NOTICE.md)
 
 分发测试包时，请同时提供与包内 Doorstop 二进制匹配的源码下载。加载器及其依赖的许可证和对应源码地址见 [第三方声明](THIRD-PARTY-NOTICES.md)。
