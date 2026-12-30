@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using InariOnline.Core.GameBuild;
+using InariOnline.Core.Input;
 using InariOnline.Core.Protocol;
 using InariOnline.Core.Rules;
 using InariOnline.Game;
@@ -44,7 +45,6 @@ namespace InariOnline.Mod
         private bool _showFriendList;
         private bool _chatInputActive;
         private string _chatInputText = string.Empty;
-        private bool _chatDisabledGameInput;
         private bool _promptActive;
         private Func<string> _promptTitle;
         private bool _promptMasked;
@@ -76,6 +76,20 @@ namespace InariOnline.Mod
         private ushort _lastMouseButtons;      // 从输入事件跟踪的鼠标按键位（供 DeltaStateEvent 只含变化字节时推算是否按下）
         private bool _loggedFirstMouseEvent;
         private readonly List<Rect> _gatherHitRects = new List<Rect>(6); // 当前帧召集 HUD 可点击区域（随字号缩放），鼠标劫持命中判定用
+
+        internal static GamepadInputService GamepadInput { get; private set; }
+        private bool TextInputOpen => _promptActive || _chatInputActive;
+        private bool GamepadPanelOpen => _f8Mode != 0 || _showOverlay || TextInputOpen;
+        private bool GamepadGatherAvailable => _f8Mode != 1 && _f8Mode != 3 && OnlineRuntime.PendingInvite != null &&
+            Time.unscaledTime < OnlineRuntime.PendingInviteDeadline && OnlineRuntime.LocalInGameplay;
+
+        private void OnEnable()
+        {
+            GamepadInput = new GamepadInputService(InariOnlinePlugin.Cfg, InariOnlinePlugin.Log,
+                () => GamepadPanelOpen, () => TextInputOpen, CanUseGamepadAction);
+        }
+
+        private void OnApplicationFocus(bool focused) => GamepadInput?.SetFocused(focused);
 
         private void Start()
         {
@@ -307,6 +321,18 @@ namespace InariOnline.Mod
 
         private void Update()
         {
+            try { UpdateFrame(); }
+            catch (Exception ex)
+            {
+                GamepadInput?.RecoverFromError(ex);
+                throw;
+            }
+        }
+
+        private void UpdateFrame()
+        {
+            bool textWasOpen = TextInputOpen;
+            GamepadInput?.Poll();
             var kb = Keyboard.current;
             if (kb != null)
             {
@@ -328,6 +354,8 @@ namespace InariOnline.Mod
                 }
             }
 
+            if (TextInputOpen == textWasOpen) HandleGamepadHotkeys();
+            GamepadInput?.SyncGate();
             OnlineRuntime.Poll();
             if (InariOnlinePlugin.State.OnlineEntryAvailable) UpdateCloneExperiment(kb);
 
@@ -347,7 +375,75 @@ namespace InariOnline.Mod
             }
         }
 
+        private bool CanUseGamepadAction(GamepadAction action)
+        {
+            if (TextInputOpen) return action is GamepadAction.Back or GamepadAction.Confirm;
+            return action switch
+            {
+                GamepadAction.PanelToggle or GamepadAction.Diagnostics => true,
+                GamepadAction.JoinRequestApprove or GamepadAction.JoinRequestReject => OnlineRuntime.HasPendingJoinRequest,
+                GamepadAction.GatherAccept => GamepadGatherAvailable,
+                GamepadAction.VoicePushToTalk or GamepadAction.SelfMute => !GamepadPanelOpen,
+                _ => GamepadPanelOpen
+            };
+        }
+
+        private void HandleGamepadHotkeys()
+        {
+            var input = GamepadInput;
+            if (input == null) return;
+            if (TextInputOpen)
+            {
+                if (input.WasPressed(GamepadAction.Back))
+                {
+                    if (_promptActive) ClosePrompt();
+                    else
+                    {
+                        _chatInputText = string.Empty;
+                        CloseChatInput();
+                    }
+                }
+                else if (input.WasPressed(GamepadAction.Confirm))
+                {
+                    if (_promptActive) SubmitPrompt();
+                    else SendChatInput();
+                }
+                return;
+            }
+
+            if (input.WasPressed(GamepadAction.Diagnostics)) _showOverlay = !_showOverlay;
+            else if (input.WasPressed(GamepadAction.PanelToggle)) CycleF8();
+            else if (input.WasPressed(GamepadAction.Back))
+            {
+                if (_f8Mode != 0) SetF8Mode(0);
+                else _showOverlay = false;
+            }
+
+            // The default North binding is shared. One press handles the visible join request first.
+            if (OnlineRuntime.HasPendingJoinRequest)
+            {
+                if (input.WasPressed(GamepadAction.JoinRequestApprove)) { OnlineRuntime.RespondJoinRequestFromUi(true); return; }
+                if (input.WasPressed(GamepadAction.JoinRequestReject)) { OnlineRuntime.RespondJoinRequestFromUi(false); return; }
+            }
+            if (GamepadGatherAvailable && input.WasPressed(GamepadAction.GatherAccept)) OnlineRuntime.RespondInviteFromUi(true);
+        }
+
         private void OnGUI()
+        {
+            try
+            {
+                DrawUi();
+                GamepadInput?.SyncGate();
+            }
+            catch (ExitGUIException) { throw; }
+            catch (Exception ex)
+            {
+                GamepadInput?.RecoverFromError(ex);
+                throw;
+            }
+        }
+
+        private void DrawUi()
         {
             if (_theme == null) _theme = PixelTheme.Create();
             _theme.ApplyLanguage();
@@ -407,7 +503,12 @@ namespace InariOnline.Mod
         private void CycleF8()
         {
             // 隐藏(0) → 房间(1) → 留言板(2) → 隐藏(0)；设置页(3)按 F8 直接隐藏
-            _f8Mode = _f8Mode >= 2 ? 0 : _f8Mode + 1;
+            SetF8Mode(_f8Mode >= 2 ? 0 : _f8Mode + 1);
+        }
+
+        private void SetF8Mode(int mode)
+        {
+            _f8Mode = mode;
             _lobbyScroll = Vector2.zero;
             if (_f8Mode != 1) _showFriendList = false;
         }
@@ -422,6 +523,8 @@ namespace InariOnline.Mod
 
         private void OnDisable()
         {
+            GamepadInput?.Dispose();
+            GamepadInput = null;
             if (_inputEventSubscribed)
             {
                 InputSystem.onEvent -= OnInputSystemEvent;
@@ -431,40 +534,26 @@ namespace InariOnline.Mod
             UiInputGate.IsPointerOverPanel = null;
             UiInputGate.LeftClickHijacked = null;
             UiInputGate.RightClickHijacked = null;
-            _promptActive = false;
-            _promptTitle = null;
-            _promptOnSubmit = null;
-            if (Keyboard.current != null) Keyboard.current.onTextInput -= OnPromptTextInput;
-            if (_chatDisabledGameInput) { _chatDisabledGameInput = false; SetGameInputable(true); }
+            CloseChatInput();
+            ClosePrompt();
         }
 
         private void OnDestroy() => _theme?.Dispose();
-
-        private void SetGameInputable(bool value)
-        {
-            try
-            {
-                var gm = Singleton<GameManager>.Instance;
-                if (gm != null && gm.PlayerStateMachine != null && gm.PlayerStateMachine.InputController != null)
-                    gm.PlayerStateMachine.InputController.SetInputable(value);
-            }
-            catch (Exception) { }
-        }
 
         private void OpenChatInput()
         {
             _chatInputActive = true;
             _chatInputText = string.Empty;
             _f8Mode = 2;
-            if (!_chatDisabledGameInput) { _chatDisabledGameInput = true; SetGameInputable(false); }
+            GamepadInput?.SyncGate();
             if (Keyboard.current != null) Keyboard.current.onTextInput += OnChatTextInput;
         }
 
-        private void CloseChatInput(bool restoreInput = true)
+        private void CloseChatInput()
         {
             _chatInputActive = false;
             if (Keyboard.current != null) Keyboard.current.onTextInput -= OnChatTextInput;
-            if (_chatDisabledGameInput && restoreInput) { _chatDisabledGameInput = false; SetGameInputable(true); }
+            GamepadInput?.SyncGate();
         }
 
         // 通过 Unity Input System 的文本输入事件接收字符（比 IMGUI KeyDown 更可靠，中文输入法提交的字符也能收到）
@@ -506,14 +595,14 @@ namespace InariOnline.Mod
 
         private void OpenPrompt(Func<string> title, bool masked, System.Action<string> onSubmit)
         {
-            if (title == null && onSubmit == null) return;
-            if (_chatInputActive) CloseChatInput();
+            if (!isActiveAndEnabled || (title == null && onSubmit == null)) return;
             _promptActive = true;
+            if (_chatInputActive) CloseChatInput();
             _promptTitle = title;
             _promptMasked = masked;
             _promptText = string.Empty;
             _promptOnSubmit = onSubmit;
-            if (!_chatDisabledGameInput) { _chatDisabledGameInput = true; SetGameInputable(false); }
+            GamepadInput?.SyncGate();
             if (Keyboard.current != null)
             {
                 Keyboard.current.onTextInput -= OnPromptTextInput;
@@ -521,13 +610,13 @@ namespace InariOnline.Mod
             }
         }
 
-        private void ClosePrompt(bool restoreInput = true)
+        private void ClosePrompt()
         {
             _promptActive = false;
             _promptTitle = null;
             if (Keyboard.current != null) Keyboard.current.onTextInput -= OnPromptTextInput;
             _promptOnSubmit = null;
-            if (_chatDisabledGameInput && restoreInput) { _chatDisabledGameInput = false; SetGameInputable(true); }
+            GamepadInput?.SyncGate();
         }
 
         private void OnPromptTextInput(char c)
@@ -1767,6 +1856,9 @@ namespace InariOnline.Mod
                 _ => Localization.T("diag.offline")
             };
             Label(0f, ref y, W, Localization.T("diag.heading", PluginInfo.Version, PluginInfo.ProtocolVersion, Gold(role)), PanelScale, null, 8f);
+            var input = GamepadInput;
+            if (input != null)
+                Label(0f, ref y, W, $"Input: {input.CurrentDevice} | Gamepad: {input.HasGamepad} | Conflicts: {input.ConflictCount}", PanelScale, null, 4f);
 
             var gate = plugin.Gate;
             if (gate != null)

@@ -69,6 +69,8 @@ namespace InariOnline.Mod
             {
                 _harmony = new Harmony(PluginInfo.Guid);
                 State.Patches = PatchRegistry.ApplyAll(_harmony);
+                try { GamepadInputGate.Install(_harmony); }
+                catch (Exception ex) { Log.LogWarning($"[Input] Could not observe native input locks: {ex.Message}"); }
             }
             State.OnlineEntryBlockReason = VersionGate.GetOnlineEntryBlockReason(Cfg.Enabled.Value, State.Gate,
                 State.Patches?.AllRequiredApplied == true);
