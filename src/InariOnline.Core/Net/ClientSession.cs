@@ -92,6 +92,7 @@ namespace InariOnline.Core.Net
         public event Action TeamRespawnReceived;
         public event Action<ShurikenFxMsg> ShurikenFxReceived;
         public event Action<byte[]> VoiceReceived;
+        public event Action<VoiceRoster> VoiceRosterReceived;
         public long VoicePacketsSent { get; private set; }
 
         public ClientSession(IPacketTransport transport, IClientGame game, ClientOptions options)
@@ -160,7 +161,7 @@ namespace InariOnline.Core.Net
         {
             if (data == null || data.Length < VoiceConstants.HeaderBytes || data.Length > VoiceConstants.MaxPacketBytes) return;
             if (State != SessionState.InGame && State != SessionState.Loading) return;
-            _transport.Send(HostPeerId, PacketChannel.Voice, PacketDelivery.UnreliableSequenced, data);
+            _transport.Send(HostPeerId, PacketChannel.Voice, VoicePacket.DeliveryFor(data, 0), data);
             VoicePacketsSent++;
         }
 
@@ -340,6 +341,11 @@ namespace InariOnline.Core.Net
                         ReturnedToLobbyReceived?.Invoke(rl);
                     }
                     else InvalidPackets++;
+                    break;
+                case MsgId.VoiceRoster:
+                    if (!VoiceRoster.TryDecode(r, out var roster)) InvalidPackets++;
+                    else if (State == SessionState.Lobby || State == SessionState.Loading || State == SessionState.InGame)
+                        VoiceRosterReceived?.Invoke(roster);
                     break;
                 default:
                     UnknownPackets++;

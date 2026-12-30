@@ -26,7 +26,7 @@ namespace InariOnline.Core.GameBuild
     /// </summary>
     public static class GameBuildCatalog
     {
-        public const int ProtocolVersion = 18;
+        public const int ProtocolVersion = 19;
         public const string ModVersion = "0.1.0";
 
         public static readonly IReadOnlyList<SupportedGameBuild> Supported = new[]

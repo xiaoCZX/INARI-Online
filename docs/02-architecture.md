@@ -50,8 +50,7 @@
                          │       ↕回环UDP │   │       ↕回环UDP        │
                          │  HostPump ◄───┼───┼──► ClientPump         │
                          └───────┬───────┘   └───────┬──────────────┘
-                                 │  SNS 连接：泳道0=隧道路由数据报   │
-                                 │           泳道1=语音帧            │
+                                 │  SNS 连接：承载 LNL 隧道数据报    │
                                  └───────────────────────────────────┘
 ```
 
@@ -63,7 +62,7 @@
 | 房主 → 客人 | 快照（玩家、附近实体、Boss 状态） | LNL 通道 2，`Sequenced` | 20 Hz |
 | 房主 → 客人 | 事件（伤害、死亡、刷怪、机关、Boss 阶段） | LNL 通道 1，`ReliableOrdered` | 事件驱动 |
 | 房主 → 客人 | 基线（全量世界状态分片） | LNL 通道 4，`ReliableOrdered` | 加入/重连/纠偏 |
-| 任意 → 房主 → 其他客人 | 语音压缩帧 | SNS 泳道 1，`UnreliableNoDelay` | 20–50 帧/秒 |
+| 任意 → 房主 → 其他客人 | 语音压缩帧 | LNL 通道 6，完整帧 `Sequenced`，分片 `ReliableUnordered` | 随 Steam Voice 采集输出 |
 | 双向 | 大厅创建/搜索/加入/邀请/元数据 | Steam Lobby API | 低频，仅状态变化时 |
 
 ---
@@ -170,7 +169,7 @@ public interface ISteamGateway {
 
 | 键 | 设置者 | 示例 | 说明 |
 |---|---|---|---|
-| `io_proto` | 房主，创建时 | `1` | 网络协议主版本；不兼容的客户端直接过滤/拒绝 |
+| `io_proto` | 房主，创建时 | `19` | 网络协议主版本；不兼容的客户端直接过滤/拒绝 |
 | `io_mod` | 房主 | `0.1.0` | 模组版本（仅提示，兼容性以 `io_proto` 与 `io_game` 为准） |
 | `io_game` | 房主 | `a1b2c3d4` | 游戏程序集构建哈希（M0 定义，取主程序集 MVID 或文件哈希前 8 位） |
 | `io_mode` | 房主 | `coop` | 玩法模式；为未来扩展保留 |
@@ -733,31 +732,29 @@ UI 只调用 `SessionController` 与 `LobbyService` 的接口，不直接操作 
 
 ### 11.1 采集与发送（客人 / 房主本地）
 
-1. 按住说话键（默认 `V`，可在配置修改）或可选“语音激活”（阈值检测）时调用 `StartVoiceRecording()`。
-2. 每帧 `GetAvailableVoice(out compressedBytes)`；> 0 时 `GetVoice(buffer)` 取压缩帧。
-3. 帧过大（> 900 字节）时在应用层按 900 字节分片，带 `voiceFrameId` 与分片序号/总数；通常每帧轮询只会得到几十到几百字节，不会触发分片。
-4. 松开按键调用 `StopVoiceRecording()`，并继续轮询 `GetVoice` 直到没有可用数据，避免丢掉尾音。
-5. 封装为 `VoicePacket { senderId, frameId, seq, flags, payload }`，以 `UnreliableNoDelay` 发到 SNS 泳道 1。
+1. 联机会话处于 `Loading` 或 `InGame` 时开启语音，按住说话键（默认 `V`）启动 `StartVoiceRecording()`。
+2. 每帧调用 `GetVoice` 取压缩数据。松开说话键后调用 `StopVoiceRecording()`，继续读到录音结束。关闭开关或结束本轮时丢弃尾音。
+3. 大于 900 字节的压缩块按 900 字节切分。完整帧使用 LNL 通道 6 的 `Sequenced` 队列，分片使用同一通道的 `ReliableUnordered` 队列，重传与完整帧的发送独立。可靠发送窗口外每连接最多保留 32 个待发分片。
+4. 联机协议 v19 的语音包版本为 2。小端布局为 `version:u8 kind:u8 flags:u8 sender:u8 frameId:u64 seq:u16 fragIndex:u16 fragCount:u16 payloadLen:u16 streamId:u32 payload`。v18 客户端须升级后才能加入。
 
 ### 11.2 转发拓扑
 
-- 客人 → 房主：直接发在客人与房主的 SNS 连接泳道 1。
-- 房主校验发送者是连接对应的 `PlayerId`、语音长度与频率（令牌桶限速），然后把包转发给除发送者外的所有客人（同泳道 1）；房主自己的语音同理直接发给所有客人。
-- 接收端按 `senderId` 维护独立抖动缓冲。v1 语音只做“房主星型转发”，不做客人之间的语音网状连接。
+- 房主在每轮开始及成员变化时，经可靠有序的控制通道发 `VoiceRoster`（`0x78`）。布局为 `id:u8 count:u8 [playerId:u8 streamId:u32 steamId:u64] × count`，SteamID 未知时为 0。每次加入和每轮开始分配新流标识。
+- 房主依据发送连接重写 `sender`，校验流标识、包长并按连接限速。房主转发给除发送者外的其他客人，在本机开关关闭时仍继续转发。
+- 接收方只接收当前成员表中槽位与流标识均匹配的语音。成员离开、替换、回大厅或迁移时释放对应的接收器、播放器和说话状态。
 
 ### 11.3 接收与播放
 
-1. 每个远端玩家一个 `VoiceReceiver`：抖动缓冲默认目标 80 ms（可配 40–150 ms），按 `seq` 排序；迟到超过 200 ms 的帧丢弃；乱序窗口 16 帧。
+1. 每个远端语音流有独立的 `VoiceReceiver`。分片从首次到达起等待至多 100 ms，缺片则丢弃整帧。完整帧按 `seq` 排序，抖动缓冲默认目标 80 ms（可配 40–150 ms）。
 2. 从缓冲取出完整压缩帧 → `DecompressVoice(..., desiredSampleRate = GetVoiceOptimalSampleRate())` → 单声道 16-bit PCM。
-3. 播放：每个说话者一个 `AudioSource`（2D，音量由用户设置）挂 `VoicePlayback` 组件，用 `OnAudioFilterRead` 从 PCM 环形缓冲读取；缓冲欠载时补静音而不是停止播放，避免爆音。初始延迟等于抖动缓冲目标值。
-4. 丢帧：直接跳过，不做复杂 PLC（丢包隐藏）；缓冲深度动态调整（丢包高时目标上调到 120–150 ms）。
-5. 语音与游戏数据共享 SNS 连接，但走泳道 1，不与泳道 0 的可靠流互相阻塞；带宽：压缩语音通常几 KB/s 每说话者，M9 实测并设置上限（如 8 KB/s 每说话者，超出丢弃）。
+3. 每个语音流用 2D `AudioSource` 播放，`OnAudioFilterRead` 从最多半秒的 PCM 环形缓冲读取并重采样。欠载时淡出至静音。没有 Unity 监听器的场景使用一个共享的备用监听器。
+4. 本机语音开关同时控制采集和接收。关闭时清除重组、抖动和 PCM 缓冲并释放播放资源。重新开启后按当前流接收新帧。
 
 ### 11.4 控制与反馈
 
 - 按键说话、静音自己、按玩家静音（本地过滤，不通知对方）、每玩家音量、说话指示。
-- 语音开关不依赖游戏原生麦克风设置；使用系统默认录音设备（Steam Voice 的限制）。
-- 隐私：语音只经 Steam P2P/SDR 传输，不经房主以外的第三方；房主在转发链路上理论可见密文但无法解密（SNS 端到端加密），实际信任模型与普通 P2P 语音相同。
+- Steam Voice 使用系统默认录音设备。已确认的队友偏好按 SteamID 持久化，未知身份按槽位与流标识保存在内存中。
+- Steam P2P/SDR 将压缩语音发送到房主，由房主转发给其他客人。本机启用接收时才解码并播放。
 
 ---
 
@@ -804,9 +801,9 @@ UI 只调用 `SessionController` 与 `LobbyService` 的接口，不直接操作 
 | `Rules.CatchUp.ForceTeleport.Enabled` | `false` | 可选强制传送（默认关） |
 | `Rules.CatchUp.ForceTeleport.GapThreshold` / `CountdownSeconds` | `3` / `10` | 差距严格大于 N 时倒计时 |
 | `Rules.CoopBalance.*` | `Enabled=false, Mode=PerAdditionalPlayer, Unit=Percent, HealthPerAdditional=50, PoisePerAdditional=25` | 联机平衡（默认关） |
-| `Voice.Enabled` | `false`（当前构建未接入） | 语音总开关（M8） |
+| `Voice.Enabled` | `false` | 本机语音采集和接收开关 |
 | `Voice.PushToTalkKey` | `V` | 按键说话 |
-| `Voice.JitterBufferMs` | `80` | 抖动缓冲目标 |
+| `Voice.JitterTargetMs` | `80` | 抖动缓冲目标 |
 | `Voice.Volume` | `1.0` | 语音总音量 |
 | `Diagnostics.VerboseLog` | `false` | 详细网络日志 |
 | `Diagnostics.ShowOverlay` | `true` | 游戏内诊断覆盖层（F9 切换） |
@@ -841,7 +838,7 @@ UI 只调用 `SessionController` 与 `LobbyService` 的接口，不直接操作 
 | D-05 | LiteNetLib 锁定 1.3.5；只有 M0 确认 Unity 2021+ 且统一 netstandard2.1 时才评估 2.1.6 | 已定 |
 | D-06 | Steam 封装优先复用游戏自带的；否则 Mono 用 Steamworks.NET、IL2CPP 用 Facepunch 2.5.2，由 `ISteamGateway` 隔离 | 待 M0 定稿 |
 | D-07 | 游戏适配采用“房主克隆原生角色 + 客人傀儡 + 集中式权威门” | 已定，G0/G5 复核 |
-| D-08 | 语音用 Steam Voice 采集/编解码，走 SNS 泳道 1，由房主星型转发 | 已定 |
+| D-08 | 语音用 Steam Voice 采集/编解码，走 LNL 通道 6，由房主星型转发 | 已定 |
 | D-09 | 外置 SNS 消息全部用 `UnreliableNoDelay` 承载 LNL 数据报；可靠控制用应用层握手 | 已定，G3 复核 |
 | D-10 | 大厅元数据只放会合必需的小字段；昵称/加载进度用成员数据，且只在变化时写 | 已定 |
 | D-11 | 不实现房主迁移；以 `io_host` + owner 检测清理僵尸大厅 | 已定 |

@@ -93,7 +93,7 @@ namespace InariOnline.Mod
             ForceTeleportGapThreshold = cfg.Bind("Rules.CatchUp.ForceTeleport", "GapThreshold", 3, "相差“超过”多少个重生点时启动强制传送倒计时（严格大于该值）。");
             ForceTeleportCountdownSeconds = cfg.Bind("Rules.CatchUp.ForceTeleport", "CountdownSeconds", 10f, "强制传送倒计时（秒）。");
 
-            VoiceEnabled = cfg.Bind("Voice", "Enabled", false, "M8 语音开关（默认关闭）：开启后按住按键说话，通过联机隧道语音通道传给队友（Steam Voice 采集/解码，使用系统默认麦克风）。");
+            VoiceEnabled = cfg.Bind("Voice", "Enabled", false, "本机语音收发总开关（默认关闭）。开启后按键使用系统默认麦克风，并接收队友语音。关闭时停止录音并清空远端语音缓冲。房主仍为其他客人转发。");
             VoiceVolume = cfg.Bind(new ConfigDefinition("Voice", "Volume"), 1f, new ConfigDescription("远端语音播放音量（0–1）。", new AcceptableValueRange<float>(0f, 1f)));
             VoicePushToTalkKey = cfg.Bind("Voice", "PushToTalkKey", "V", "按住说话按键（Unity InputSystem Key 名称，例如 V / B / N / G）。");
             VoiceJitterMs = cfg.Bind(new ConfigDefinition("Voice", "JitterTargetMs"), 80, new ConfigDescription("语音抖动缓冲目标深度（毫秒，40–150）。", new AcceptableValueRange<int>(40, 150)));
