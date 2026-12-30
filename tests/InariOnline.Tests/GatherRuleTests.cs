@@ -162,7 +162,7 @@ namespace InariOnline.Tests
             Assert.True(gs.SelfInBossFight);
             Assert.Equal((byte)255, gs.GoTarget);
 
-            var cut = new CutsceneSyncMsg { Action = 2, Key = "boss_intro_01" }.Encode();
+            var cut = new CutsceneSyncMsg { Action = CutsceneSyncMsg.Release, SyncId = 1, Key = "boss_intro_01" }.Encode();
             Assert.True(CutsceneSyncMsg.TryDecode(new PacketReader(cut, 1, cut.Length - 1), out var cs));
             Assert.Equal("boss_intro_01", cs.Key);
         }
@@ -172,7 +172,7 @@ namespace InariOnline.Tests
         {
             var defaultRules = SessionRules.FromOptions(2, DeathMode.RespawnAtLastRespawnPoint, CoopRuleDefaults.CreatePenalty(), CoopRuleDefaults.CreateCatchUp(), new CoopBalanceOptions());
             Assert.False(defaultRules.CoopCutsceneAllPlayers);
-            var bytes = new JoinAcceptedMsg { PlayerId = 1, Rules = defaultRules }.Encode();
+            var bytes = new JoinAcceptedMsg { PlayerId = 1, Slot = 1, Rules = defaultRules }.Encode();
             Assert.True(JoinAcceptedMsg.TryDecode(new PacketReader(bytes, 1, bytes.Length - 1), out var decoded));
             Assert.False(decoded.Rules.CoopCutsceneAllPlayers);
 

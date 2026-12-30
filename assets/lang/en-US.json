@@ -340,6 +340,8 @@
     "ui.lobby.room_full": "Room Full",
     "ui.lobby.room_name": "Room",
     "ui.lobby.room_summary": "{0} · {1} (change in Settings → Room)",
+    "ui.lobby.round_load_failed": "Guest loading failed. The host can return to the title screen and start a new round.",
+    "ui.lobby.round_load_timeout": "Guest loading timed out. The host can return to the title screen and start a new round.",
     "ui.lobby.search_result": "{0} · {1}/{2} players · {3} · {4} · {5}",
     "ui.lobby.search_results": "Available Rooms ({0})",
     "ui.lobby.status_closed": "Room Closed",

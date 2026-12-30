@@ -28,6 +28,7 @@ namespace InariOnline.Tests
         private readonly Dictionary<byte, ClientEndpoint> _clients = new Dictionary<byte, ClientEndpoint>();
         public HostEndpoint Host { get; }
         internal List<PacketDelivery> VoiceDeliveries { get; } = new List<PacketDelivery>();
+        internal Func<PacketChannel, byte[], bool> DropHostPacket;
 
         public InMemoryPacketNetwork()
         {
@@ -45,6 +46,7 @@ namespace InariOnline.Tests
 
         internal void Enqueue(byte from, byte to, PacketChannel channel, PacketDelivery delivery, byte[] data)
         {
+            if (from == 0xFF && DropHostPacket?.Invoke(channel, data) == true) return;
             if (channel == PacketChannel.Voice) VoiceDeliveries.Add(delivery);
             _queue.Enqueue(new Packet { From = from, To = to, Channel = channel, Delivery = delivery, Data = data });
         }
@@ -194,11 +196,14 @@ namespace InariOnline.Tests
         public readonly List<string> LoadedScenes = new List<string>();
         public readonly List<(DisconnectReasonCode Reason, string Message)> Ended = new List<(DisconnectReasonCode, string)>();
         public bool FailNextLoad;
+        public ClientLoadState LoadState = ClientLoadState.Ready;
+        public readonly List<StorySyncMsg> Stories = new List<StorySyncMsg>();
+        public int RoundEnds;
 
-        public void OnSessionStarted(byte localPlayerId, SessionRules rules) { LocalPlayerId = localPlayerId; Rules = rules; }
+        public void OnSessionStarted(byte localPlayerId, StartSessionMsg msg) { LocalPlayerId = localPlayerId; Rules = msg.Rules; }
         public InputSample SampleInput(ushort seq, ushort clientTick) { var s = NextInput; s.Seq = seq; return s; }
         public void ApplySnapshot(Snapshot snap) => Snapshots.Add(snap);
-        public void ApplyBaseline(byte[] baseline) => Baselines.Add(baseline);
+        public bool ApplyBaseline(byte[] baseline) { Baselines.Add(baseline); return true; }
         public void OnEvent(GameEventMsg ev) => Events.Add(ev);
         public void OnEntitySpawn(EntitySpawnMsg msg) => Spawns.Add(msg);
         public void OnEntityDespawn(EntityDespawnMsg msg) => Despawns.Add(msg);
@@ -207,7 +212,9 @@ namespace InariOnline.Tests
             if (FailNextLoad) { FailNextLoad = false; throw new InvalidOperationException("simulated load failure"); }
             LoadedScenes.Add(msg.SceneId);
         }
-        public void OnLoadingState(string sceneId, byte progress) { }
+        public ClientLoadState PollLoad() => LoadState;
+        public bool AcceptStorySync(StorySyncMsg msg) { Stories.Add(msg); return true; }
+        public void OnRoundEnded() => RoundEnds++;
         public void OnSessionEnded(DisconnectReasonCode reason, string message) => Ended.Add((reason, message));
     }
 
@@ -306,6 +313,7 @@ namespace InariOnline.Tests
                 Assert.False(Decode(bytes.Take(len).ToArray(), fn), $"truncated length {len}/{bytes.Length} must fail");
             }
             Assert.True(Decode(bytes, fn));
+            Assert.False(Decode(bytes.Concat(new byte[] { 0 }).ToArray(), fn));
         }
 
         [Fact]
@@ -315,8 +323,8 @@ namespace InariOnline.Tests
             AssertTruncationsFail(new JoinAcceptedMsg { PlayerId = 1, Slot = 1, HostTick = 42, RejoinToken = Enumerable.Repeat((byte)5, 16).ToArray(), Rules = new SessionRules() }.Encode(), r => (JoinAcceptedMsg.TryDecode(r, out var m), m));
             AssertTruncationsFail(new JoinRejectedMsg { Reason = JoinRejectReason.LobbyFull, Message = "full" }.Encode(), r => (JoinRejectedMsg.TryDecode(r, out var m), m));
             AssertTruncationsFail(new PlayerReadyMsg { Ready = true }.Encode(), r => (PlayerReadyMsg.TryDecode(r, out var m), m));
-            AssertTruncationsFail(new BeginLoadMsg { SceneId = "Forest_A", Mode = 1, HostTick = 9 }.Encode(), r => (BeginLoadMsg.TryDecode(r, out var m), m));
-            AssertTruncationsFail(new LoadCompleteMsg { SceneId = "Forest_A", Ok = true }.Encode(), r => (LoadCompleteMsg.TryDecode(r, out var m), m));
+            AssertTruncationsFail(new BeginLoadMsg { RoundId = 7, SceneId = "Forest_A", Mode = 1, HostTick = 9 }.Encode(), r => (BeginLoadMsg.TryDecode(r, out var m), m));
+            AssertTruncationsFail(new LoadCompleteMsg { RoundId = 7, SceneId = "Forest_A", Ok = true }.Encode(), r => (LoadCompleteMsg.TryDecode(r, out var m), m));
             AssertTruncationsFail(new StartSessionMsg { StartHostTick = 5, RoundId = 7, CombatRound = 11, CombatConnection = 13, Rules = new SessionRules() }.Encode(), r => (StartSessionMsg.TryDecode(r, out var m), m));
             AssertTruncationsFail(new KickMsg { PlayerId = 1, Reason = 7, Message = "bye" }.Encode(), r => (KickMsg.TryDecode(r, out var m), m));
             AssertTruncationsFail(new SessionEndMsg { Reason = 5, Message = "done" }.Encode(), r => (SessionEndMsg.TryDecode(r, out var m), m));
@@ -393,18 +401,18 @@ namespace InariOnline.Tests
         public void Malicious_Counts_And_Garbage_Are_Rejected()
         {
             // InputFrame sampleCount = 0 / 9
-            var bad0 = new byte[] { (byte)MsgId.InputFrame, 1, 0, 0, 0 };
+            var bad0 = new byte[] { (byte)MsgId.InputFrame, 1, 0, 0, 0, 1, 0, 0, 0, 0 };
             Assert.False(InputFrame.TryDecode(new PacketReader(bad0, 1, bad0.Length - 1), out _));
-            var bad9 = new byte[] { (byte)MsgId.InputFrame, 1, 0, 0, 0, 9 };
+            var bad9 = new byte[] { (byte)MsgId.InputFrame, 1, 0, 0, 0, 1, 0, 0, 0, 9 };
             Assert.False(InputFrame.TryDecode(new PacketReader(bad9, 1, bad9.Length - 1), out _));
             // BaselineBegin chunkCount 0 / 999 / oversized size
             var w = new PacketWriter();
-            w.WriteUInt(1); w.WriteUInt(2); w.WriteUInt(3); w.WriteUInt(4); w.WriteUShort(0); w.WriteBool(false);
+            w.WriteUInt(1); w.WriteUInt(1); w.WriteUInt(2); w.WriteUInt(3); w.WriteUInt(4); w.WriteUShort(0); w.WriteBool(false);
             var bytes = w.ToArray();
             Assert.False(BaselineBeginMsg.TryDecode(new PacketReader(bytes), out _));
             // Snapshot playerCount 5
             var sw = new PacketWriter();
-            sw.WriteUInt(1); sw.WriteUShort(1); sw.WriteUShort(0); sw.WriteUShort(0); sw.WriteULong(0); sw.WriteByte(5);
+            sw.WriteUInt(1); sw.WriteUInt(1); sw.WriteUShort(1); sw.WriteUShort(0); sw.WriteUShort(0); sw.WriteULong(0); sw.WriteUInt(0); sw.WriteByte(5);
             var sbytes = sw.ToArray();
             Assert.False(Snapshot.TryDecode(new PacketReader(sbytes), out _));
             // 随机垃圾不会抛异常

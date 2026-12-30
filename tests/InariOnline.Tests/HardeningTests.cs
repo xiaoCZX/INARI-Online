@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using InariOnline.Core.GameBuild;
 using InariOnline.Core.Net;
 using InariOnline.Core.Protocol;
 using InariOnline.Core.Rules;
@@ -9,6 +11,92 @@ namespace InariOnline.Tests
 {
     public class HardeningTests
     {
+        [Fact]
+        public void RoundRequestsRequireExactBodiesAndCurrentRound()
+        {
+            using var h = new SessionHarness();
+            var guest = h.AddClient(1);
+            h.StartGame();
+            int requests = 0;
+            h.Host.GatherRequested += _ => requests++;
+            h.Host.BossGoRequested += _ => requests++;
+            h.Host.CatchUpRequested += _ => requests++;
+            h.Host.BaselineSent += (_, _) => requests++;
+            var roundRequests = new[]
+            {
+                SimpleExtraMessages.GatherRequest(h.Host.RoundId), SimpleExtraMessages.BossGoRequest(h.Host.RoundId),
+                SimpleExtraMessages.CatchUpRequest(h.Host.RoundId), SimpleExtraMessages.StateSyncRequest(h.Host.RoundId)
+            };
+            foreach (var message in roundRequests)
+            {
+                byte[] otherRound = (byte[])message.Clone();
+                otherRound[1]++;
+                guest.Session.SendControl(otherRound);
+                guest.Session.SendControl(message.Take(1).ToArray());
+                guest.Session.SendControl(message.Append((byte)0).ToArray());
+            }
+            h.Network.DeliverAll();
+            Assert.Equal(0, requests);
+            Assert.Equal(8, h.Host.InvalidPackets);
+            foreach (var message in roundRequests) guest.Session.SendControl(message);
+            h.Network.DeliverAll();
+            Assert.Equal(4, requests);
+        }
+
+        [Fact]
+        public void RulesVersionAndBooleanEncodingAreStrict()
+        {
+            var writer = new PacketWriter();
+            new SessionRules().Write(writer);
+            foreach (byte version in new byte[] { 22, 24 })
+            {
+                var reader = new PacketReader(writer.ToArray());
+                Assert.False(SessionRules.TryRead(ref reader, out _, version));
+                using var h = new SessionHarness();
+                var c = h.AddClient(1, o => o.ProtocolVersion = version);
+                Assert.Equal(JoinRejectReason.VersionMismatch, c.Session.LastJoinRejection);
+            }
+            var current = new PacketReader(writer.ToArray());
+            Assert.True(SessionRules.TryRead(ref current, out _, GameBuildCatalog.ProtocolVersion));
+            Assert.False(PlayerReadyMsg.TryDecode(new PacketReader(new byte[] { 2 }), out _));
+            Assert.False(PlayerReadyMsg.TryDecode(new PacketReader(new byte[] { 1, 0 }), out _));
+            Assert.False(JoinRejectedMsg.TryDecode(new PacketReader(new byte[] { 255, 0, 0 }), out _));
+            Assert.False(ChatSendMsg.TryDecode(new PacketReader(new byte[] { 1, 0, 0xFF }), out _));
+        }
+
+        [Fact]
+        public void InvalidHostRulesTeleportAndEntityStateHaveNoApplicationSideEffects()
+        {
+            using var h = new SessionHarness();
+            var guest = h.AddClient(1);
+            h.StartGame();
+            int teleports = 0, checkpoints = 0;
+            guest.Session.CatchUpTeleportReceived += _ => teleports++;
+            guest.Session.CheckpointConfirmed += _ => checkpoints++;
+            var badRules = new SessionRules { DeathPenaltyBaseSeconds = float.NaN };
+            Assert.False(h.Host.BroadcastRulesUpdate(badRules));
+            h.Host.SendControl(1, new RulesUpdateMsg { RoundId = h.Host.RoundId, Rules = badRules }.Encode());
+            h.Host.SendControl(1, new RulesUpdateMsg { RoundId = h.Host.RoundId, Rules = new SessionRules { BalanceMode = (CoopBalanceMode)255 } }.Encode());
+            h.Host.SendControl(1, new RulesUpdateMsg { RoundId = h.Host.RoundId, Rules = new SessionRules { ForceTeleportCountdownSeconds = 1e10f } }.Encode());
+            h.Host.SendControl(1, new CatchUpTeleportMsg { RoundId = h.Host.RoundId, ReservationId = 1, SceneName = "A", X = 1e7f }.Encode());
+            h.Host.SendControl(1, new CatchUpTeleportMsg { RoundId = h.Host.RoundId, ReservationId = 2, SceneName = "../B" }.Encode());
+            h.Host.SendControl(1, new RespawnActivatedMsg { RoundId = h.Host.RoundId, Index = 1, SceneName = "A", X = float.PositiveInfinity }.Encode());
+
+            var extra = new PacketWriter();
+            extra.WriteByte(0);
+            extra.WriteFloat(10);
+            extra.WriteFloat(float.NaN);
+            extra.WriteUInt(3);
+            h.Host.BroadcastSpawn(new EntitySpawnMsg { EntityId = 100, SceneId = "A", Archetype = 10, InitialState = extra.ToArray() });
+            h.HostGame.Entities.Add(new EntitySnapshot { EntityId = 100, Archetype = 10, Extra = extra.ToArray() });
+            h.TickAll(1f / 60f, 3);
+            Assert.Equal(0, teleports + checkpoints);
+            Assert.Equal(3f, guest.Session.Rules.DeathPenaltyBaseSeconds);
+            Assert.Empty(guest.Game.Spawns);
+            Assert.Empty(guest.Game.Snapshots);
+            Assert.Equal(8, guest.Session.InvalidPackets);
+        }
+
         [Fact]
         public void Host_RateLimits_Chat_Input_BaselineRequests_And_Counts_Drops()
         {
@@ -30,7 +118,7 @@ namespace InariOnline.Tests
             long before = h.Host.RateLimitedPackets;
             for (int i = 0; i < 300; i++)
             {
-                var frame = new InputFrame { Seq = (ushort)(i + 1), ClientTick = (ushort)i, Samples = new[] { new InputSample { Seq = (ushort)(i + 1), MoveX = 10 } } };
+                var frame = new InputFrame { RoundId = h.Host.RoundId, Seq = (ushort)(i + 1), ClientTick = (ushort)i, Samples = new[] { new InputSample { Seq = (ushort)(i + 1), MoveX = 10 } } };
                 c.Endpoint.Send(0, PacketChannel.Input, PacketDelivery.UnreliableSequenced, frame.Encode());
             }
             h.Network.DeliverAll();
@@ -42,7 +130,7 @@ namespace InariOnline.Tests
             int baselineSends = 0;
             h.Host.BaselineSent += (pid, reason) => baselineSends++;
             long beforeBase = h.Host.RateLimitedPackets;
-            var req = new byte[] { (byte)MsgId.StateSyncRequest };
+            var req = SimpleExtraMessages.StateSyncRequest(h.Host.RoundId);
             c.Endpoint.Send(0, PacketChannel.Control, PacketDelivery.ReliableOrdered, req);
             c.Endpoint.Send(0, PacketChannel.Control, PacketDelivery.ReliableOrdered, req);
             h.Network.DeliverAll();
@@ -106,7 +194,7 @@ namespace InariOnline.Tests
 
             AddMsg("JoinRequest", new JoinRequestMsg { ModVersion = "0.1.0", GameBuildHash = 7, ClientNonce = 9, PreferredSlot = 1, PasswordProof = new byte[8] }.Encode(), r => (JoinRequestMsg.TryDecode(r, out var m), m));
             AddMsg("JoinAccepted", new JoinAcceptedMsg { PlayerId = 1, Slot = 1, HostTick = 3, RejoinToken = new byte[16], Rules = new SessionRules() }.Encode(), r => (JoinAcceptedMsg.TryDecode(r, out var m), m));
-            AddMsg("BeginLoad", new BeginLoadMsg { SceneId = "SceneX", Mode = 1 }.Encode(), r => (BeginLoadMsg.TryDecode(r, out var m), m));
+            AddMsg("BeginLoad", new BeginLoadMsg { RoundId = 1, SceneId = "SceneX", Mode = 1 }.Encode(), r => (BeginLoadMsg.TryDecode(r, out var m), m));
             AddMsg("StartSession", new StartSessionMsg { StartHostTick = 1, RoundId = 2, CombatRound = 3, CombatConnection = 4, Rules = new SessionRules() }.Encode(), r => (StartSessionMsg.TryDecode(r, out var m), m));
             AddMsg("Snapshot", new Snapshot { Tick = 1, Seq = 2, SceneHash = 3, Players = new[] { new PlayerSnapshot { PlayerId = 0, PosX = 1, PosY = 2 } }, Entities = new[] { new EntitySnapshot { EntityId = 5, Archetype = 10, PosX = 3, PosY = 4, Extra = new byte[] { 1, 2, 3 } } } }.Encode(), r => (Snapshot.TryDecode(r, out var m), m));
             AddMsg("EntitySpawn", new EntitySpawnMsg { EntityId = 1, Archetype = 10, PrefabKey = "enemy", InitialState = new byte[] { 1 } }.Encode(), r => (EntitySpawnMsg.TryDecode(r, out var m), m));
@@ -122,7 +210,7 @@ namespace InariOnline.Tests
             AddMsg("TeamRespawn", new TeamRespawnMsg { RoundId = 1, Generation = 1, DeathId = 3 }.Encode(), r => (TeamRespawnMsg.TryDecode(r, out var m), m));
             AddMsg("RulesUpdate", new RulesUpdateMsg { Rules = new SessionRules() }.Encode(), r => (RulesUpdateMsg.TryDecode(r, out var m), m));
             AddMsg("CombatAttack", new CombatAttackMsg { Shape = 1, X = 1, Y = 2, Damage = 3, Facing = 1, AttackType = 2, P1 = 0.1f, P3 = 2f }.Encode(), r => (CombatAttackMsg.TryDecode(r, out var m), m));
-            AddMsg("PlayerHurt", new PlayerHurtMsg { Damage = 5, KnockbackPower = 2, KnockbackDuration = 0.2f, DirectionX = -1, SourceX = 9, SourceY = 8, AttackType = 11 }.Encode(), r => (PlayerHurtMsg.TryDecode(r, out var m), m));
+            AddMsg("PlayerHurt", new PlayerHurtMsg { Target = 1, Damage = 5, KnockbackPower = 2, KnockbackDuration = 0.2f, DirectionX = -1, SourceX = 9, SourceY = 8, AttackType = 11 }.Encode(), r => (PlayerHurtMsg.TryDecode(r, out var m), m));
             AddMsg("CombatScene", new CombatSceneMsg { Round = 1, Connection = 2, SceneHash = 3, Visit = 4 }.Encode(), r => (CombatSceneMsg.TryDecode(r, out var m), m));
             AddMsg("AvatarState", new AvatarStateMsg { PlayerId = 1, Seq = 2, Flags = 1, SceneHash = 3, SceneName = "S", PosX = 1, PosY = 2, Hp = 5, Stamina = 6, RoundId = 1, CombatRound = 2, CombatConnection = 3, CombatVisit = 4, CombatTimeMs = 5 }.Encode(), r => (AvatarStateMsg.TryDecode(r, out var m), m));
             AddMsg("ChatBroadcast", new ChatBroadcastMsg { Sender = 1, Text = "hello" }.Encode(), r => (ChatBroadcastMsg.TryDecode(r, out var m), m));

@@ -280,7 +280,7 @@ public interface ISteamGateway {
 
 ### 5.4 隧道握手
 
-v22 使用 Pump v3。`PumpHello` 布局为 `magic("IOP1") | type=0x01 | pumpVersion(u16) | lobbyId(u64) | sessionNonce(u64) | clientNonce(u64) | gameFingerprintTag(8 bytes) | modVersionLen(u8)+utf8 | proofLen(u8)+proof`。密码校验值长度为 0 或 8 字节。
+应用协议 v23 使用 Pump v3。`PumpHello` 布局为 `magic("IOP1") | type=0x01 | pumpVersion(u16) | lobbyId(u64) | sessionNonce(u64) | clientNonce(u64) | gameFingerprintTag(8 bytes) | modVersionLen(u8)+utf8 | proofLen(u8)+proof`。密码校验值长度为 0 或 8 字节。
 
 `PumpWelcome`：`magic | type=0x02 | playerId(u8) | pumpToken(16 bytes) | hostTick(u32)`。
 `PumpReject`：`magic | type=0x03 | reasonCode(u8) | messageLen(u16)+utf8`。
@@ -387,29 +387,33 @@ netManager.Connect("127.0.0.1", listenPort, pumpTokenHex); // key 用于房主 L
 | ID | 名称 | 方向 | 主要字段 |
 |---|---|---|---|
 | 0x10 | JoinRequest | C→H | `protoVersion, modVersion, gameBuildHash, clientNonce, preferredSlot, rejoinToken, passwordProof` |
-| 0x11 | JoinAccepted | H→C | `playerId, slot, tickRate, snapshotHz, hostTick, rejoinToken(16B), rules` |
+| 0x11 | JoinAccepted | H→C | `protoVersion, playerId, slot, tickRate, snapshotHz, hostTick, rejoinToken(16B), rules` |
 | 0x13 | JoinRejected | H→C | `reason, message` |
 | 0x14 | PlayerReady | C→H | `ready(bool)` |
 | 0x15 | LoadingState | C→H | `sceneId, progress(0–100), loaded(bool)` |
-| 0x16 | BeginLoad | H→C | `sceneId, mode, hostTick` |
-| 0x17 | LoadComplete | C→H | `sceneId, ok` |
+| 0x16 | BeginLoad | H→C | `roundId, sceneId, mode, hostTick, includesStory(bool)` |
+| 0x17 | LoadComplete | C→H | `roundId, sceneId, ok(bool), failure` |
 | 0x18 | StartSession | H→C | `startHostTick, roundId, combatRound, combatConnection, rules` |
 | 0x19 | Kick | H→C | `playerId, reason` |
 | 0x1A | SessionEnd | H→C | `reason`（房主正常结束） |
-| 0x1B | StateSyncRequest | C→H | 请求全量基线（丢包严重或纠偏失败时） |
+| 0x1B | StateSyncRequest | C→H | `roundId` |
 | 0x75 | HostMigrating | H→C | `nextHostSteamId, reason`（移交准备记录摘要） |
 | 0x76 | TeamRespawn | H→C | `roundId, generation, deathId` |
 | 0x79 | CombatScene | 双向 | 声明战斗场景与在场代次 |
 | 0x7A | CatchUpArrival | C→H | `roundId, reservationId, landed, avatarSequence` |
 | 0x7B | DeathState | C→H | `roundId, deathId, state` |
+| 0x69 | StorySyncData | H→C | `roundId`、保存点、场景与完整解锁/剧情集合 |
+| 0x6B | ReturnToLobby | H→C | `roundId, code, reason` |
+| 0x72 | RulesUpdate | H→C | `roundId, rules`（大厅中回合号为 0） |
+| 0x7C | StorySyncAck | C→H | `roundId` |
 
 **LiteNetLib 通道 1 · Events（可靠有序）**
 
 | ID | 名称 | 方向 | 主要字段 |
 |---|---|---|---|
-| 0x34 | EntitySpawn | H→C | `entityId, archetype, prefabKey, ownerPlayerId, sceneId, spawnTick, initialState` |
-| 0x35 | EntityDespawn | H→C | `entityId, reason` |
-| 0x36 | GameEvent | H→C | `eventType, entityId, sourcePlayerId, tick, payload(按类型)` |
+| 0x34 | EntitySpawn | H→C | `roundId, entityId, archetype, prefabKey, ownerPlayerId, sceneId, spawnTick, initialState` |
+| 0x35 | EntityDespawn | H→C | `roundId, entityId, reason` |
+| 0x36 | GameEvent | H→C | `roundId, eventId, eventType, entityId, sourcePlayerId, tick, payload(按类型)` |
 | 0x60 | ChatMessage | 双向 | `sender, text`（可选） |
 | 0x70 | DebugCommand | 双向 | 仅测试构建启用 |
 
@@ -427,13 +431,13 @@ netManager.Connect("127.0.0.1", listenPort, pumpTokenHex); // key 用于房主 L
 |---|---|---|---|
 | 0x20 | InputFrame | C→H | 见 §6.4 |
 
-**LiteNetLib 通道 4 · Baseline（可靠无序）**
+**LiteNetLib 通道 4 · Baseline（可靠有序）**
 
 | ID | 名称 | 方向 | 主要字段 |
 |---|---|---|---|
-| 0x31 | BaselineBegin | H→C | `baselineId, hostTick, uncompressedSize, crc32, chunkCount, compressed(bool)` |
-| 0x32 | BaselineChunk | H→C | `baselineId, index, data(≤1000 bytes)` |
-| 0x33 | BaselineEnd | H→C | `baselineId, hostTick` |
+| 0x31 | BaselineBegin | H→C | `roundId, baselineId, hostTick, uncompressedSize, crc32, chunkCount, compressed(bool)` |
+| 0x32 | BaselineChunk | H→C | `roundId, baselineId, index, data(≤1000 bytes)` |
+| 0x33 | BaselineEnd | H→C | `roundId, baselineId, hostTick` |
 
 **其他**
 
@@ -449,11 +453,13 @@ netManager.Connect("127.0.0.1", listenPort, pumpTokenHex); // key 用于房主 L
 
 ```
 Snapshot {
+  u32 roundId;
   u32 tick;                 // 房主模拟 tick
   u16 seq;                  // 快照序号，每发送一次 +1（用于纠正/重连定位）
   u16 baselineTick;         // 本快照相对哪个已确认状态计算（v1 为全量，填 0）
   u16 lastProcessedInputSeq;// 房主已处理的本客人最新输入序号（用于纠偏）
-  u64 hostTimeMs;           // 房主单调时钟，用于时钟同步
+  u64 hostTimeMs;           // 房主非缩放时钟
+  u32 sceneHash;
   u8  playerCount;
   PlayerState[playerCount];
   u8  entityCount;          // 不超过本帧预算
@@ -483,12 +489,13 @@ EntityState {               // 按 archetype 变化，头部 12 字节
 
 - 动态实体（玩家、敌人、Boss、投射物、移动平台）每帧发送；静态/低频实体只在 `EntitySpawn`、`GameEvent` 或基线中同步，不占每帧预算。
 - 单帧预算默认 1000 字节（见 §12）。超出时按优先级挑选：玩家 > 当前 Boss > 玩家附近 15 单位内的敌人/投射物 > 其他；未入选的实体顺延到后续快照，保证每个活跃实体至少每 3 帧更新一次。
-- 快照不保证到达；客户端忽略 `seq` 不大于已处理值的包。发现连续 10 个快照缺失或 500 ms 无快照时，可发 `StateSyncRequest` 请求基线（限频 1 次/5 s）。
+- 客人仅在进行中的回合应用当前回合快照，使用可回绕的序号丢弃旧快照。连续 500 毫秒无快照时请求基线，房主每名客人每 5 秒最多处理一次。
 
 ### 6.4 InputFrame 结构
 
 ```
 InputFrame {
+  u32 roundId;
   u16 seq;                  // 客人输入序号，单调递增
   u16 clientTick;           // 客人本地 tick（诊断/估计用）
   u8  samples;              // 冗余样本数，默认 4（含当前）
@@ -572,11 +579,11 @@ if |e| > 2.0 单位（严重偏差/瞬移）: 硬纠正到权威位置并清空�
 
 ### 7.5 基线、加入与迟到加入
 
-- 触发时机：首次加入、重连、客人主动 `StateSyncRequest`、场景切换完成、客人上报严重偏差。
-- 内容：`hostTick`、场景 ID、所有玩家完整状态、全部活跃实体（含静态实体与检查点/门/已拾取物状态）、进行中的 Boss 阶段/计时器、随机数状态（如需要本地表现）、房主规则配置。
-- 传输：序列化 → 可选 Deflate 压缩 → `BaselineBegin` → 多个 `BaselineChunk`（每片 ≤ 1000 字节，可靠无序，按 `chunkCount` 与位图重组，超时 10 s）→ `BaselineEnd`。发送方对分片限速（每 tick 最多 8 片），避免阻塞快照。
-- 客人收到完整基线后：清空实体表，按基线重建/校正所有对象，恢复快照处理；其间到达的快照暂存，基线应用后只处理 `tick` 更新的快照。
-- 加入时机策略（v1）：只允许在**大厅阶段**和**检查点/非战斗安全态**加入；Boss 战、过场、场景切换中不允许新加入（`io_join=0` 或返回 `GameInProgress`）。迟到加入从当前检查点出生。
+- 房主在开局或迟到加入时发送基线，并按当前回合响应 `StateSyncRequest`。当前 Unity 适配器的基线内容是 UTF-8 场景名，实体状态随快照更新。
+- 通道 4 可靠有序发送 `BaselineBegin`、`BaselineChunk`、`BaselineEnd`。每片最多 1000 字节，每份最多 256 片（256000 字节）。接收端仅保留一份重组缓冲，收齐后校验长度、回合、基线号、房主 tick 与 CRC32。
+- 缺初始基线、快照超时或重组失败会触发恢复。请求等候 4 秒，重组自 Begin 起最多 3 秒。请求按 5、10、20 秒逐步退避，最多 4 次，耗尽后记录错误。同轮后续收到有效基线可恢复。
+- 回到大厅或断开时清理重组缓冲、请求状态和快照序号。回合号随快照、事件、基线与需要回合上下文的控制消息传输。
+- 会话加载阶段暂拒加入。游戏进行中获准的迟到客人收到当前回合的 `StartSession` 和剧情/基线，进入临时档沿用迟到加入流程。
 
 ### 7.6 断线检测与重连（概要，细节见 M7 SOP）
 
@@ -648,10 +655,10 @@ internal static class Patch_GetMove {
 
 ### 8.5 场景与加载
 
-- 场景标识：`sceneId = 场景资源名 + 玩法模式后缀`（若同一场景有多种入口）；写入 `BeginLoad`。
-- 流程：房主决定切场景 → 广播 `BeginLoad` 并设大厅 `io_state=loading`、`io_join=0` → 房主执行原生加载 → 客人收到后调用同一加载入口（必要时先隐藏加载 UI 的联机提示）→ 各自完成后发 `LoadComplete` → 房主等所有客人（超时 60 s，超时者踢出）→ 房主构建场景实体表并发送基线 → 广播 `StartSession`（带 `startHostTick`）→ 恢复输入/快照。
+- 房主确认关卡就绪后分配 `RoundId` 并发送 `BeginLoad`。客人用同一回合号接收剧情，通过 `StorySyncAck` 确认完整数据；单份剧情上限 64 KiB，未确认的发送每 5 秒重试。
+- 客人持有已准备的 #99、目标场景已激活、场景切换结束且主角可用时回 `LoadComplete(ok)`。房主收到本轮全部有效成功回执后发送 `StartSession`，随后发送基线。场景无效、进档失败、取消和超时均有独立失败码。没有成功客人时，加载失败或 60 秒超时可使房间退回大厅。仅部分客人失败时，其余已加载客人可以继续，失败客人可以重连。
 - 过场动画：房主触发，广播 `CutsceneStarted`；客人本地播放对应过场。跳过规则见 §9.4。
-- 存档：联机会话不写单机存档；会话结束后回到主菜单，不改变玩家本地进度（v1）。如果产品上需要“通关解锁”，在 M7 作为独立设计项评审。
+- 客人只向本次拥有的 #99 写入剧情和进度。房主经过加载页退出时保持回合退出待完成状态，标题加载完成后发送 `ReturnToLobby`，客人释放 #99 并保留房间资格。
 
 ---
 
@@ -698,7 +705,11 @@ internal static class Patch_GetMove {
 - 房主从伤害对象解析攻击者。攻击者拥有至少一层记号时可以引爆全部层数；消费在原生成功重置后提交。超时和阶段切换的原生重置同样清理归属。
 - 投掷特效读取原生苦无预制件的精灵，在独立的显示对象池播放。闪现只上报本次成功调用的起止点。
 
-#### v22 战斗与回合消息
+#### 战斗与回合消息（v23）
+
+- `GameBuildCatalog.ProtocolVersion` 统一驱动大厅公告、加入握手和规则解码门禁。v22 以及其他版本无法进入 v23 会话。布尔字段只接受 0 和 1，控制与事件消息必须完整消费对应负载。
+- `GatherRequest`、`BossGoRequest`、`CatchUpRequest`、`StateSyncRequest` 和 `StorySyncAck` 的负载为一个 `u32` 回合号。召集响应、邀请、结果、状态也带回合号。
+- 网络时钟使用 Unity 的非缩放时间。房主按固定网络步长推进，每帧最多补 8 步并合并快照发送；客人每帧最多采一个新输入，保留发送间隔的小数余量。
 
 - `StartSession` 依次编码 `StartHostTick`、规则回合号 `RoundId`、`CombatRound` 与 `CombatConnection`（均为小端 `u32`），随后是 `SessionRules`。`AvatarState` 在姿态字段之后依次编码 `RoundId`、`CombatRound`、`CombatConnection`、`CombatVisit` 和 `CombatTimeMs`（均为小端 `u32`）。房主只用当前代次内新鲜、可见且存活的姿态授权结算。
 - 控制通道上的 `CombatScene`（`0x79`）声明本次在场代次，场景哈希为 0 表示离开或切图。`CatchUpArrival` 使用 `0x7A`，`DeathState` 使用 `0x7B`。[剧情、死亡与检查点](gameplay-rules-v21.md)
@@ -748,7 +759,7 @@ UI 只调用 `SessionController` 与 `LobbyService` 的接口，不直接操作 
 1. 联机会话处于 `Loading` 或 `InGame` 时开启语音，按住说话键（默认 `V`）启动 `StartVoiceRecording()`。
 2. 每帧调用 `GetVoice` 取压缩数据。松开说话键后调用 `StopVoiceRecording()`，继续读到录音结束。关闭开关或结束本轮时丢弃尾音。
 3. 大于 900 字节的压缩块按 900 字节切分。完整帧使用 LNL 通道 6 的 `Sequenced` 队列，分片使用同一通道的 `ReliableUnordered` 队列，重传与完整帧的发送独立。可靠发送窗口外每连接最多保留 32 个待发分片。
-4. 联机协议 v22 使用语音包版本 2。客户端须使用联机协议 v22 才能加入。小端布局为 `version:u8 kind:u8 flags:u8 sender:u8 frameId:u64 seq:u16 fragIndex:u16 fragCount:u16 payloadLen:u16 streamId:u32 payload`。
+4. 联机协议 v23 使用语音包版本 2。客户端须使用联机协议 v23 才能加入。小端布局为 `version:u8 kind:u8 flags:u8 sender:u8 frameId:u64 seq:u16 fragIndex:u16 fragCount:u16 payloadLen:u16 streamId:u32 payload`。
 
 ### 11.2 转发拓扑
 

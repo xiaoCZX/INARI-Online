@@ -64,16 +64,46 @@ namespace InariOnline.Core.Net
     /// <summary>客人侧游戏接口。</summary>
     public interface IClientGame
     {
-        void OnSessionStarted(byte localPlayerId, SessionRules rules);
+        void OnSessionStarted(byte localPlayerId, StartSessionMsg msg);
         InputSample SampleInput(ushort seq, ushort clientTick);
         void ApplySnapshot(Snapshot snap);
-        void ApplyBaseline(byte[] baseline);
+        bool ApplyBaseline(byte[] baseline);
         void OnEvent(GameEventMsg ev);
         void OnEntitySpawn(EntitySpawnMsg msg);
         void OnEntityDespawn(EntityDespawnMsg msg);
-        void OnBeginLoad(BeginLoadMsg msg); // 返回后 ClientSession 自动发送 LoadComplete
-        void OnLoadingState(string sceneId, byte progress);
+        void OnBeginLoad(BeginLoadMsg msg);
+        ClientLoadState PollLoad();
+        bool AcceptStorySync(StorySyncMsg msg);
+        void OnRoundEnded();
         void OnSessionEnded(DisconnectReasonCode reason, string message);
+    }
+
+    public enum ClientLoadState
+    {
+        Pending,
+        Ready,
+        InvalidScene,
+        EntryFailed,
+        Cancelled
+    }
+
+    public sealed class HostRoundSceneState
+    {
+        private enum Phase { Title, Gameplay, ExitPending }
+        private Phase _phase;
+        public bool InRound => _phase != Phase.Title;
+        public bool ExitPending => _phase == Phase.ExitPending;
+
+        public bool Observe(bool inGameScene, bool titleReady)
+        {
+            if (inGameScene) _phase = Phase.Gameplay;
+            else if (InRound) _phase = Phase.ExitPending;
+            if (!ExitPending || !titleReady) return false;
+            Reset();
+            return true;
+        }
+
+        public void Reset() => _phase = Phase.Title;
     }
 
     public enum SessionState
@@ -90,6 +120,7 @@ namespace InariOnline.Core.Net
     {
         /// <summary>ushort 序号回绕比较：a 是否比 b 新。</summary>
         public static bool IsNewer(ushort a, ushort b) => (short)(a - b) > 0;
+        public static bool IsNewer(uint a, uint b) => unchecked((int)(a - b)) > 0;
     }
 
     public static class Crc32

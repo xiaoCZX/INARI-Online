@@ -79,13 +79,14 @@ public interface IGameAdapter {
  │ ───────────────────────────────────────────────► │
  │  JoinRequest{proto, mod, gameBuild, clientNonce, preferredSlot=0, rejoinToken=null}  [Control,可靠]
  │ ───────────────────────────────────────────────► │  校验 proto/gameBuild/人数/状态
- │ ◄─────────────────────────────────────────────── │  JoinAccepted{playerId, slot, sessionConfig, hostTick}
- │  PlayerReady{false} → 等待房主流程               │
- │  LoadingState{sceneId, progress, loaded}         │
- │ ◄─────────────────────────────────────────────── │  BeginLoad{sceneId, mode, hostTick}
- │ ───────────────────────────────────────────────► │  LoadComplete{sceneId, ok}
- │ ◄─────────────────────────────────────────────── │  [基线: Begin/Chunk.../End]  [Baseline,可靠无序]
- │ ◄─────────────────────────────────────────────── │  StartSession{startHostTick, rules}  [Control]
+ │ ◄─────────────────────────────────────────────── │  JoinAccepted{protoVersion, playerId, slot, ..., rules}
+ │  PlayerReady{ready}                             │
+ │ ◄─────────────────────────────────────────────── │  BeginLoad{roundId, sceneId, mode, hostTick, includesStory}
+ │ ◄─────────────────────────────────────────────── │  StorySyncData{roundId, ...}
+ │ ───────────────────────────────────────────────► │  StorySyncAck{roundId}
+ │ ───────────────────────────────────────────────► │  LoadComplete{roundId, sceneId, ok, failure}
+ │ ◄─────────────────────────────────────────────── │  StartSession{startHostTick, roundId, ..., rules}
+ │ ◄─────────────────────────────────────────────── │  [基线: Begin/Chunk.../End]  [Baseline,可靠有序]
  │  InputFrame 每帧 →                                │  Snapshot 20Hz ← / GameEvent ←
 ```
 
@@ -110,15 +111,15 @@ public sealed class HostSession {
 }
 ```
 
-- **tick 驱动**：`Tick(dt)` 用固定步长 1/60 s 的累加器（最多执行 1 次 tick/帧，避免追帧），`hostTick` 递增；每次 tick：
+- **tick 驱动**：房主在每帧用非缩放时间推进网络时钟和固定步长累加器，最多执行 8 次网络 tick，快照按帧合并。每次 tick：
   1. 对每个已连接客人：从输入环取出本 tick 的 `InputSample`（缺失则重复上一帧，超过 250 ms 无新输入则用中性输入），调用 `adapter.HostApplyInput`；记录 `lastProcessedInputSeq`。
   2. 执行模拟（真实游戏中由原生 Update 驱动；`HostSession.Tick` 只负责在正确时机应用输入与采集状态，不重复驱动游戏循环。`StubGameAdapter` 在 `HostApplyInput` 内推进）。
   3. 每 `tickRate / snapshotHz` 个 tick 调用 `SendSnapshots()`。
 - **输入环**：`InputFrame.samples` 逆序（最新在前）写入按 `seq` 索引的环形结构；重复/过旧（`seq <= lastProcessedSeq - 16`）丢弃；乱序在窗口内按 `seq` 填补。接收限频：每客人输入包 ≤ 120/s，超出丢弃并计数。
 - **快照**：`HostCollectPlayers` 必发；`HostCollectEntities(budget)` 返回本帧预算内的实体列表（预算默认 1000 字节，按 archetype 估计序列化大小）；超过预算的实体顺延，用轮转游标保证公平。快照通过 `Snapshots` 通道 `Sequenced` 发送，单包 ≤ 1000 字节；组装后若超过 1000 字节，裁剪低优先级实体并重试一次，仍超则只发玩家并记录警告。
 - **事件**：`BroadcastEvent(GameEvent ev)` 进可靠通道；事件按 `hostTick` 排序发送；高频事件（如同帧 50 个伤害）合并为批量事件或限流，避免可靠通道积压（超过 64 条/帧时合并同类）。所有事件带单调 `eventId` 便于日志关联。
-- **基线**：`SendBaseline(PlayerId to)` 由 `StateSyncRequest`、场景加载完成、重连触发；同一玩家同一时刻只允许一个基线任务；生成后分片发送（每 tick 最多 8 片，`BaselineChunk` 经通道 4）；客户端按 `baselineId` 重组。发送期间如有新请求，取消旧任务。
-- **加载门**：进入 `Loading` 后广播 `BeginLoad`；收到全部 `LoadComplete(ok)`（60 s 超时）后房主发送基线 → `StartSession` → `InGame`；超时/失败者 `Kick` 并关闭其连接，继续其他玩家（单人也可继续）。
+- **基线**：开局、迟到加入和 `StateSyncRequest` 触发当前回合的基线发送。通道 4 可靠有序，单份最多 256000 字节，每片最多 1000 字节。
+- **加载门**：`BeginLoad` 分配回合号。客人完成 #99 准备和场景加载后回执，启用剧情传输时房主还要收到剧情确认。加载超时为 60 秒；全部未完成时回房间，有成功客人时允许他们继续。
 - **踢人/关闭**：`Kick(id, reason)` 发 `Kick` 后关闭；房主正常关闭发 `SessionEnd`，再按顺序清理。
 
 ### 3.2 客人侧
@@ -132,8 +133,8 @@ public sealed class ClientSession {
 ```
 
 - **输入发送**：每帧（或按 `InputHz` 节流）从 `adapter.ClientSampleInput` 取当前样本，附带最近 `InputRedundancy-1` 个旧样本组成 `InputFrame`，经通道 3 发送；本地历史环保存 `(seq, 预测状态)` 供预测纠偏使用（M5 接入真实状态，M4 用 Stub 位置）。
-- **快照处理**：记录 `lastSnapshotSeq`/`lastSnapshotTick`；丢弃旧包；将快照交给 `adapter.ClientApplySnapshot`；每 500 ms 统计一次快照间隔/丢失率；若 500 ms 无快照或连续丢 10 个，发 `StateSyncRequest`（限频 5 s 一次），并在 UI/日志提示。
-- **基线处理**：收到 `BaselineBegin` 时创建重组缓冲；`BaselineChunk` 写到对应索引（重复分片忽略）；收齐且 `BaselineEnd` 到达后按 `baselineId` 校验、可选解压、CRC32 校验，然后 `adapter.ClientApplyBaseline`；重组超时 10 s 则丢弃并发起重试（最多 3 次）。
+- **快照处理**：仅应用当前进行中回合的有效快照，使用可回绕序号丢弃同轮旧包。若 500 毫秒无快照或初始基线缺失，发 `StateSyncRequest`。
+- **基线处理**：等待请求响应和重组分别超时（4 秒、3 秒）。校验回合、基线号、分片长度及 CRC32；失败时退避重试。最多发 4 次请求，耗尽后记录错误。
 - **握手超时**：`JoinRequest` 10 s 无响应、`BeginLoad` 60 s 未完成、`StartSession` 未到 → 断开并显示原因。
 - **Ping**：测试阶段每 1 s 发 `Ping{clientSendTimeMs}`，收到 `Pong` 计算应用层 RTT 并显示；不作为时钟同步依据。
 

@@ -1,41 +1,45 @@
 using System;
+using System.Text;
 using InariOnline.Core.Rules;
 namespace InariOnline.Core.Protocol
 {
     /// <summary>召集（Gather）相关的控制消息，沿用 Control 通道可靠有序。</summary>
     public sealed class GatherInviteMsg
     {
+        public uint RoundId;
         public byte InviteId;
         public byte Summoner;
         public ushort RemainingMs;
         public byte[] Encode()
         {
             var w = new PacketWriter(8);
-            w.WriteByte((byte)MsgId.GatherInvite); w.WriteByte(InviteId); w.WriteByte(Summoner); w.WriteUShort(RemainingMs);
+            w.WriteByte((byte)MsgId.GatherInvite); w.WriteUInt(RoundId); w.WriteByte(InviteId); w.WriteByte(Summoner); w.WriteUShort(RemainingMs);
             return w.ToArray();
         }
         public static bool TryDecode(PacketReader r, out GatherInviteMsg msg)
         {
             msg = null;
-            if (!r.TryReadByte(out var id) || !r.TryReadByte(out var s) || !r.TryReadUShort(out var ms) || !r.IsAtEnd) return false;
-            msg = new GatherInviteMsg { InviteId = id, Summoner = s, RemainingMs = ms };
+            if (!r.TryReadUInt(out var round) || !r.TryReadByte(out var id) || !r.TryReadByte(out var s) || !ProtocolValidation.IsPlayerId(s) ||
+                !r.TryReadUShort(out var ms) || !r.IsAtEnd) return false;
+            msg = new GatherInviteMsg { RoundId = round, InviteId = id, Summoner = s, RemainingMs = ms };
             return true;
         }
     }
 
     public sealed class GatherResponseMsg
     {
+        public uint RoundId;
         public byte InviteId;
         public bool Accept;
         public byte[] Encode()
         {
-            var w = new PacketWriter(4); w.WriteByte((byte)MsgId.GatherResponse); w.WriteByte(InviteId); w.WriteBool(Accept); return w.ToArray();
+            var w = new PacketWriter(7); w.WriteByte((byte)MsgId.GatherResponse); w.WriteUInt(RoundId); w.WriteByte(InviteId); w.WriteBool(Accept); return w.ToArray();
         }
         public static bool TryDecode(PacketReader r, out GatherResponseMsg msg)
         {
             msg = null;
-            if (!r.TryReadByte(out var id) || !r.TryReadBool(out var acc) || !r.IsAtEnd) return false;
-            msg = new GatherResponseMsg { InviteId = id, Accept = acc };
+            if (!r.TryReadUInt(out var round) || !r.TryReadByte(out var id) || !r.TryReadBool(out var acc) || !r.IsAtEnd) return false;
+            msg = new GatherResponseMsg { RoundId = round, InviteId = id, Accept = acc };
             return true;
         }
     }
@@ -64,7 +68,8 @@ namespace InariOnline.Core.Protocol
             msg = null;
             if (!r.TryReadByte(out var pid) || !r.TryReadUShort(out var idx) || !r.TryReadFloat(out var x) || !r.TryReadFloat(out var y) ||
                 !r.TryReadString(ProtocolConstants.MaxStringBytes, out var scene) || !r.TryReadUInt(out var round) ||
-                !r.TryReadUShort(out var pose) || !r.TryReadString(ProtocolConstants.MaxStringBytes, out var checkpoint) || !r.IsAtEnd) return false;
+                !r.TryReadUShort(out var pose) || !r.TryReadString(ProtocolConstants.MaxStringBytes, out var checkpoint) || !r.IsAtEnd ||
+                !ProtocolValidation.IsSceneName(scene) || !ProtocolValidation.IsCheckpointPosition(x, y)) return false;
             msg = new RespawnActivatedMsg { PlayerId = pid, Index = idx, X = x, Y = y, SceneName = scene, RoundId = round, PoseSequence = pose, CheckpointId = checkpoint };
             return true;
         }
@@ -94,7 +99,7 @@ namespace InariOnline.Core.Protocol
             msg = null;
             if (!r.TryReadUShort(out var self) || !r.TryReadUShort(out var active) || !r.TryReadUShort(out var gap) ||
                 !r.TryReadInt(out var remaining) || !r.TryReadUShort(out var forceMs) || !r.TryReadByte(out var flags) ||
-                !r.TryReadUInt(out var round) || !r.IsAtEnd) return false;
+                !r.TryReadUInt(out var round) || !r.IsAtEnd || (flags & ~3) != 0 || remaining < -1 || remaining > byte.MaxValue) return false;
             msg = new CatchUpStateMsg { SelfIndex = self, ActiveIndex = active, Gap = gap, RemainingUses = remaining, ForceRemainingMs = forceMs, Flags = flags, RoundId = round };
             return true;
         }
@@ -123,7 +128,8 @@ namespace InariOnline.Core.Protocol
             msg = null;
             if (!r.TryReadFloat(out var x) || !r.TryReadFloat(out var y) || !r.TryReadByte(out var forced) ||
                 forced > 1 || !r.TryReadString(ProtocolConstants.MaxStringBytes, out var scene) || !r.TryReadUInt(out var round) ||
-                !r.TryReadULong(out var reservation) || !r.TryReadString(ProtocolConstants.MaxStringBytes, out var checkpoint) || !r.IsAtEnd) return false;
+                !r.TryReadULong(out var reservation) || reservation == 0 || !r.TryReadString(ProtocolConstants.MaxStringBytes, out var checkpoint) || !r.IsAtEnd ||
+                !ProtocolValidation.IsSceneName(scene) || !ProtocolValidation.IsCheckpointPosition(x, y)) return false;
             msg = new CatchUpTeleportMsg { X = x, Y = y, Forced = forced, SceneName = scene, RoundId = round, ReservationId = reservation, CheckpointId = checkpoint };
             return true;
         }
@@ -140,6 +146,7 @@ namespace InariOnline.Core.Protocol
 
     public sealed class GatherResolvedMsg
     {
+        public uint RoundId;
         public byte InviteId;
         public byte Responder;
         public bool Accepted;
@@ -151,7 +158,7 @@ namespace InariOnline.Core.Protocol
         public byte[] Encode()
         {
             var w = new PacketWriter(100);
-            w.WriteByte((byte)MsgId.GatherResolved); w.WriteByte(InviteId); w.WriteByte(Responder); w.WriteBool(Accepted);
+            w.WriteByte((byte)MsgId.GatherResolved); w.WriteUInt(RoundId); w.WriteByte(InviteId); w.WriteByte(Responder); w.WriteBool(Accepted);
             w.WriteBool(Teleported); w.WriteFloat(X); w.WriteFloat(Y); w.WriteByte(Reason);
             w.WriteString(SceneName ?? string.Empty, ProtocolConstants.MaxStringBytes);
             return w.ToArray();
@@ -159,10 +166,12 @@ namespace InariOnline.Core.Protocol
         public static bool TryDecode(PacketReader r, out GatherResolvedMsg msg)
         {
             msg = null;
-            if (!r.TryReadByte(out var id) || !r.TryReadByte(out var resp) || !r.TryReadBool(out var acc) || !r.TryReadBool(out var tp) ||
-                !r.TryReadFloat(out var x) || !r.TryReadFloat(out var y) || !r.TryReadByte(out var reason) ||
-                !r.TryReadString(ProtocolConstants.MaxStringBytes, out var scene) || !r.IsAtEnd) return false;
-            msg = new GatherResolvedMsg { InviteId = id, Responder = resp, Accepted = acc, Teleported = tp, X = x, Y = y, Reason = reason, SceneName = scene ?? string.Empty };
+            if (!r.TryReadUInt(out var round) || !r.TryReadByte(out var id) || !r.TryReadByte(out var resp) ||
+                !r.TryReadBool(out var acc) || (!ProtocolValidation.IsPlayerId(resp) && (resp != byte.MaxValue || acc)) ||
+                !r.TryReadBool(out var tp) || (tp && !acc) || !r.TryReadFloat(out var x) || !r.TryReadFloat(out var y) ||
+                !r.TryReadByte(out var reason) || reason > GatherResolveReason.Failed || !r.TryReadString(ProtocolConstants.MaxStringBytes, out var scene) || !r.IsAtEnd ||
+                !ProtocolValidation.IsCheckpointPosition(x, y) || ((tp || scene.Length != 0) && !ProtocolValidation.IsSceneName(scene))) return false;
+            msg = new GatherResolvedMsg { RoundId = round, InviteId = id, Responder = resp, Accepted = acc, Teleported = tp, X = x, Y = y, Reason = reason, SceneName = scene };
             return true;
         }
     }
@@ -170,20 +179,22 @@ namespace InariOnline.Core.Protocol
     /// <summary>房主→单个客人：该客人当前是否处于 BOSS 战、是否有进行中的 BOSS 战、可前往的目标（255=无）。</summary>
     public sealed class GatherStateMsg
     {
+        public uint RoundId;
         public bool SelfInBossFight;
         public bool BossActive;
         public byte GoTarget; // 0..3 或 255
         public byte[] Encode()
         {
             var w = new PacketWriter(8);
-            w.WriteByte((byte)MsgId.GatherState); w.WriteBool(SelfInBossFight); w.WriteBool(BossActive); w.WriteByte(GoTarget);
+            w.WriteByte((byte)MsgId.GatherState); w.WriteUInt(RoundId); w.WriteBool(SelfInBossFight); w.WriteBool(BossActive); w.WriteByte(GoTarget);
             return w.ToArray();
         }
         public static bool TryDecode(PacketReader r, out GatherStateMsg msg)
         {
             msg = null;
-            if (!r.TryReadBool(out var self) || !r.TryReadBool(out var active) || !r.TryReadByte(out var target) || !r.IsAtEnd) return false;
-            msg = new GatherStateMsg { SelfInBossFight = self, BossActive = active, GoTarget = target };
+            if (!r.TryReadUInt(out var round) || !r.TryReadBool(out var self) || !r.TryReadBool(out var active) ||
+                !r.TryReadByte(out var target) || (target != byte.MaxValue && !ProtocolValidation.IsPlayerId(target)) || !r.IsAtEnd) return false;
+            msg = new GatherStateMsg { RoundId = round, SelfInBossFight = self, BossActive = active, GoTarget = target };
             return true;
         }
     }
@@ -191,19 +202,21 @@ namespace InariOnline.Core.Protocol
     /// <summary>房主→所有客人：房间规则实时更新（平衡/死亡模式/惩罚/追赶/全员共同剧情）。</summary>
     public sealed class RulesUpdateMsg
     {
+        public uint RoundId;
         public SessionRules Rules;
         public byte[] Encode()
         {
             var w = new PacketWriter(128);
             w.WriteByte((byte)MsgId.RulesUpdate);
+            w.WriteUInt(RoundId);
             (Rules ?? new SessionRules()).Write(w);
             return w.ToArray();
         }
         public static bool TryDecode(PacketReader r, out RulesUpdateMsg msg)
         {
             msg = null;
-            if (!SessionRules.TryRead(ref r, out var rules) || !r.IsAtEnd) return false;
-            msg = new RulesUpdateMsg { Rules = rules };
+            if (!r.TryReadUInt(out var round) || !SessionRules.TryRead(ref r, out var rules) || !r.IsAtEnd) return false;
+            msg = new RulesUpdateMsg { RoundId = round, Rules = rules };
             return true;
         }
     }
@@ -240,8 +253,8 @@ namespace InariOnline.Core.Protocol
         {
             m = null;
             if (!CombatStamp.TryRead(ref r, out var stamp) || !r.TryReadUInt(out var frame) || !r.TryReadUInt(out var hostVisit) ||
-                !r.TryReadByte(out var shape) || !r.TryReadFloat(out var x) || !r.TryReadFloat(out var y) ||
-                !r.TryReadFloat(out var dmg) || !r.TryReadByte(out var facing) || !r.TryReadByte(out var at) ||
+                !r.TryReadByte(out var shape) || shape > KunaiTeleportShape || !r.TryReadFloat(out var x) || !r.TryReadFloat(out var y) ||
+                !r.TryReadFloat(out var dmg) || !r.TryReadByte(out var facing) || facing > 1 || !r.TryReadByte(out var at) || !CombatPolicy.IsGuestAttackType(at) ||
                 !r.TryReadFloat(out var p1) || !r.TryReadFloat(out var p2) || !r.TryReadFloat(out var p3) || !r.TryReadFloat(out var p4) ||
                 !r.TryReadFloat(out var p5) || !r.TryReadFloat(out var p6) || !r.TryReadFloat(out var p7) || !r.TryReadFloat(out var p8) ||
                 !r.IsAtEnd) return false;
@@ -274,10 +287,11 @@ namespace InariOnline.Core.Protocol
         public static bool TryDecode(PacketReader r, out PlayerHurtMsg m)
         {
             m = null;
-            if (!CombatStamp.TryRead(ref r, out var stamp) || !r.TryReadUInt(out var hostVisit) || !r.TryReadByte(out var target) ||
+            if (!CombatStamp.TryRead(ref r, out var stamp) || !r.TryReadUInt(out var hostVisit) || !r.TryReadByte(out var target) || target == 0 ||
+                !ProtocolValidation.IsPlayerId(target) ||
                 !r.TryReadFloat(out var dmg) || !r.TryReadFloat(out var kp) || !r.TryReadFloat(out var kd) ||
                 !r.TryReadFloat(out var dir) || !r.TryReadFloat(out var sx) || !r.TryReadFloat(out var sy) ||
-                !r.TryReadByte(out var at) || !r.IsAtEnd) return false;
+                !r.TryReadByte(out var at) || at > 17 || !r.IsAtEnd) return false;
             m = new PlayerHurtMsg { Stamp = stamp, HostVisit = hostVisit, Target = target, Damage = dmg, KnockbackPower = kp, KnockbackDuration = kd, DirectionX = dir, SourceX = sx, SourceY = sy, AttackType = at };
             return true;
         }
@@ -323,7 +337,8 @@ namespace InariOnline.Core.Protocol
         public static bool TryDecode(PacketReader r, out ShurikenFxMsg m)
         {
             m = null;
-            if (!r.TryReadByte(out var owner) || !r.TryReadByte(out var kind) || !CombatStamp.TryRead(ref r, out var stamp) ||
+            if (!r.TryReadByte(out var owner) || !ProtocolValidation.IsPlayerId(owner) || !r.TryReadByte(out var kind) || kind > 1 ||
+                !CombatStamp.TryRead(ref r, out var stamp) ||
                 !r.TryReadFloat(out var x) || !r.TryReadFloat(out var y) ||
                 !r.TryReadFloat(out var angle) || !r.TryReadFloat(out var speed) || !r.TryReadFloat(out var range) ||
                 !r.TryReadFloat(out var ex) || !r.TryReadFloat(out var ey) || !r.IsAtEnd) return false;
@@ -334,17 +349,21 @@ namespace InariOnline.Core.Protocol
 
     public static class SimpleExtraMessages
     {
-        public static byte[] GatherRequest() => new[] { (byte)MsgId.GatherRequest };
-        public static byte[] BossGoRequest() => new[] { (byte)MsgId.BossGoRequest };
-        public static byte[] CatchUpRequest(uint roundId = 0)
+        public static byte[] GatherRequest(uint roundId) => EncodeRound(MsgId.GatherRequest, roundId);
+        public static byte[] BossGoRequest(uint roundId) => EncodeRound(MsgId.BossGoRequest, roundId);
+        public static byte[] CatchUpRequest(uint roundId) => EncodeRound(MsgId.CatchUpRequest, roundId);
+        public static byte[] StateSyncRequest(uint roundId) => EncodeRound(MsgId.StateSyncRequest, roundId);
+        public static byte[] StorySyncAck(uint roundId) => EncodeRound(MsgId.StorySyncAck, roundId);
+
+        private static byte[] EncodeRound(MsgId id, uint roundId)
         {
             var w = new PacketWriter(5);
-            w.WriteByte((byte)MsgId.CatchUpRequest);
+            w.WriteByte((byte)id);
             w.WriteUInt(roundId);
             return w.ToArray();
         }
 
-        public static byte[] TeamRespawn() => new TeamRespawnMsg().Encode();
+        public static bool TryDecodeRound(PacketReader r, out uint roundId) => r.TryReadUInt(out roundId) && roundId != 0 && r.IsAtEnd;
     }
 
     /// <summary>模式 1 的全灭通知绑定本轮、同一次全灭及接收者的死亡编号。</summary>
@@ -365,7 +384,7 @@ namespace InariOnline.Core.Protocol
         public static bool TryDecode(PacketReader r, out TeamRespawnMsg msg)
         {
             msg = null;
-            if (!r.TryReadUInt(out var round) || !r.TryReadUInt(out var generation) || !r.TryReadUInt(out var death) || !r.IsAtEnd) return false;
+            if (!r.TryReadUInt(out var round) || !r.TryReadUInt(out var generation) || generation == 0 || !r.TryReadUInt(out var death) || !r.IsAtEnd) return false;
             msg = new TeamRespawnMsg { RoundId = round, Generation = generation, DeathId = death };
             return true;
         }
@@ -416,7 +435,7 @@ namespace InariOnline.Core.Protocol
         {
             msg = null;
             if (!r.TryReadUInt(out var round) || !r.TryReadULong(out var reservation) || reservation == 0 ||
-                !r.TryReadBool(out var landed) || !r.TryReadUShort(out var seq) || !r.IsAtEnd) return false;
+                !r.TryReadBool(out var landed) || !r.TryReadUShort(out var seq) || (!landed && seq != 0) || !r.IsAtEnd) return false;
             msg = new CatchUpArrivalMsg { RoundId = round, ReservationId = reservation, Landed = landed, AvatarSequence = seq };
             return true;
         }
@@ -440,8 +459,8 @@ namespace InariOnline.Core.Protocol
         public static bool TryDecode(PacketReader r, out CutsceneSyncMsg msg)
         {
             msg = null;
-            if (!r.TryReadByte(out var act) || act > Release || !r.TryReadUInt(out var round) || !r.TryReadUInt(out var sync) ||
-                !r.TryReadString(MaxKeyBytes, out var key) || !r.IsAtEnd) return false;
+            if (!r.TryReadByte(out var act) || (act != Play && act != Release) || !r.TryReadUInt(out var round) || !r.TryReadUInt(out var sync) || sync == 0 ||
+                !r.TryReadString(MaxKeyBytes, out var key) || string.IsNullOrWhiteSpace(key) || !r.IsAtEnd) return false;
             msg = new CutsceneSyncMsg { Action = act, RoundId = round, SyncId = sync, Key = key };
             return true;
         }
@@ -485,7 +504,8 @@ namespace InariOnline.Core.Protocol
         public static bool TryDecode(PacketReader r, out ChatBroadcastMsg msg)
         {
             msg = null;
-            if (!r.TryReadByte(out var sender) || !r.TryReadString(ChatLimits.MaxTextBytes, out var text) || !r.IsAtEnd) return false;
+            if (!r.TryReadByte(out var sender) || (sender != ChatLimits.SystemSender && !ProtocolValidation.IsPlayerId(sender)) ||
+                !r.TryReadString(ChatLimits.MaxTextBytes, out var text) || !r.IsAtEnd) return false;
             msg = new ChatBroadcastMsg { Sender = sender, Text = text };
             return true;
         }
@@ -503,13 +523,18 @@ namespace InariOnline.Core.Protocol
     /// </summary>
     public sealed class StorySyncMsg
     {
+        public const int MaxPacketBytes = 64 * 1024;
         public const int MaxPlayedKeys = 4096;
         public const int MaxKeyBytes = 160;
         public const int MaxSetItems = 2048;
+        public const int MaxEquippedSkills = 32;
+        public const byte MaxSkill = 11;
+        public const byte MaxDifficulty = 2;
+        public uint RoundId;
         public float SpawnX, SpawnY, SpawnZ;
         public string Scene = string.Empty;
         public string[] PlayedKeys = new string[0];
-        /// <summary>bit i = PlayerSkillType(i) 已解锁（枚举值 0..15）。</summary>
+        /// <summary>bit i = PlayerSkillType(i) 已解锁。</summary>
         public ushort SkillMask;
         public byte[] EquippedSkills = new byte[0];
         public byte Difficulty = 1;
@@ -520,19 +545,17 @@ namespace InariOnline.Core.Protocol
         public string[] UnlockedHubs = new string[0];
         public string[] EnteredZones = new string[0];
 
-        private static int Min(int a, int c) => a < c ? a : c;
-
-        private static void WriteKeys(PacketWriter w, string[] keys, int maxCount)
+        private static void WriteKeys(PacketWriter w, string[] keys)
         {
-            keys = keys ?? new string[0];
-            w.WriteUShort((ushort)Min(keys.Length, maxCount));
-            for (int i = 0; i < keys.Length && i < maxCount; i++) w.WriteString(keys[i] ?? string.Empty, MaxKeyBytes);
+            keys = keys ?? Array.Empty<string>();
+            w.WriteUShort((ushort)keys.Length);
+            foreach (string key in keys) w.WriteString(key, MaxKeyBytes);
         }
 
         private static bool TryReadKeys(ref PacketReader r, int maxCount, out string[] keys)
         {
             keys = null;
-            if (!r.TryReadUShort(out var count) || count > maxCount) return false;
+            if (!r.TryReadUShort(out var count) || count > maxCount || count > r.Remaining / 3) return false;
             keys = new string[count];
             for (int i = 0; i < count; i++)
             {
@@ -544,45 +567,87 @@ namespace InariOnline.Core.Protocol
 
         public byte[] Encode()
         {
-            var keys = PlayedKeys ?? new string[0];
-            var equip = EquippedSkills ?? new byte[0];
-            var w = new PacketWriter(256 + keys.Length * 24);
+            if (!TryGetEncodedSize(out int size, out string error)) throw new InvalidOperationException(error);
+            var equip = EquippedSkills ?? Array.Empty<byte>();
+            var w = new PacketWriter(size);
             w.WriteByte((byte)MsgId.StorySyncData);
+            w.WriteUInt(RoundId);
             w.WriteFloat(SpawnX); w.WriteFloat(SpawnY); w.WriteFloat(SpawnZ);
-            w.WriteString(Scene ?? string.Empty, ProtocolConstants.MaxStringBytes);
-            WriteKeys(w, keys, MaxPlayedKeys);
+            w.WriteString(Scene, ProtocolConstants.MaxStringBytes);
+            WriteKeys(w, PlayedKeys);
             w.WriteUShort(SkillMask);
-            w.WriteByte((byte)Min(equip.Length, 32));
-            for (int i = 0; i < equip.Length && i < 32; i++) w.WriteByte(equip[i]);
+            w.WriteByte((byte)equip.Length);
+            w.WriteBytesRaw(equip);
             w.WriteByte(Difficulty);
-            WriteKeys(w, UnlockedShopItems, MaxSetItems);
-            WriteKeys(w, CollectedItems, MaxSetItems);
-            WriteKeys(w, CollectedHidden, MaxSetItems);
-            WriteKeys(w, SeenTutorialSteps, MaxSetItems);
-            WriteKeys(w, UnlockedHubs, MaxSetItems);
-            WriteKeys(w, EnteredZones, MaxSetItems);
+            WriteKeys(w, UnlockedShopItems);
+            WriteKeys(w, CollectedItems);
+            WriteKeys(w, CollectedHidden);
+            WriteKeys(w, SeenTutorialSteps);
+            WriteKeys(w, UnlockedHubs);
+            WriteKeys(w, EnteredZones);
             return w.ToArray();
+        }
+
+        public bool TryGetEncodedSize(out int size, out string error)
+        {
+            size = 0;
+            error = "invalid story scene, spawn, difficulty, or skills";
+            if (RoundId == 0 || !ProtocolValidation.IsSceneName(Scene) ||
+                !ProtocolValidation.IsCheckpointPosition(SpawnX, SpawnY) || !ProtocolValidation.IsCheckpointPosition(SpawnZ, 0f) ||
+                Difficulty > MaxDifficulty || (SkillMask >> (MaxSkill + 1)) != 0) return false;
+            var equip = EquippedSkills ?? Array.Empty<byte>();
+            if (equip.Length > MaxEquippedSkills || Array.Exists(equip, skill => skill > MaxSkill)) return false;
+
+            // Header, scene length, seven collection lengths, skill mask, equip count, and difficulty.
+            size = 37 + Scene.Length + equip.Length;
+            error = "story identifier or collection exceeds its limit";
+            if (!CountKeys(PlayedKeys, MaxPlayedKeys, ref size, played: true) ||
+                !CountKeys(UnlockedShopItems, MaxSetItems, ref size) || !CountKeys(CollectedItems, MaxSetItems, ref size) ||
+                !CountKeys(CollectedHidden, MaxSetItems, ref size) || !CountKeys(SeenTutorialSteps, MaxSetItems, ref size) ||
+                !CountKeys(UnlockedHubs, MaxSetItems, ref size) || !CountKeys(EnteredZones, MaxSetItems, ref size)) return false;
+            error = size > MaxPacketBytes ? $"story packet exceeds {MaxPacketBytes} bytes" : null;
+            return error == null;
+        }
+
+        private static bool CountKeys(string[] keys, int maxCount, ref int size, bool played = false)
+        {
+            if (keys == null) return true;
+            if (keys.Length > maxCount) return false;
+            foreach (string key in keys)
+            {
+                if (string.IsNullOrEmpty(key) || key.Length > MaxKeyBytes ||
+                    (played && !key.EndsWith("_IsPlayed", StringComparison.Ordinal))) return false;
+                foreach (char c in key) if (char.IsControl(c)) return false;
+                int bytes;
+                try { bytes = PacketText.Utf8.GetByteCount(key); }
+                catch (EncoderFallbackException) { return false; }
+                if (bytes > MaxKeyBytes) return false;
+                size += sizeof(ushort) + bytes;
+            }
+            return true;
         }
 
         public static bool TryDecode(PacketReader r, out StorySyncMsg msg)
         {
             msg = null;
-            if (!r.TryReadFloat(out var sx) || !r.TryReadFloat(out var sy) || !r.TryReadFloat(out var sz) ||
+            if (r.Remaining >= MaxPacketBytes || !r.TryReadUInt(out var round) ||
+                !r.TryReadFloat(out var sx) || !r.TryReadFloat(out var sy) || !r.TryReadFloat(out var sz) ||
                 !r.TryReadString(ProtocolConstants.MaxStringBytes, out var scene) || !TryReadKeys(ref r, MaxPlayedKeys, out var keys) ||
-                !r.TryReadUShort(out var skillMask) || !r.TryReadByte(out var equipCount) || equipCount > 32) return false;
-            var equip = new byte[equipCount];
-            for (int i = 0; i < equipCount; i++) { if (!r.TryReadByte(out equip[i])) return false; }
+                !r.TryReadUShort(out var skillMask) || !r.TryReadByte(out var equipCount) || equipCount > MaxEquippedSkills ||
+                !r.TryReadBytes(equipCount, out var equip)) return false;
             if (!r.TryReadByte(out var difficulty) ||
                 !TryReadKeys(ref r, MaxSetItems, out var shop) || !TryReadKeys(ref r, MaxSetItems, out var collected) ||
                 !TryReadKeys(ref r, MaxSetItems, out var hidden) || !TryReadKeys(ref r, MaxSetItems, out var tutorial) ||
                 !TryReadKeys(ref r, MaxSetItems, out var hubs) || !TryReadKeys(ref r, MaxSetItems, out var zones) || !r.IsAtEnd) return false;
-            msg = new StorySyncMsg
+            var candidate = new StorySyncMsg
             {
-                SpawnX = sx, SpawnY = sy, SpawnZ = sz, Scene = scene, PlayedKeys = keys,
+                RoundId = round, SpawnX = sx, SpawnY = sy, SpawnZ = sz, Scene = scene, PlayedKeys = keys,
                 SkillMask = skillMask, EquippedSkills = equip, Difficulty = difficulty,
                 UnlockedShopItems = shop, CollectedItems = collected, CollectedHidden = hidden,
                 SeenTutorialSteps = tutorial, UnlockedHubs = hubs, EnteredZones = zones
             };
+            if (!candidate.TryGetEncodedSize(out _, out _)) return false;
+            msg = candidate;
             return true;
         }
     }
@@ -607,8 +672,8 @@ namespace InariOnline.Core.Protocol
         public static bool TryDecode(PacketReader r, out CutsceneTriggerMsg msg)
         {
             msg = null;
-            if (!r.TryReadUInt(out var round) || !r.TryReadUInt(out var sync) || !r.TryReadBool(out var confirmed) ||
-                !r.TryReadString(CutsceneSyncMsg.MaxKeyBytes, out var key) || !r.IsAtEnd) return false;
+            if (!r.TryReadUInt(out var round) || !r.TryReadUInt(out var sync) || !r.TryReadBool(out var confirmed) || confirmed != (sync != 0) ||
+                !r.TryReadString(CutsceneSyncMsg.MaxKeyBytes, out var key) || string.IsNullOrWhiteSpace(key) || !r.IsAtEnd) return false;
             msg = new CutsceneTriggerMsg { RoundId = round, SyncId = sync, PlaybackConfirmed = confirmed, Key = key };
             return true;
         }
@@ -620,16 +685,21 @@ namespace InariOnline.Core.Protocol
     /// <summary>房主→客人：本轮游戏结束（房主退出存档回到标题），请客人退出存档回到标题但保持在房间里，等房主再次开始。</summary>
     public sealed class ReturnToLobbyMsg
     {
+        public uint RoundId;
+        public RoundEndReason Code;
         public string Reason = string.Empty;
         public byte[] Encode()
         {
-            var w = new PacketWriter(64); w.WriteByte((byte)MsgId.ReturnToLobby); w.WriteString(Reason ?? string.Empty, ProtocolConstants.MaxStringBytes); return w.ToArray();
+            var w = new PacketWriter(64);
+            w.WriteByte((byte)MsgId.ReturnToLobby); w.WriteUInt(RoundId); w.WriteByte((byte)Code);
+            w.WriteString(Reason ?? string.Empty, ProtocolConstants.MaxStringBytes); return w.ToArray();
         }
         public static bool TryDecode(PacketReader r, out ReturnToLobbyMsg msg)
         {
             msg = null;
-            if (!r.TryReadString(ProtocolConstants.MaxStringBytes, out var reason) || !r.IsAtEnd) return false;
-            msg = new ReturnToLobbyMsg { Reason = reason };
+            if (!r.TryReadUInt(out var round) || round == 0 || !r.TryReadByte(out var code) || code > (byte)RoundEndReason.LoadTimedOut ||
+                !r.TryReadString(ProtocolConstants.MaxStringBytes, out var reason) || !r.IsAtEnd) return false;
+            msg = new ReturnToLobbyMsg { RoundId = round, Code = (RoundEndReason)code, Reason = reason };
             return true;
         }
     }
@@ -652,7 +722,8 @@ namespace InariOnline.Core.Protocol
         public static bool TryDecode(PacketReader r, out PlayerPresenceMsg msg)
         {
             msg = null;
-            if (!r.TryReadUInt(out var round) || !r.TryReadBool(out var inGame) || !r.TryReadBool(out var inSave) || !r.IsAtEnd) return false;
+            if (!r.TryReadUInt(out var round) || !r.TryReadBool(out var inGame) || !r.TryReadBool(out var inSave) ||
+                (inGame && !inSave) || !r.IsAtEnd) return false;
             msg = new PlayerPresenceMsg { RoundId = round, InGame = inGame, InSave = inSave };
             return true;
         }
