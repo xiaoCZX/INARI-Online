@@ -47,12 +47,9 @@ namespace InariOnline.Mod
         private int _f8Mode; // 0=隐藏 1=房间面板 2=留言板 3=设置
         private bool _showFriendList;
         private bool _chatInputActive;
-        private string _chatInputText = string.Empty;
         private bool _promptActive;
         private Func<string> _promptTitle;
-        private bool _promptMasked;
-        private bool _promptJoinCode;
-        private string _promptText = string.Empty;
+        private PromptTextKind _promptTextKind;
         private System.Action<string> _promptOnSubmit;
         private bool _autoHostTried;
         private bool _autoCloneTried;
@@ -91,7 +88,7 @@ namespace InariOnline.Mod
         private void OnEnable()
         {
             GamepadInput = new GamepadInputService(InariOnlinePlugin.Cfg, InariOnlinePlugin.Log,
-                () => GamepadPanelOpen, () => TextInputOpen, CanUseGamepadAction);
+                () => GamepadPanelOpen, () => TextInputOpen, () => GamepadTextInputOpen, CanUseGamepadAction);
         }
 
         private void OnApplicationFocus(bool focused) => GamepadInput?.SetFocused(focused);
@@ -117,7 +114,7 @@ namespace InariOnline.Mod
                 OnlineRuntime.JoinPasswordPrompt = (lobbyId, incorrect) =>
                 {
                     OpenPrompt(() => incorrect ? Localization.T("prompt.retry_room_password") : Localization.T("ui.launcher.enter_room_password"),
-                        true, pwd => OnlineRuntime.JoinFromUi(lobbyId, pwd));
+                        PromptTextKind.JoinPassword, pwd => OnlineRuntime.JoinFromUi(lobbyId, pwd));
                 };
             }
             catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[UI] 注册密码弹窗回调异常：" + ex.Message); }
@@ -262,7 +259,7 @@ namespace InariOnline.Mod
         private bool HitTestBlocking(Vector2 p)
         {
             if (LauncherRect.Contains(p)) return true;
-            if (_promptActive) return true;
+            if (_promptActive || GamepadTextInputOpen) return true;
             if (_showOverlay && _diagRect.Contains(p)) return true;
             for (int i = 0; i < _gatherHitRects.Count; i++)
                 if (_gatherHitRects[i].Contains(p)) return true;
@@ -337,13 +334,14 @@ namespace InariOnline.Mod
         {
             bool textWasOpen = TextInputOpen;
             if (_showFriendList && !ShowingFriends) CloseFriendList();
-            GamepadInput?.Poll();
+            GamepadInput?.Poll(_virtualKeyboard != null);
+            bool steamTextFinished = UpdateSteamTextInput();
             var kb = Keyboard.current;
-            if (kb != null)
+            SyncTextInputKeyboard();
+            if (kb != null && !steamTextFinished)
             {
-                if (kb.f9Key.wasPressedThisFrame) ToggleDiagnostics();
-                if (_promptActive) HandlePromptUpdate(kb);
-                else if (_chatInputActive) HandleChatInputUpdate(kb);
+                if (!GamepadTextInputOpen && kb.f9Key.wasPressedThisFrame) ToggleDiagnostics();
+                if (TextInputOpen) HandleTextInputUpdate(kb);
                 else
                 {
                     if (kb.f8Key.wasPressedThisFrame) CycleF8();
@@ -359,7 +357,7 @@ namespace InariOnline.Mod
                 }
             }
 
-            if (TextInputOpen == textWasOpen) HandleGamepadHotkeys();
+            if (!steamTextFinished && TextInputOpen == textWasOpen) HandleGamepadHotkeys();
             GamepadInput?.SyncGate();
             OnlineRuntime.Poll();
             if (InariOnlinePlugin.State.OnlineEntryAvailable) UpdateCloneExperiment(kb);
@@ -390,7 +388,7 @@ namespace InariOnline.Mod
                 GamepadAction.GatherAccept => GamepadGatherAvailable,
                 GamepadAction.VoicePushToTalk or GamepadAction.SelfMute => !GamepadPanelOpen,
                 GamepadAction.TabPrev or GamepadAction.TabNext => ActiveGamepadPanel == GamepadPanel.Settings,
-                GamepadAction.Confirm => ActiveGamepadPanel is GamepadPanel.Lobby or GamepadPanel.Friends or GamepadPanel.Settings,
+                GamepadAction.Confirm => ActiveGamepadPanel is GamepadPanel.Lobby or GamepadPanel.Friends or GamepadPanel.Settings or GamepadPanel.Chat,
                 GamepadAction.Back => GamepadPanelOpen,
                 _ => false
             };
@@ -402,20 +400,7 @@ namespace InariOnline.Mod
             if (input?.IsGamepadUiActive != true) return;
             if (TextInputOpen)
             {
-                if (input.WasPressed(GamepadAction.Back))
-                {
-                    if (_promptActive) ClosePrompt();
-                    else
-                    {
-                        _chatInputText = string.Empty;
-                        CloseChatInput();
-                    }
-                }
-                else if (input.WasPressed(GamepadAction.Confirm))
-                {
-                    if (_promptActive) SubmitPrompt();
-                    else SendChatInput();
-                }
+                HandleGamepadTextInput(input);
                 return;
             }
 
@@ -475,7 +460,7 @@ namespace InariOnline.Mod
             DrawNameplates();
             DrawChatBoard();
             bool guiEnabled = GUI.enabled;
-            GUI.enabled = guiEnabled && !_promptActive;
+            GUI.enabled = guiEnabled && !_promptActive && !GamepadTextInputOpen;
             try
             {
                 DrawLauncherButton();
@@ -492,7 +477,8 @@ namespace InariOnline.Mod
                 RaiseGamepadWindow();
             }
             finally { GUI.enabled = guiEnabled; }
-            if (_promptActive) DrawPrompt();
+            if (GamepadTextInputOpen) DrawGamepadTextInput();
+            else if (_promptActive) DrawPrompt();
         }
 
         // ------------------------------------------------------------------ 左上角半透明入口按钮
@@ -555,54 +541,31 @@ namespace InariOnline.Mod
             ClosePrompt();
         }
 
-        private void OnDestroy() => _theme?.Dispose();
+        private void OnDestroy()
+        {
+            CloseChatInput();
+            ClosePrompt();
+            _theme?.Dispose();
+        }
 
         private void OpenChatInput()
         {
+            if (TextInputOpen) return;
             _chatInputActive = true;
-            _chatInputText = string.Empty;
             _f8Mode = 2;
-            GamepadInput?.SyncGate();
-            if (Keyboard.current != null) Keyboard.current.onTextInput += OnChatTextInput;
+            OpenTextInput();
         }
 
         private void CloseChatInput()
         {
-            _chatInputActive = false;
-            if (Keyboard.current != null) Keyboard.current.onTextInput -= OnChatTextInput;
-            GamepadInput?.SyncGate();
-        }
-
-        // 通过 Unity Input System 的文本输入事件接收字符（比 IMGUI KeyDown 更可靠，中文输入法提交的字符也能收到）
-        private void OnChatTextInput(char c)
-        {
             if (!_chatInputActive) return;
-            if (c < 32 || c == 127) return;
-            if (_chatInputText.Length >= 60) return;
-            _chatInputText += c;
-        }
-
-        private void HandleChatInputUpdate(Keyboard kb)
-        {
-            if (kb == null) return;
-            if (kb.backspaceKey.wasPressedThisFrame && _chatInputText.Length > 0)
-                _chatInputText = _chatInputText.Substring(0, _chatInputText.Length - 1);
-            if (kb.enterKey.wasPressedThisFrame || kb.numpadEnterKey.wasPressedThisFrame)
-            {
-                SendChatInput();
-                return;
-            }
-            if (kb.escapeKey.wasPressedThisFrame)
-            {
-                _chatInputText = string.Empty;
-                CloseChatInput();
-            }
+            _chatInputActive = false;
+            CloseTextInput();
         }
 
         private void SendChatInput()
         {
-            string text = _chatInputText;
-            _chatInputText = string.Empty;
+            string text = _textEditor.Text;
             CloseChatInput();
             if (!string.IsNullOrWhiteSpace(text)) OnlineRuntime.SendChatFromUi(text);
             _f8Mode = 2; // 发送后停留在留言板查看历史
@@ -610,63 +573,32 @@ namespace InariOnline.Mod
 
         // ------------------------------------------------------------------ 通用输入弹窗（设置房间密码 / 加入加密房间）
 
-        private void OpenPrompt(Func<string> title, bool masked, System.Action<string> onSubmit, string joinCode = null)
+        private void OpenPrompt(Func<string> title, PromptTextKind kind, Action<string> onSubmit, string text = null)
         {
             if (!isActiveAndEnabled || (title == null && onSubmit == null)) return;
+            CloseChatInput();
+            ClosePrompt();
             _promptActive = true;
-            if (_chatInputActive) CloseChatInput();
             _promptTitle = title;
-            _promptMasked = masked;
-            _promptJoinCode = joinCode != null;
-            _promptText = joinCode ?? string.Empty;
+            _promptTextKind = kind;
             _visibleFocus = default;
             _promptOnSubmit = onSubmit;
-            GamepadInput?.SyncGate();
-            if (Keyboard.current != null)
-            {
-                Keyboard.current.onTextInput -= OnPromptTextInput;
-                Keyboard.current.onTextInput += OnPromptTextInput;
-            }
+            OpenTextInput(text);
         }
 
         private void ClosePrompt()
         {
+            if (!_promptActive) return;
             _promptActive = false;
             _promptTitle = null;
-            if (Keyboard.current != null) Keyboard.current.onTextInput -= OnPromptTextInput;
             _promptOnSubmit = null;
-            GamepadInput?.SyncGate();
-        }
-
-        private void OnPromptTextInput(char c)
-        {
-            if (!_promptActive) return;
-            if (c < 32 || c == 127) return;
-            if (_promptJoinCode && (c < '0' || c > '9')) return;
-            int max = _promptJoinCode ? 24 : _promptMasked ? 32 : 60;
-            if (_promptText.Length >= max) return;
-            _promptText += c;
-        }
-
-        private void HandlePromptUpdate(Keyboard kb)
-        {
-            if (kb == null) return;
-            if (_promptJoinCode && kb.ctrlKey.isPressed && kb.vKey.wasPressedThisFrame)
-                _promptText = FilterDigits(GUIUtility.systemCopyBuffer, 24);
-            if (kb.backspaceKey.wasPressedThisFrame && _promptText.Length > 0)
-                _promptText = _promptText.Substring(0, _promptText.Length - 1);
-            if (kb.enterKey.wasPressedThisFrame || kb.numpadEnterKey.wasPressedThisFrame)
-            {
-                SubmitPrompt();
-                return;
-            }
-            if (kb.escapeKey.wasPressedThisFrame) ClosePrompt();
+            CloseTextInput();
         }
 
         private void SubmitPrompt()
         {
             var cb = _promptOnSubmit;
-            string text = _promptText;
+            string text = _textEditor.Text;
             ClosePrompt();
             if (cb == null) return;
             try { cb(text); }
@@ -704,7 +636,7 @@ namespace InariOnline.Mod
                 var inputRect = new Rect(innerX, cy, innerW, lineH + 14f * u);
                 GUI.Box(inputRect, GUIContent.none, t.Box);
                 if (GamepadInput?.IsGamepadUiActive == true) DrawFocusOutline(inputRect);
-                string shown = _promptMasked ? new string('*', _promptText.Length) : _promptText;
+                string shown = _textEditor.GetDisplayText(PasswordTextInput);
                 bool caret = ((int)(Time.unscaledTime * 2f) & 1) == 0;
                 t.Text.DrawSingle(innerX + 10f * u, cy + 7f * u, shown + (caret ? "_" : ""), PanelScale, PixelTheme.ColText, innerW - 20f * u);
                 cy += lineH + 22f * u;
@@ -731,37 +663,6 @@ namespace InariOnline.Mod
 
         // ------------------------------------------------------------------ 留言板（无边框/无背景；T 输入）
 
-        private void HandleChatKeyEvents()
-        {
-            var e = Event.current;
-            if (e == null || e.type != EventType.KeyDown) return;
-            if (e.keyCode == KeyCode.Backspace)
-            {
-                if (_chatInputText.Length > 0) _chatInputText = _chatInputText.Substring(0, _chatInputText.Length - 1);
-                e.Use();
-                return;
-            }
-            if (e.keyCode == KeyCode.Return || e.keyCode == KeyCode.KeypadEnter)
-            {
-                SendChatInput();
-                e.Use();
-                return;
-            }
-            if (e.keyCode == KeyCode.Escape)
-            {
-                _chatInputText = string.Empty;
-                CloseChatInput();
-                e.Use();
-                return;
-            }
-            char c = e.character;
-            if (c >= 32 && c != 127 && c != '\n' && c != '\r' && c != '\t' && !e.control && !e.alt && !e.command)
-            {
-                if (_chatInputText.Length < 60) _chatInputText += c;
-                e.Use();
-            }
-        }
-
         private void DrawChatBoard()
         {
             if (_f8Mode != 2 && !_chatInputActive) return;
@@ -773,8 +674,12 @@ namespace InariOnline.Mod
             float chatLine = t.Text.LineHeight(ChatScale);
             float inputBoxH = chatLine + 24f * cu;
             float inputW = width - 28f * cu;
-            string hint = _chatInputActive ? GamepadPromptHint(Localization.T("chat.input_keys")) : string.Empty;
-            float bottom = Screen.height - (_chatInputActive ? (inputBoxH + t.Text.MeasureHeight(hint, ChatScale, inputW) + 70f * cu) : 46f * cu);
+            bool editing = _chatInputActive && !GamepadTextInputOpen;
+            string hint = editing ? GamepadPromptHint(Localization.T("chat.input_keys"))
+                : ActiveGamepadPanel == GamepadPanel.Chat && GamepadInput?.IsGamepadUiActive == true
+                    ? Localization.T("input.gamepad_text_chat", BindingHint(GamepadAction.Confirm)) : string.Empty;
+            float hintH = hint.Length > 0 ? t.Text.MeasureHeight(hint, ChatScale, inputW) : 0f;
+            float bottom = Screen.height - hintH - (editing ? inputBoxH + 70f * cu : 46f * cu);
             float availH = Mathf.Max(60f, bottom - top);
             var entries = OnlineRuntime.GetChatEntries(); // 60 秒留存、最多 20 条，旧→新
 
@@ -804,15 +709,17 @@ namespace InariOnline.Mod
                 cy += b.Value;
             }
 
-            if (_chatInputActive)
+            if (editing)
             {
                 float iy = bottom + 8f;
                 GUI.Box(new Rect(x, iy, width, inputBoxH), GUIContent.none, t.Box);
                 string caret = ((int)(Time.unscaledTime * 2f) % 2 == 0) ? "|" : " ";
                 float textY = iy + Mathf.Max(4f, (inputBoxH - chatLine) * 0.5f);
-                t.Text.DrawSingle(x + 14f * cu, textY, Localization.T("chat.input", _chatInputText + caret), ChatScale, PixelTheme.ColText, inputW);
+                t.Text.DrawSingle(x + 14f * cu, textY, Localization.T("chat.input", _textEditor.Text + caret), ChatScale, PixelTheme.ColText, inputW);
                 t.Text.DrawWrapped(x + 14f * cu, iy + inputBoxH + 8f * cu, hint, ChatScale, inputW, PixelTheme.ColMuted);
             }
+            else if (hintH > 0f)
+                t.Text.DrawWrapped(x + 14f * cu, bottom + 8f * cu, hint, ChatScale, inputW, PixelTheme.ColMuted);
         }
 
         // ------------------------------------------------------------------ 角色头顶名牌 / 信号 / 10 秒消息气泡
@@ -1205,15 +1112,6 @@ namespace InariOnline.Mod
             y += Mathf.Max(titleH, hintH) + 2f * U;
         }
 
-        private static string FilterDigits(string s, int maxLen)
-        {
-            if (string.IsNullOrEmpty(s)) return string.Empty;
-            var chars = new List<char>(s.Length);
-            for (int i = 0; i < s.Length && chars.Count < maxLen; i++)
-                if (s[i] >= '0' && s[i] <= '9') chars.Add(s[i]);
-            return new string(chars.ToArray());
-        }
-
         private void ShowToast(Func<string> message, float seconds = 3.5f)
         {
             _toast = message;
@@ -1303,7 +1201,7 @@ namespace InariOnline.Mod
                 FocusButton("new-room-visibility", new Rect(0f, y, half, height), visibility,
                     OnlineRuntime.ToggleRoomVisibilityFromUi, !OnlineRuntime.Busy);
                 FocusButton("new-room-password", new Rect(half + 12f * U, y, half, height), password,
-                    () => OpenPrompt(() => Localization.T("prompt.new_room_password", LineBreak), true,
+                    () => OpenPrompt(() => Localization.T("prompt.new_room_password", LineBreak), PromptTextKind.RoomPassword,
                         OnlineRuntime.SetRoomPasswordFromUi), !OnlineRuntime.Busy);
                 y += height + 10f * U;
                 string create = Localization.T("ui.launcher.create_room");
@@ -1320,9 +1218,11 @@ namespace InariOnline.Mod
                 float fieldW = W - joinW - 12f * U;
                 Label(0f, ref y, W, Gold(Localization.T("ui.lobby.join_with_code")), PanelScale, null, 4f);
                 var codeField = new Rect(0f, y, fieldW, BtnH);
-                _joinCodeText = FilterDigits(GUI.TextField(codeField, _joinCodeText, 24, t.TextField), 24);
-                RegisterFocus("join-code", codeField, true, () => OpenPrompt(() => Localization.T("prompt.join_code"), false,
-                    code => { _joinCodeText = code; _invalidJoinCode = false; }, joinCode: _joinCodeText));
+                string typedCode = GUI.TextField(codeField, _joinCodeText, UnmaskedTextLimit, t.TextField);
+                if (typedCode != _joinCodeText)
+                    _joinCodeText = GamepadTextEditor.NormalizeSingleLine(typedCode, UnmaskedTextLimit, numericOnly: true);
+                RegisterFocus("join-code", codeField, true, () => OpenPrompt(() => Localization.T("prompt.join_code"), PromptTextKind.JoinCode,
+                    code => { _joinCodeText = code; _invalidJoinCode = false; }, _joinCodeText));
                 height = ButtonHeight(joinW, join);
                 FocusButton("join-with-code", new Rect(fieldW + 12f * U, y, joinW, height), join,
                     JoinWithCode, _joinCodeText.Length >= 6 && !OnlineRuntime.Busy);
@@ -1360,7 +1260,7 @@ namespace InariOnline.Mod
                         {
                             ulong targetId = s.LobbyId;
                             string hostName = s.HostName ?? string.Empty;
-                            OpenPrompt(() => Localization.T("prompt.join_host_room", hostName), true,
+                            OpenPrompt(() => Localization.T("prompt.join_host_room", hostName), PromptTextKind.JoinPassword,
                                 pwd => OnlineRuntime.JoinFromUi(targetId, pwd));
                         }
                         else OnlineRuntime.JoinFromUi(s.LobbyId, null);
@@ -1799,7 +1699,7 @@ namespace InariOnline.Mod
                     FocusButtonRow("room-visibility", ref y, W, Localization.T("settings.room.visibility", RoomVisibility()),
                         OnlineRuntime.ToggleRoomVisibilityFromUi, enabled);
                     FocusButtonRow("room-password", ref y, W, Localization.T("settings.room.password", RoomPasswordAction()),
-                        () => OpenPrompt(() => Localization.T("prompt.change_room_password", LineBreak), true, OnlineRuntime.SetRoomPasswordFromUi), enabled);
+                        () => OpenPrompt(() => Localization.T("prompt.change_room_password", LineBreak), PromptTextKind.RoomPassword, OnlineRuntime.SetRoomPasswordFromUi), enabled);
                     if (OnlineRuntime.RoomPasswordSet)
                         FocusButtonRow("clear-password", ref y, W, Localization.T("settings.room.clear_password"), OnlineRuntime.ClearRoomPasswordFromUi, enabled);
                     Label(0f, ref y, W, Muted(Localization.T("settings.room.visibility_hint")), PanelScale, null, 6f);
@@ -1814,7 +1714,7 @@ namespace InariOnline.Mod
                     FocusButtonRow("room-visibility", ref y, W, Localization.T("settings.room.new_visibility", RoomVisibility()),
                         OnlineRuntime.ToggleRoomVisibilityFromUi, enabled);
                     FocusButtonRow("room-password", ref y, W, Localization.T("settings.room.new_password", RoomPasswordAction()),
-                        () => OpenPrompt(() => Localization.T("prompt.set_room_password"), true, OnlineRuntime.SetRoomPasswordFromUi), enabled);
+                        () => OpenPrompt(() => Localization.T("prompt.set_room_password"), PromptTextKind.RoomPassword, OnlineRuntime.SetRoomPasswordFromUi), enabled);
                     Label(0f, ref y, W, Muted(Localization.T("settings.room.next_room_hint")), PanelScale, null, 6f);
                 }
                 if (OnlineRuntime.Role != LobbyRole.Guest)

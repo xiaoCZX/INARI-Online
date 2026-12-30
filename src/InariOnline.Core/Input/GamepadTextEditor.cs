@@ -1,4 +1,5 @@
 using System;
+using System.Text;
 
 namespace InariOnline.Core.Input
 {
@@ -14,6 +15,30 @@ namespace InariOnline.Core.Input
             if (maxLength < 0) throw new ArgumentOutOfRangeException(nameof(maxLength));
             MaxLength = maxLength;
             Insert(text);
+        }
+
+        public static bool AcceptsSingleLineCharacter(char character, bool numericOnly = false) => numericOnly
+            ? character is >= '0' and <= '9'
+            : !char.IsControl(character) && character != '\u2028' && character != '\u2029';
+
+        public static string NormalizeSingleLine(string text, int maxLength, bool numericOnly = false)
+        {
+            if (maxLength < 0) throw new ArgumentOutOfRangeException(nameof(maxLength));
+            if (string.IsNullOrEmpty(text) || maxLength == 0) return string.Empty;
+
+            var result = new StringBuilder(Math.Min(text.Length, maxLength));
+            for (int i = 0; i < text.Length && result.Length < maxLength; i++)
+            {
+                char character = text[i];
+                if (!AcceptsSingleLineCharacter(character, numericOnly)) continue;
+                if (!char.IsSurrogate(character)) result.Append(character);
+                else if (char.IsSurrogatePair(text, i))
+                {
+                    if (result.Length + 2 > maxLength) break;
+                    result.Append(character).Append(text[++i]);
+                }
+            }
+            return result.ToString();
         }
 
         public bool Insert(string text)
