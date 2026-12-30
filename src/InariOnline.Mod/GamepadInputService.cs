@@ -21,6 +21,7 @@ namespace InariOnline.Mod
         private readonly ManualLogSource _log;
         private readonly Func<bool> _panelOpen;
         private readonly Func<bool> _textInputOpen;
+        private readonly Func<bool> _gamepadTextInputOpen;
         private readonly Predicate<GamepadAction> _canUseAction;
         private readonly GamepadInputGate _gate = new GamepadInputGate();
         private readonly GamepadRepeatState _repeat = new GamepadRepeatState();
@@ -38,9 +39,12 @@ namespace InariOnline.Mod
         private bool _faulted;
         private uint _pendingPresses;
         private uint _framePresses;
+        private uint _pendingTextButtons;
+        private uint _frameTextButtons;
 
         public InputDeviceKind CurrentDevice => _device.CurrentDevice;
         public bool IsGamepadActive => _device.IsGamepadActive;
+        public bool IsGamepadUiActive => _enabled && _focused && !_faulted && IsGamepadActive && HasGamepad;
         public bool HasGamepad
         {
             get
@@ -55,12 +59,13 @@ namespace InariOnline.Mod
         public GamepadDirection? Direction { get; private set; }
 
         public GamepadInputService(OnlineConfig config, ManualLogSource log, Func<bool> panelOpen,
-            Func<bool> textInputOpen, Predicate<GamepadAction> canUseAction)
+            Func<bool> textInputOpen, Func<bool> gamepadTextInputOpen, Predicate<GamepadAction> canUseAction)
         {
             _config = config;
             _log = log;
             _panelOpen = panelOpen;
             _textInputOpen = textInputOpen;
+            _gamepadTextInputOpen = gamepadTextInputOpen;
             _canUseAction = canUseAction;
             _focused = Application.isFocused;
             try { _nativeDeviceProperty = typeof(InputManager).GetProperty("CurrentUsedDeviceType"); }
@@ -74,11 +79,18 @@ namespace InariOnline.Mod
         public bool WasPressed(GamepadAction action) =>
             _enabled && _focused && !_faulted && (_framePresses & Bit(action)) != 0 && _canUseAction(action);
 
+        public bool WasTextButtonPressed(GamepadButton button) =>
+            IsGamepadUiActive && _gamepadTextInputOpen() && (_frameTextButtons & Bit(button)) != 0;
+
+        public void ResetTextInputNavigation() => ResetGestures();
+
         public bool IsHeld(GamepadAction action) =>
             _enabled && _focused && !_faulted && _canUseAction(action) && ActivePadState?.Gestures[(int)action].IsHeld == true;
 
         public bool IsDown(GamepadBinding binding) =>
             _enabled && _focused && !_faulted && binding != null && ActivePadState is PadState pad && binding.IsDown(pad.IsButtonDown);
+
+        public string ButtonLabel(GamepadButton button) => ActivePadState?.ButtonLabel(button) ?? button.ToString();
 
         private PadState ActivePadState
         {
@@ -89,7 +101,7 @@ namespace InariOnline.Mod
             }
         }
 
-        public void Poll()
+        public void Poll(bool virtualKeyboardOpen)
         {
             if (_faulted) return;
             try
@@ -101,9 +113,12 @@ namespace InariOnline.Mod
                 if (_enabled && _focused && pad != null) SampleGestures(pad, 0, now);
                 _framePresses = _pendingPresses;
                 _pendingPresses = 0;
+                _frameTextButtons = _pendingTextButtons;
+                _pendingTextButtons = 0;
 
                 Direction = null;
-                if (_enabled && _focused && IsGamepadActive && pad != null)
+                if (_enabled && _focused && IsGamepadActive && pad != null && _panelOpen() &&
+                    (virtualKeyboardOpen || !_textInputOpen()))
                     Direction = _repeat.Update(now, pad.DpadDirection, pad.LeftStick.x, pad.LeftStick.y);
                 else _repeat.Reset();
             }
@@ -205,13 +220,20 @@ namespace InariOnline.Mod
                     bool active = pad.Observe(eventPtr, out uint newlyPressed);
                     if (_focused && active)
                     {
-                        if (_lastUsedPad != gamepad) _repeat.Reset();
+                        if (_lastUsedPad != gamepad)
+                        {
+                            _repeat.Reset();
+                            _pendingTextButtons = 0;
+                        }
                         _lastUsedPad = gamepad;
                         RecordActivity(InputActivity.GamepadActivity);
                     }
 
                     if (_enabled && _focused && ReferenceEquals(pad, ActivePadState))
+                    {
                         SampleGestures(pad, newlyPressed, ToMilliseconds(eventPtr.time));
+                        if (_gamepadTextInputOpen()) _pendingTextButtons |= newlyPressed;
+                    }
 
                     // Apply the gate before Unity delivers the first gamepad event that opens a mod window.
                     UpdateGate((_pendingPresses & WindowActions) != 0 && !_textInputOpen());
@@ -260,7 +282,8 @@ namespace InariOnline.Mod
 
         private void UpdateGate(bool openingWindow = false)
         {
-            bool blockPad = _enabled && _focused && IsGamepadActive && HasGamepad && (_panelOpen() || openingWindow);
+            bool blockPad = _enabled && _focused && HasGamepad &&
+                (_gamepadTextInputOpen() || (IsGamepadActive && (_panelOpen() || openingWindow)));
             if (blockPad && !_blockingPad)
             {
                 foreach (var device in Gamepad.all)
@@ -315,6 +338,7 @@ namespace InariOnline.Mod
         private void ResetGestures()
         {
             _pendingPresses = _framePresses = 0;
+            _pendingTextButtons = _frameTextButtons = 0;
             _repeat.Reset();
             Direction = null;
             foreach (var pad in _pads.Values) pad.ResetGestures(Bindings);
@@ -379,6 +403,12 @@ namespace InariOnline.Mod
             {
                 foreach (var action in Actions)
                     Gestures[(int)action].Reset(bindings.GetBinding(action)?.IsDown(IsButtonDown) == true);
+            }
+
+            public string ButtonLabel(GamepadButton button)
+            {
+                var control = _buttons[(int)button];
+                return string.IsNullOrEmpty(control.shortDisplayName) ? control.displayName : control.shortDisplayName;
             }
 
             public bool Observe(InputEventPtr eventPtr, out uint newlyPressed)

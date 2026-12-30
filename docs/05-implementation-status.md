@@ -454,7 +454,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/build.ps1 -DotnetPath 
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/pack-test.ps1 -BepInExDir $bepinex -OutputDir dist/release-audit
 ```
 
-`build.ps1` 检查游戏及加载器引用，运行单元测试并构建插件。暂存五个插件 DLL、`LiteNetLib.dll`、两份 Zpix 图集文件、`zpix-LICENSE-NOTICE.md` 和从 `assets/lang/` 发现的语言表。`InariOnline/BepInEx/plugins/InariOnline/manifest.json` 记录这些文件的字节数与 SHA-256。`pack-test.ps1` 用同一目录作为输入，校验清单、白名单、加载器和说明文件，校验 ZIP 后输出大小与 SHA-256。默认输出目录是 `dist/`。Windows 测试包使用协议 v22 / Pump v3，附带 BepInEx 5.4.23.5 x64 和 Doorstop 4.5.0，分发时请同时提供对应 Doorstop 源码并遵循 Zpix 图集授权条款。[第三方组件与许可](../THIRD-PARTY-NOTICES.md)
+`build.ps1` 检查游戏及加载器引用，运行单元测试并构建插件。暂存五个插件 DLL、`LiteNetLib.dll`、两份 Zpix 图集文件、`zpix-LICENSE-NOTICE.md` 和从 `assets/lang/` 发现的语言表。`InariOnline/BepInEx/plugins/InariOnline/manifest.json` 记录这些文件的字节数与 SHA-256。`pack-test.ps1` 用同一目录作为输入，校验清单、白名单、加载器和说明文件，校验 ZIP 后输出大小与 SHA-256。默认输出目录是 `dist/`。Windows 测试包使用协议 v23 / Pump v3，附带 BepInEx 5.4.23.5 x64 和 Doorstop 4.5.0，分发时请同时提供对应 Doorstop 源码并遵循 Zpix 图集授权条款。[第三方组件与许可](../THIRD-PARTY-NOTICES.md)
 
 需要部署时，向 `build.ps1` 传入 `-DeployTestCopy`，选择当前工作区的 `.tools/game-run`。部署到其他已经存在的游戏目录时，使用 `-DeployGameDir <游戏根目录> -ConfirmGameDeploy`。脚本校验暂存文件后只替换 `BepInEx/plugins/InariOnline/`。先退出目标游戏，以免模组文件被占用。
 
@@ -679,12 +679,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/run-test-game.ps1
 
 - 房主按回合、连接代次、双方在场代次、姿态和时效授权客人攻击，限制伤害和形状，并按序号和帧限频。受击包绑定目标、场景及在场代次，客人丢弃重复和过期命中。
 - 使用原生命中激活通知支持首个激活帧。房主用客人身份结算攻击；记号归属绑定连接，原生重置确认后消费共享层数。
-- 远端投掷使用独立精灵池。投掷和闪现成功后上报，房主只向同场玩家转发。房主和客人均须使用当前的 v22 测试包。
+- 远端投掷使用独立精灵池。投掷和闪现成功后上报，房主只向同场玩家转发。房主和客人均须使用当前的 v23 测试包。
 
-## 3.56 大厅准入与玩法规则整合（协议 v22 / Pump v3）
+## 3.56 大厅准入与玩法规则整合（协议 v23 / Pump v3）
 
 - 大厅、Pump 及会话使用同一 2–4 人上限。移交经 Steam owner 和新代次确认，继承容量、房间规则、密码盐和踢出名单，失败时由原房主恢复准入。
-- Pump v3 与游戏会话绑定 SteamID、槽位、连接代次和加入请求编号。协议 v22 继续校验战斗标记及规则回合号，并处理共同剧情确认、全灭通知、检查点和追赶落地。
+- Pump v3 与游戏会话绑定 SteamID、槽位、连接代次和加入请求编号。协议 v23 继续校验战斗标记及规则回合号，并处理共同剧情确认、全灭通知、检查点和追赶落地。
 - 四语词表覆盖审批终态、移交状态、准入与密码错误。F9 同时显示会话与隧道版本。
 - 手柄审批使用 HUD 显示的请求编号。手柄输入门控、语音按键和 F9 设备诊断随版本交付。
 
@@ -692,3 +692,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/run-test-game.ps1
 
 - 房主在客人进 #99 前发送剧情，收到本轮的数据确认及加载成功回执后开局。标题场景就绪时结算回合并通知客人回房间，快照、事件、基线和规则携带回合号。
 - 基线请求与重组分别超时，按退避计划重试。协议解码校验负载、坐标、场景、枚举和数据预算。网络时钟使用非缩放时间。
+
+## 3.58 手柄适配（协议 v23 / Pump v3）
+
+- **GP-1 输入模型**　Core 的 `Input` 模块实现逻辑键、组合键和长按解析、按场景的冲突检测、活动设备、焦点与页签、摇杆死区和方向重复，以及文本编辑器与虚拟键盘。
+- **GP-2 输入门禁与热键**　`GamepadInputService` 接入 Unity Input System，按手柄和键鼠的有效活动切换设备。模组面板和文字输入期间通过 `GamepadInputGate` 保留原生输入锁并屏蔽误触，恢复时等待已捕获的控件释放。`[Input]` 配置非法值回退到默认，冲突计入 F9 诊断。默认 `Select` 切面板，`Start+Select` 开关诊断，`North` 同意召集或审批，`West` 拒绝审批，`LB` 按住说话，`DpadDown` 切换自己静音。原版角色动作继续走既有联机路径。
+- **GP-3 焦点导航**　房间、公开列表、好友、成员操作和五个设置页支持十字键或左摇杆导航，`South` 确认，`East` 返回，`LB` / `RB` 换设置页签。按控件 ID 保留焦点，自动滚动到可见位置，列表刷新后按当前布局确认。键鼠仍可操作。
+- **GP-4 文本输入**　加入码、房间密码和留言优先使用 Steam 单行手柄键盘。取消、失败或 90 秒无回调时打开内置键盘。内置键盘有数字和 ASCII 布局，密码以掩码显示，实体键盘与内置键盘可编辑同一草稿。
+- **四语与自动化验证**　GP-3/GP-4 及手柄界面补充词条后，简体中文、日本語、한국어与 English 均为 **392 个键**，键名与格式占位符一致。Release 单元及集成测试 **321 通过 / 0 失败**。现有 GP-2～GP-4 手工用例已纳入验收清单。
+- **实机待验**　复验各类手柄的焦点与设备切换、Steam 键盘及回退、原版按键冲突，以及双机语音、审批与客人手柄战斗。步骤见 [8.37 手柄操作](06-待测试清单.md#837-手柄操作)。

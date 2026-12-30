@@ -24,7 +24,7 @@ namespace InariOnline.Mod
     /// - F9 打开技术诊断面板（玩家界面不展示技术细节）；
     /// - Zpix 位图字体，正文字号 2x（24px），标题 3x（36px）。
     /// </summary>
-    public sealed class NetRunner : MonoBehaviour
+    public sealed partial class NetRunner : MonoBehaviour
     {
         private const int FixedScale = 2; // 左上角按钮/召集HUD/头顶名牌固定 2x，不随面板字号变化
         private const float ContentWidth = 852f; // 基准（2x）内容宽度
@@ -44,14 +44,12 @@ namespace InariOnline.Mod
 
         private bool _showOverlay;
         private JoinApproval _displayedJoinRequest;
-        private int _f8Mode; // 0=隐藏 1=房间面板 2=留言板
+        private int _f8Mode; // 0=隐藏 1=房间面板 2=留言板 3=设置
         private bool _showFriendList;
         private bool _chatInputActive;
-        private string _chatInputText = string.Empty;
         private bool _promptActive;
         private Func<string> _promptTitle;
-        private bool _promptMasked;
-        private string _promptText = string.Empty;
+        private PromptTextKind _promptTextKind;
         private System.Action<string> _promptOnSubmit;
         private bool _autoHostTried;
         private bool _autoCloneTried;
@@ -60,7 +58,6 @@ namespace InariOnline.Mod
         private Rect _lobbyRect = new Rect(24f, 92f, 924f, 860f);
         private Rect _settingsRect = new Rect(24f, 92f, 924f, 900f);
         private float _settingsContentHeight;
-        private int _settingsTab;
         private float _diagContentHeight, _lobbyContentHeight;
         private Vector2 _diagScroll, _lobbyScroll, _settingsScroll;
         private PixelTheme _theme;
@@ -91,7 +88,7 @@ namespace InariOnline.Mod
         private void OnEnable()
         {
             GamepadInput = new GamepadInputService(InariOnlinePlugin.Cfg, InariOnlinePlugin.Log,
-                () => GamepadPanelOpen, () => TextInputOpen, CanUseGamepadAction);
+                () => GamepadPanelOpen, () => TextInputOpen, () => GamepadTextInputOpen, CanUseGamepadAction);
         }
 
         private void OnApplicationFocus(bool focused) => GamepadInput?.SetFocused(focused);
@@ -117,7 +114,7 @@ namespace InariOnline.Mod
                 OnlineRuntime.JoinPasswordPrompt = (lobbyId, incorrect) =>
                 {
                     OpenPrompt(() => incorrect ? Localization.T("prompt.retry_room_password") : Localization.T("ui.launcher.enter_room_password"),
-                        true, pwd => OnlineRuntime.JoinFromUi(lobbyId, pwd));
+                        PromptTextKind.JoinPassword, pwd => OnlineRuntime.JoinFromUi(lobbyId, pwd));
                 };
             }
             catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[UI] 注册密码弹窗回调异常：" + ex.Message); }
@@ -262,7 +259,7 @@ namespace InariOnline.Mod
         private bool HitTestBlocking(Vector2 p)
         {
             if (LauncherRect.Contains(p)) return true;
-            if (_promptActive) return true;
+            if (_promptActive || GamepadTextInputOpen) return true;
             if (_showOverlay && _diagRect.Contains(p)) return true;
             for (int i = 0; i < _gatherHitRects.Count; i++)
                 if (_gatherHitRects[i].Contains(p)) return true;
@@ -336,13 +333,15 @@ namespace InariOnline.Mod
         private void UpdateFrame()
         {
             bool textWasOpen = TextInputOpen;
-            GamepadInput?.Poll();
+            if (_showFriendList && !ShowingFriends) CloseFriendList();
+            GamepadInput?.Poll(_virtualKeyboard != null);
+            bool steamTextFinished = UpdateSteamTextInput();
             var kb = Keyboard.current;
-            if (kb != null)
+            SyncTextInputKeyboard();
+            if (kb != null && !steamTextFinished)
             {
-                if (kb.f9Key.wasPressedThisFrame) _showOverlay = !_showOverlay;
-                if (_promptActive) HandlePromptUpdate(kb);
-                else if (_chatInputActive) HandleChatInputUpdate(kb);
+                if (!GamepadTextInputOpen && kb.f9Key.wasPressedThisFrame) ToggleDiagnostics();
+                if (TextInputOpen) HandleTextInputUpdate(kb);
                 else
                 {
                     if (kb.f8Key.wasPressedThisFrame) CycleF8();
@@ -358,7 +357,7 @@ namespace InariOnline.Mod
                 }
             }
 
-            if (TextInputOpen == textWasOpen) HandleGamepadHotkeys();
+            if (!steamTextFinished && TextInputOpen == textWasOpen) HandleGamepadHotkeys();
             GamepadInput?.SyncGate();
             OnlineRuntime.Poll();
             if (InariOnlinePlugin.State.OnlineEntryAvailable) UpdateCloneExperiment(kb);
@@ -388,40 +387,34 @@ namespace InariOnline.Mod
                 GamepadAction.JoinRequestApprove or GamepadAction.JoinRequestReject => GamepadJoinRequest != null,
                 GamepadAction.GatherAccept => GamepadGatherAvailable,
                 GamepadAction.VoicePushToTalk or GamepadAction.SelfMute => !GamepadPanelOpen,
-                _ => GamepadPanelOpen
+                GamepadAction.TabPrev or GamepadAction.TabNext => ActiveGamepadPanel == GamepadPanel.Settings,
+                GamepadAction.Confirm => ActiveGamepadPanel is GamepadPanel.Lobby or GamepadPanel.Friends or GamepadPanel.Settings or GamepadPanel.Chat,
+                GamepadAction.Back => GamepadPanelOpen,
+                _ => false
             };
         }
 
         private void HandleGamepadHotkeys()
         {
             var input = GamepadInput;
-            if (input == null) return;
+            if (input?.IsGamepadUiActive != true) return;
             if (TextInputOpen)
             {
-                if (input.WasPressed(GamepadAction.Back))
-                {
-                    if (_promptActive) ClosePrompt();
-                    else
-                    {
-                        _chatInputText = string.Empty;
-                        CloseChatInput();
-                    }
-                }
-                else if (input.WasPressed(GamepadAction.Confirm))
-                {
-                    if (_promptActive) SubmitPrompt();
-                    else SendChatInput();
-                }
+                HandleGamepadTextInput(input);
                 return;
             }
 
-            if (input.WasPressed(GamepadAction.Diagnostics)) _showOverlay = !_showOverlay;
-            else if (input.WasPressed(GamepadAction.PanelToggle)) CycleF8();
-            else if (input.WasPressed(GamepadAction.Back))
+            if (input.WasPressed(GamepadAction.Diagnostics))
             {
-                if (_f8Mode != 0) SetF8Mode(0);
-                else _showOverlay = false;
+                ToggleDiagnostics();
+                return;
             }
+            if (input.WasPressed(GamepadAction.PanelToggle))
+            {
+                CycleF8();
+                return;
+            }
+            if (HandleGamepadPanelButtons(input)) return;
 
             // The default North binding is shared. One press handles the visible join request first.
             var joinRequest = GamepadJoinRequest;
@@ -430,7 +423,12 @@ namespace InariOnline.Mod
                 if (input.WasPressed(GamepadAction.JoinRequestApprove)) { OnlineRuntime.RespondJoinRequestFromUi(joinRequest, true); return; }
                 if (input.WasPressed(GamepadAction.JoinRequestReject)) { OnlineRuntime.RespondJoinRequestFromUi(joinRequest, false); return; }
             }
-            if (GamepadGatherAvailable && input.WasPressed(GamepadAction.GatherAccept)) OnlineRuntime.RespondInviteFromUi(true);
+            if (GamepadGatherAvailable && input.WasPressed(GamepadAction.GatherAccept))
+            {
+                OnlineRuntime.RespondInviteFromUi(true);
+                return;
+            }
+            if (input.Direction.HasValue) QueuePanelInput(ActiveGamepadPanel, input.Direction);
         }
 
         private void OnGUI()
@@ -461,26 +459,26 @@ namespace InariOnline.Mod
             catch (Exception) { }
             DrawNameplates();
             DrawChatBoard();
-            DrawLauncherButton();
-            DrawGatherHud();
-            DrawJoinRequestHud(DrawRespawnHud());
-            DrawVoiceHud();
-            if (_showOverlay)
+            bool guiEnabled = GUI.enabled;
+            GUI.enabled = guiEnabled && !_promptActive && !GamepadTextInputOpen;
+            try
             {
-                _diagRect = FitPanel(_diagRect, _diagContentHeight);
-                _diagRect = GUI.Window(0x494E4152, _diagRect, DrawDiagnostics, GUIContent.none, _theme.Window);
+                DrawLauncherButton();
+                DrawGatherHud();
+                DrawJoinRequestHud(DrawRespawnHud());
+                DrawVoiceHud();
+                if (_showOverlay)
+                    DrawPanelWindow(DiagnosticsWindowId, ref _diagRect, _diagContentHeight, DrawDiagnostics, GamepadPanel.Diagnostics);
+                if (_f8Mode == 1)
+                    DrawPanelWindow(LobbyWindowId, ref _lobbyRect, _lobbyContentHeight, DrawLobby,
+                        ShowingFriends ? GamepadPanel.Friends : GamepadPanel.Lobby);
+                else if (_f8Mode == 3)
+                    DrawPanelWindow(SettingsWindowId, ref _settingsRect, _settingsContentHeight, DrawSettings, GamepadPanel.Settings);
+                RaiseGamepadWindow();
             }
-            if (_f8Mode == 1)
-            {
-                _lobbyRect = FitPanel(_lobbyRect, _lobbyContentHeight);
-                _lobbyRect = GUI.Window(0x494E4153, _lobbyRect, DrawLobby, GUIContent.none, _theme.Window);
-            }
-            if (_f8Mode == 3)
-            {
-                _settingsRect = FitPanel(_settingsRect, _settingsContentHeight);
-                _settingsRect = GUI.Window(0x494E4154, _settingsRect, DrawSettings, GUIContent.none, _theme.Window);
-            }
-            if (_promptActive) DrawPrompt();
+            finally { GUI.enabled = guiEnabled; }
+            if (GamepadTextInputOpen) DrawGamepadTextInput();
+            else if (_promptActive) DrawPrompt();
         }
 
         // ------------------------------------------------------------------ 左上角半透明入口按钮
@@ -514,15 +512,15 @@ namespace InariOnline.Mod
         private void SetF8Mode(int mode)
         {
             _f8Mode = mode;
+            _diagnosticsInFront = false;
+            _visibleFocus = default;
             _lobbyScroll = Vector2.zero;
             if (_f8Mode != 1) _showFriendList = false;
         }
 
         private void OpenSettings()
         {
-            _showFriendList = false;
-            _f8Mode = 3;
-            _settingsTab = 0;
+            SetF8Mode(3);
             _settingsScroll = Vector2.zero;
         }
 
@@ -543,54 +541,31 @@ namespace InariOnline.Mod
             ClosePrompt();
         }
 
-        private void OnDestroy() => _theme?.Dispose();
+        private void OnDestroy()
+        {
+            CloseChatInput();
+            ClosePrompt();
+            _theme?.Dispose();
+        }
 
         private void OpenChatInput()
         {
+            if (TextInputOpen) return;
             _chatInputActive = true;
-            _chatInputText = string.Empty;
             _f8Mode = 2;
-            GamepadInput?.SyncGate();
-            if (Keyboard.current != null) Keyboard.current.onTextInput += OnChatTextInput;
+            OpenTextInput();
         }
 
         private void CloseChatInput()
         {
-            _chatInputActive = false;
-            if (Keyboard.current != null) Keyboard.current.onTextInput -= OnChatTextInput;
-            GamepadInput?.SyncGate();
-        }
-
-        // 通过 Unity Input System 的文本输入事件接收字符（比 IMGUI KeyDown 更可靠，中文输入法提交的字符也能收到）
-        private void OnChatTextInput(char c)
-        {
             if (!_chatInputActive) return;
-            if (c < 32 || c == 127) return;
-            if (_chatInputText.Length >= 60) return;
-            _chatInputText += c;
-        }
-
-        private void HandleChatInputUpdate(Keyboard kb)
-        {
-            if (kb == null) return;
-            if (kb.backspaceKey.wasPressedThisFrame && _chatInputText.Length > 0)
-                _chatInputText = _chatInputText.Substring(0, _chatInputText.Length - 1);
-            if (kb.enterKey.wasPressedThisFrame || kb.numpadEnterKey.wasPressedThisFrame)
-            {
-                SendChatInput();
-                return;
-            }
-            if (kb.escapeKey.wasPressedThisFrame)
-            {
-                _chatInputText = string.Empty;
-                CloseChatInput();
-            }
+            _chatInputActive = false;
+            CloseTextInput();
         }
 
         private void SendChatInput()
         {
-            string text = _chatInputText;
-            _chatInputText = string.Empty;
+            string text = _textEditor.Text;
             CloseChatInput();
             if (!string.IsNullOrWhiteSpace(text)) OnlineRuntime.SendChatFromUi(text);
             _f8Mode = 2; // 发送后停留在留言板查看历史
@@ -598,58 +573,32 @@ namespace InariOnline.Mod
 
         // ------------------------------------------------------------------ 通用输入弹窗（设置房间密码 / 加入加密房间）
 
-        private void OpenPrompt(Func<string> title, bool masked, System.Action<string> onSubmit)
+        private void OpenPrompt(Func<string> title, PromptTextKind kind, Action<string> onSubmit, string text = null)
         {
             if (!isActiveAndEnabled || (title == null && onSubmit == null)) return;
+            CloseChatInput();
+            ClosePrompt();
             _promptActive = true;
-            if (_chatInputActive) CloseChatInput();
             _promptTitle = title;
-            _promptMasked = masked;
-            _promptText = string.Empty;
+            _promptTextKind = kind;
+            _visibleFocus = default;
             _promptOnSubmit = onSubmit;
-            GamepadInput?.SyncGate();
-            if (Keyboard.current != null)
-            {
-                Keyboard.current.onTextInput -= OnPromptTextInput;
-                Keyboard.current.onTextInput += OnPromptTextInput;
-            }
+            OpenTextInput(text);
         }
 
         private void ClosePrompt()
         {
+            if (!_promptActive) return;
             _promptActive = false;
             _promptTitle = null;
-            if (Keyboard.current != null) Keyboard.current.onTextInput -= OnPromptTextInput;
             _promptOnSubmit = null;
-            GamepadInput?.SyncGate();
-        }
-
-        private void OnPromptTextInput(char c)
-        {
-            if (!_promptActive) return;
-            if (c < 32 || c == 127) return;
-            int max = _promptMasked ? 32 : 60;
-            if (_promptText.Length >= max) return;
-            _promptText += c;
-        }
-
-        private void HandlePromptUpdate(Keyboard kb)
-        {
-            if (kb == null) return;
-            if (kb.backspaceKey.wasPressedThisFrame && _promptText.Length > 0)
-                _promptText = _promptText.Substring(0, _promptText.Length - 1);
-            if (kb.enterKey.wasPressedThisFrame || kb.numpadEnterKey.wasPressedThisFrame)
-            {
-                SubmitPrompt();
-                return;
-            }
-            if (kb.escapeKey.wasPressedThisFrame) ClosePrompt();
+            CloseTextInput();
         }
 
         private void SubmitPrompt()
         {
             var cb = _promptOnSubmit;
-            string text = _promptText;
+            string text = _textEditor.Text;
             ClosePrompt();
             if (cb == null) return;
             try { cb(text); }
@@ -663,26 +612,39 @@ namespace InariOnline.Mod
             float w = Mathf.Min(700f * u, Screen.width - 40f);
             float innerW = w - 36f * u;
             string title = _promptTitle?.Invoke() ?? string.Empty;
-            string hint = Localization.T("prompt.input_keys");
+            string hint = GamepadPromptHint(Localization.T("prompt.input_keys"));
             float titleH = t.Text.MeasureHeight(title, PanelScale, innerW);
             float lineH = t.Text.LineHeight(PanelScale);
-            float h = titleH + lineH + t.Text.MeasureHeight(hint, PanelScale, innerW) + 70f * u;
+            float hintH = t.Text.MeasureHeight(hint, PanelScale, innerW);
+            string confirm = Localization.T("common.ok");
+            string cancel = Localization.T("common.cancel");
+            float buttonW = (innerW - 8f * u) / 2f;
+            float buttonH = Mathf.Max(ButtonHeight(buttonW, confirm), ButtonHeight(buttonW, cancel));
+            float h = titleH + lineH + hintH + buttonH + 70f * u;
             float x = (Screen.width - w) * 0.5f;
             float y = Mathf.Clamp(Screen.height * 0.26f, WindowMargin, Mathf.Max(WindowMargin, Screen.height - h - WindowMargin));
             var prev = GUI.color;
             GUI.color = new Color(0f, 0f, 0f, 0.35f);
             GUI.DrawTexture(new Rect(0f, 0f, Screen.width, Screen.height), Texture2D.whiteTexture);
             GUI.color = prev;
-            GUI.Box(new Rect(x, y, w, h), GUIContent.none, t.Window);
-            float cy = y + 16f * u;
-            t.Text.DrawWrapped(x + 18f * u, cy, title, PanelScale, innerW, PixelTheme.ColGold);
-            cy += titleH + 8f * u;
-            GUI.Box(new Rect(x + 18f * u, cy, innerW, lineH + 14f * u), GUIContent.none, t.Box);
-            string shown = _promptMasked ? new string('*', _promptText.Length) : _promptText;
-            bool caret = ((int)(Time.unscaledTime * 2f) & 1) == 0;
-            t.Text.DrawSingle(x + 28f * u, cy + 7f * u, shown + (caret ? "_" : ""), PanelScale, PixelTheme.ColText, innerW - 20f * u);
-            cy += lineH + 22f * u;
-            t.Text.DrawWrapped(x + 18f * u, cy, hint, PanelScale, innerW, PixelTheme.ColMuted);
+            GUI.ModalWindow(PromptWindowId, new Rect(x, y, w, h), _ =>
+            {
+                float innerX = 18f * u;
+                float cy = 16f * u;
+                t.Text.DrawWrapped(innerX, cy, title, PanelScale, innerW, PixelTheme.ColGold);
+                cy += titleH + 8f * u;
+                var inputRect = new Rect(innerX, cy, innerW, lineH + 14f * u);
+                GUI.Box(inputRect, GUIContent.none, t.Box);
+                if (GamepadInput?.IsGamepadUiActive == true) DrawFocusOutline(inputRect);
+                string shown = _textEditor.GetDisplayText(PasswordTextInput);
+                bool caret = ((int)(Time.unscaledTime * 2f) & 1) == 0;
+                t.Text.DrawSingle(innerX + 10f * u, cy + 7f * u, shown + (caret ? "_" : ""), PanelScale, PixelTheme.ColText, innerW - 20f * u);
+                cy += lineH + 22f * u;
+                t.Text.DrawWrapped(innerX, cy, hint, PanelScale, innerW, PixelTheme.ColMuted);
+                cy += hintH + 8f * u;
+                if (Button(new Rect(innerX, cy, buttonW, buttonH), confirm)) SubmitPrompt();
+                if (Button(new Rect(innerX + buttonW + 8f * u, cy, buttonW, buttonH), cancel)) ClosePrompt();
+            }, GUIContent.none, t.Window);
         }
 
         private static Color PlayerColor(byte id)
@@ -701,37 +663,6 @@ namespace InariOnline.Mod
 
         // ------------------------------------------------------------------ 留言板（无边框/无背景；T 输入）
 
-        private void HandleChatKeyEvents()
-        {
-            var e = Event.current;
-            if (e == null || e.type != EventType.KeyDown) return;
-            if (e.keyCode == KeyCode.Backspace)
-            {
-                if (_chatInputText.Length > 0) _chatInputText = _chatInputText.Substring(0, _chatInputText.Length - 1);
-                e.Use();
-                return;
-            }
-            if (e.keyCode == KeyCode.Return || e.keyCode == KeyCode.KeypadEnter)
-            {
-                SendChatInput();
-                e.Use();
-                return;
-            }
-            if (e.keyCode == KeyCode.Escape)
-            {
-                _chatInputText = string.Empty;
-                CloseChatInput();
-                e.Use();
-                return;
-            }
-            char c = e.character;
-            if (c >= 32 && c != 127 && c != '\n' && c != '\r' && c != '\t' && !e.control && !e.alt && !e.command)
-            {
-                if (_chatInputText.Length < 60) _chatInputText += c;
-                e.Use();
-            }
-        }
-
         private void DrawChatBoard()
         {
             if (_f8Mode != 2 && !_chatInputActive) return;
@@ -743,8 +674,12 @@ namespace InariOnline.Mod
             float chatLine = t.Text.LineHeight(ChatScale);
             float inputBoxH = chatLine + 24f * cu;
             float inputW = width - 28f * cu;
-            string hint = _chatInputActive ? Localization.T("chat.input_keys") : string.Empty;
-            float bottom = Screen.height - (_chatInputActive ? (inputBoxH + t.Text.MeasureHeight(hint, ChatScale, inputW) + 70f * cu) : 46f * cu);
+            bool editing = _chatInputActive && !GamepadTextInputOpen;
+            string hint = editing ? GamepadPromptHint(Localization.T("chat.input_keys"))
+                : ActiveGamepadPanel == GamepadPanel.Chat && GamepadInput?.IsGamepadUiActive == true
+                    ? Localization.T("input.gamepad_text_chat", BindingHint(GamepadAction.Confirm)) : string.Empty;
+            float hintH = hint.Length > 0 ? t.Text.MeasureHeight(hint, ChatScale, inputW) : 0f;
+            float bottom = Screen.height - hintH - (editing ? inputBoxH + 70f * cu : 46f * cu);
             float availH = Mathf.Max(60f, bottom - top);
             var entries = OnlineRuntime.GetChatEntries(); // 60 秒留存、最多 20 条，旧→新
 
@@ -774,15 +709,17 @@ namespace InariOnline.Mod
                 cy += b.Value;
             }
 
-            if (_chatInputActive)
+            if (editing)
             {
                 float iy = bottom + 8f;
                 GUI.Box(new Rect(x, iy, width, inputBoxH), GUIContent.none, t.Box);
                 string caret = ((int)(Time.unscaledTime * 2f) % 2 == 0) ? "|" : " ";
                 float textY = iy + Mathf.Max(4f, (inputBoxH - chatLine) * 0.5f);
-                t.Text.DrawSingle(x + 14f * cu, textY, Localization.T("chat.input", _chatInputText + caret), ChatScale, PixelTheme.ColText, inputW);
+                t.Text.DrawSingle(x + 14f * cu, textY, Localization.T("chat.input", _textEditor.Text + caret), ChatScale, PixelTheme.ColText, inputW);
                 t.Text.DrawWrapped(x + 14f * cu, iy + inputBoxH + 8f * cu, hint, ChatScale, inputW, PixelTheme.ColMuted);
             }
+            else if (hintH > 0f)
+                t.Text.DrawWrapped(x + 14f * cu, bottom + 8f * cu, hint, ChatScale, inputW, PixelTheme.ColMuted);
         }
 
         // ------------------------------------------------------------------ 角色头顶名牌 / 信号 / 10 秒消息气泡
@@ -1081,28 +1018,36 @@ namespace InariOnline.Mod
         private static string OnOff(bool enabled) => enabled ? Localization.T("common.on") : Localization.T("common.off");
         private static string Number(float value, string format = "0") => value.ToString(format, CultureInfo.InvariantCulture);
 
-        private Rect FitPanel(Rect rect, float contentHeight)
+        private Rect FitPanel(Rect rect, float contentHeight, float hintHeight)
         {
             rect.width = WinW;
             rect.x = Mathf.Clamp(rect.x, WindowMargin, Mathf.Max(WindowMargin, Screen.width - rect.width - WindowMargin));
-            rect.y = Mathf.Clamp(rect.y, WindowMargin, Mathf.Max(WindowMargin, Screen.height - 120f - WindowMargin));
-            rect.height = Mathf.Min(Mathf.Max(120f, contentHeight + 2f * GroupY), Screen.height - rect.y - WindowMargin);
+            float minHeight = Mathf.Max(120f, 2f * GroupY + hintHeight + BtnH);
+            rect.y = Mathf.Clamp(rect.y, WindowMargin, Mathf.Max(WindowMargin, Screen.height - minHeight - WindowMargin));
+            rect.height = Mathf.Min(Mathf.Max(minHeight, contentHeight + 2f * GroupY + hintHeight), Screen.height - rect.y - WindowMargin);
             return rect;
         }
 
-        private void BeginPanel(Rect window, ref Vector2 scroll, float contentHeight)
+        private void BeginPanel(GamepadPanel panel, Rect window, ref Vector2 scroll, float contentHeight, GamepadUiFocus focus = null)
         {
-            float height = window.height - 2f * GroupY;
-            var viewport = new Rect(GroupX, GroupY, ContentW + ScrollbarWidth, height);
-            var content = new Rect(0f, 0f, ContentW, Mathf.Max(height, contentHeight));
+            _panelHint = ActivePanelHint(panel);
+            _panelHintHeight = MeasurePanelHint(_panelHint);
+            _panelViewportHeight = Mathf.Max(1f, window.height - 2f * GroupY - _panelHintHeight);
+            var viewport = new Rect(GroupX, GroupY, ContentW + ScrollbarWidth, _panelViewportHeight);
+            var content = new Rect(0f, 0f, ContentW, Mathf.Max(_panelViewportHeight, contentHeight));
             scroll = GUI.BeginScrollView(viewport, scroll, content, false, false, GUIStyle.none, GUI.skin.verticalScrollbar);
+            BeginFocusLayout(panel, focus);
         }
 
-        private void FinishPanel(float y, ref float contentHeight)
+        private void FinishPanel(GamepadPanel panel, float y, ref float contentHeight, ref Vector2 scroll)
         {
-            GUI.EndScrollView();
             contentHeight = y + 4f * U;
+            var activate = FinishFocusLayout(panel, contentHeight, ref scroll);
+            GUI.EndScrollView();
+            if (_panelHint != null)
+                _theme.Text.DrawWrapped(GroupX, GroupY + _panelViewportHeight + 6f * U, _panelHint, HintScale, ContentW, PixelTheme.ColMuted);
             GUI.DragWindow(new Rect(0f, 0f, WinW, 34f));
+            activate?.Invoke();
         }
 
         private float MeasureHeight(string text, float width) => _theme.Text.MeasureHeight(text, PanelScale, width);
@@ -1134,14 +1079,6 @@ namespace InariOnline.Mod
 
         private float ButtonHeight(float width, string text) =>
             Mathf.Max(BtnH, MeasureHeight(text, Mathf.Max(1f, width - 16f * U)) + 12f * U);
-
-        private bool ButtonRow(ref float y, float width, string text, bool enabled = true)
-        {
-            float height = ButtonHeight(width, text);
-            bool clicked = Button(new Rect(0f, y, width, height), text, enabled);
-            y += height + 10f * U;
-            return clicked;
-        }
 
         private bool Button(Rect r, string text, bool enabled = true, bool danger = false, bool selected = false)
         {
@@ -1175,15 +1112,6 @@ namespace InariOnline.Mod
             y += Mathf.Max(titleH, hintH) + 2f * U;
         }
 
-        private static string FilterDigits(string s, int maxLen)
-        {
-            if (string.IsNullOrEmpty(s)) return string.Empty;
-            var chars = new List<char>(s.Length);
-            for (int i = 0; i < s.Length && chars.Count < maxLen; i++)
-                if (s[i] >= '0' && s[i] <= '9') chars.Add(s[i]);
-            return new string(chars.ToArray());
-        }
-
         private void ShowToast(Func<string> message, float seconds = 3.5f)
         {
             _toast = message;
@@ -1209,6 +1137,16 @@ namespace InariOnline.Mod
             return Localization.T("ui.lobby.unavailable");
         }
 
+        private void JoinWithCode()
+        {
+            if (ulong.TryParse(_joinCodeText, NumberStyles.None, CultureInfo.InvariantCulture, out var code) && code != 0)
+            {
+                _invalidJoinCode = false;
+                OnlineRuntime.JoinFromUi(code);
+            }
+            else _invalidJoinCode = true;
+        }
+
         private void DrawLobby(int id)
         {
             var t = _theme;
@@ -1216,7 +1154,10 @@ namespace InariOnline.Mod
             var lobby = OnlineRuntime.Lobby;
             float W = ContentW;
             float y = 0f;
-            BeginPanel(_lobbyRect, ref _lobbyScroll, _lobbyContentHeight);
+            bool showingFriends = ShowingFriends;
+            var panel = showingFriends ? GamepadPanel.Friends : GamepadPanel.Lobby;
+            _lobbyFocus.SetTab(showingFriends ? 1 : 0);
+            BeginPanel(panel, _lobbyRect, ref _lobbyScroll, _lobbyContentHeight, _lobbyFocus);
 
             DrawHeader(ref y, W, "F8");
             Label(0f, ref y, W, Teal(Localization.T("ui.launcher.online_panel")), PanelScale, null, 10f);
@@ -1228,18 +1169,18 @@ namespace InariOnline.Mod
             if (!plugin.OnlineEntryAvailable)
             {
                 Box(0f, ref y, W, Danger(Localization.T("gate.online_disabled")), OnlineEntryBlockText(plugin));
-                FinishPanel(y, ref _lobbyContentHeight);
+                FinishPanel(panel, y, ref _lobbyContentHeight, ref _lobbyScroll);
                 return;
             }
             if (!OnlineRuntime.OnlineEntryReady)
             {
                 Box(0f, ref y, W, Localization.T("ui.lobby.connecting_steam"), Localization.T("ui.lobby.steam_login_hint"));
-                FinishPanel(y, ref _lobbyContentHeight);
+                FinishPanel(panel, y, ref _lobbyContentHeight, ref _lobbyScroll);
                 return;
             }
 
             var role = OnlineRuntime.Role;
-            if (_showFriendList && role == LobbyRole.Host)
+            if (showingFriends)
             {
                 if (Time.unscaledTime >= _nextFriendsRefresh)
                 {
@@ -1247,7 +1188,7 @@ namespace InariOnline.Mod
                     _friends = OnlineRuntime.GetFriendsForInvite();
                 }
                 DrawFriendList(ref y, W);
-                FinishPanel(y, ref _lobbyContentHeight);
+                FinishPanel(panel, y, ref _lobbyContentHeight, ref _lobbyScroll);
                 return;
             }
 
@@ -1257,16 +1198,17 @@ namespace InariOnline.Mod
                 string visibility = Localization.T("settings.room.new_visibility", RoomVisibility());
                 string password = Localization.T("settings.room.new_password", RoomPasswordAction());
                 float height = Mathf.Max(ButtonHeight(half, visibility), ButtonHeight(half, password));
-                if (Button(new Rect(0f, y, half, height), visibility)) OnlineRuntime.ToggleRoomVisibilityFromUi();
-                if (Button(new Rect(half + 12f * U, y, half, height), password))
-                    OpenPrompt(() => Localization.T("prompt.new_room_password", LineBreak), true,
-                        pwd => OnlineRuntime.SetRoomPasswordFromUi(pwd));
+                FocusButton("new-room-visibility", new Rect(0f, y, half, height), visibility,
+                    OnlineRuntime.ToggleRoomVisibilityFromUi, !OnlineRuntime.Busy);
+                FocusButton("new-room-password", new Rect(half + 12f * U, y, half, height), password,
+                    () => OpenPrompt(() => Localization.T("prompt.new_room_password", LineBreak), PromptTextKind.RoomPassword,
+                        OnlineRuntime.SetRoomPasswordFromUi), !OnlineRuntime.Busy);
                 y += height + 10f * U;
                 string create = Localization.T("ui.launcher.create_room");
                 string search = Localization.T("ui.launcher.search_rooms");
                 height = Mathf.Max(ButtonHeight(half, create), ButtonHeight(half, search));
-                if (Button(new Rect(0f, y, half, height), create, !OnlineRuntime.Busy)) OnlineRuntime.HostFromUi();
-                if (Button(new Rect(half + 12f * U, y, half, height), search, !OnlineRuntime.Busy)) OnlineRuntime.SearchFromUi();
+                FocusButton("create-room", new Rect(0f, y, half, height), create, OnlineRuntime.HostFromUi, !OnlineRuntime.Busy);
+                FocusButton("search-rooms", new Rect(half + 12f * U, y, half, height), search, OnlineRuntime.SearchFromUi, !OnlineRuntime.Busy);
                 y += height + 10f * U;
                 Label(0f, ref y, W, Muted(OnlineRuntime.RoomIsPublic
                     ? Localization.T("ui.lobby.public_room_hint") : Localization.T("ui.lobby.private_room_hint")), PanelScale, null, 8f);
@@ -1275,18 +1217,15 @@ namespace InariOnline.Mod
                 float joinW = Mathf.Min(W * 0.4f, Mathf.Max(118f * U, t.Text.MeasureWidth(join, PanelScale) + 18f * U));
                 float fieldW = W - joinW - 12f * U;
                 Label(0f, ref y, W, Gold(Localization.T("ui.lobby.join_with_code")), PanelScale, null, 4f);
-                float rowY = y;
-                _joinCodeText = FilterDigits(GUI.TextField(new Rect(0f, rowY, fieldW, BtnH), _joinCodeText, 24, t.TextField), 24);
+                var codeField = new Rect(0f, y, fieldW, BtnH);
+                string typedCode = GUI.TextField(codeField, _joinCodeText, UnmaskedTextLimit, t.TextField);
+                if (typedCode != _joinCodeText)
+                    _joinCodeText = GamepadTextEditor.NormalizeSingleLine(typedCode, UnmaskedTextLimit, numericOnly: true);
+                RegisterFocus("join-code", codeField, true, () => OpenPrompt(() => Localization.T("prompt.join_code"), PromptTextKind.JoinCode,
+                    code => { _joinCodeText = code; _invalidJoinCode = false; }, _joinCodeText));
                 height = ButtonHeight(joinW, join);
-                if (Button(new Rect(fieldW + 12f * U, rowY, joinW, height), join, _joinCodeText.Length >= 6 && !OnlineRuntime.Busy))
-                {
-                    if (ulong.TryParse(_joinCodeText, NumberStyles.None, CultureInfo.InvariantCulture, out var code) && code != 0)
-                    {
-                        _invalidJoinCode = false;
-                        OnlineRuntime.JoinFromUi(code);
-                    }
-                    else _invalidJoinCode = true;
-                }
+                FocusButton("join-with-code", new Rect(fieldW + 12f * U, y, joinW, height), join,
+                    JoinWithCode, _joinCodeText.Length >= 6 && !OnlineRuntime.Busy);
                 y += height + 10f * U;
                 Label(0f, ref y, W, Muted(Localization.T("ui.lobby.join_code_hint")), PanelScale, null, 8f);
                 if (_invalidJoinCode) Label(0f, ref y, W, Danger(Localization.T("error.invalid_join_code")), PanelScale, null, 6f);
@@ -1312,26 +1251,27 @@ namespace InariOnline.Mod
                     float textW = W - buttonW - 32f * U;
                     float textH = MeasureHeight(detail, textW);
                     height = Mathf.Max(textH, buttonH) + 12f * U;
-                    GUI.Box(new Rect(0f, y, W, height), GUIContent.none, t.Box);
+                    var row = new Rect(0f, y, W, height);
+                    GUI.Box(row, GUIContent.none, t.Box);
                     t.Text.DrawWrapped(12f * U, y + (height - textH) * 0.5f, detail, PanelScale, textW, PixelTheme.ColText);
-                    if (Button(new Rect(W - buttonW - 8f * U, y + (height - buttonH) * 0.5f, buttonW, buttonH), action, s.Compatible && !OnlineRuntime.Busy))
+                    FocusButton($"public-room/{s.LobbyId}", new Rect(W - buttonW - 8f * U, y + (height - buttonH) * 0.5f, buttonW, buttonH), action, () =>
                     {
                         if (s.HasPassword)
                         {
                             ulong targetId = s.LobbyId;
                             string hostName = s.HostName ?? string.Empty;
-                            OpenPrompt(() => Localization.T("prompt.join_host_room", hostName), true,
+                            OpenPrompt(() => Localization.T("prompt.join_host_room", hostName), PromptTextKind.JoinPassword,
                                 pwd => OnlineRuntime.JoinFromUi(targetId, pwd));
                         }
                         else OnlineRuntime.JoinFromUi(s.LobbyId, null);
-                    }
+                    }, s.Compatible && !OnlineRuntime.Busy, focusBounds: row);
                     y += height + 6f * U;
                 }
                 if (OnlineRuntime.SearchResults.Count == 0)
                 {
                     Box(0f, ref y, W, Dim(Localization.T("ui.lobby.no_public_rooms")));
                 }
-                if (ButtonRow(ref y, Mathf.Min(W, 260f * U), Localization.T("ui.launcher.settings"))) OpenSettings();
+                FocusButtonRow("settings", ref y, Mathf.Min(W, 260f * U), Localization.T("ui.launcher.settings"), OpenSettings);
             }
             else if (role == LobbyRole.Host && lobby != null)
             {
@@ -1345,19 +1285,20 @@ namespace InariOnline.Mod
                 string invite = Localization.T("ui.launcher.invites");
                 string close = Localization.T("ui.lobby.close_room");
                 float height = Mathf.Max(ButtonHeight(third, copy), ButtonHeight(third, invite), ButtonHeight(third, close));
-                if (Button(new Rect(0f, y, third, height), copy))
+                FocusButton("copy-join-code", new Rect(0f, y, third, height), copy, () =>
                 {
                     GUIUtility.systemCopyBuffer = lobby.CurrentLobbyId.ToString(CultureInfo.InvariantCulture);
                     _invalidJoinCode = false;
                     ShowToast(() => Localization.T("ui.lobby.join_code_copied"));
-                }
-                if (Button(new Rect(third + 12f * U, y, third, height), invite))
+                });
+                FocusButton("open-friends", new Rect(third + 12f * U, y, third, height), invite, () =>
                 {
                     _friends = OnlineRuntime.GetFriendsForInvite();
                     _showFriendList = true;
                     _lobbyScroll = Vector2.zero;
-                }
-                if (Button(new Rect((third + 12f * U) * 2f, y, third, height), close, true, true)) OnlineRuntime.LeaveFromUi();
+                });
+                FocusButton("close-room", new Rect((third + 12f * U) * 2f, y, third, height), close,
+                    () => OnlineRuntime.LeaveFromUi(), !OnlineRuntime.Busy, danger: true);
                 y += height + 10f * U;
                 if (_invalidJoinCode) Label(0f, ref y, W, Muted(Localization.T("error.invalid_join_code")), PanelScale, null, 4f);
                 if (!string.IsNullOrEmpty(OnlineRuntime.LastInviteMessage)) Label(0f, ref y, W, Teal(OnlineRuntime.LastInviteMessage), PanelScale, null, 4f);
@@ -1366,12 +1307,13 @@ namespace InariOnline.Mod
                 string cutscene = Localization.T("settings.story.shared", CutsceneSync.Available ? OnOff(OnlineRuntime.RoomCoopCutscene) : Localization.T("common.unsupported"));
                 string sync = Localization.T("settings.story.sync", OnOff(InariOnlinePlugin.Cfg.SyncStoryWithHost.Value));
                 height = Mathf.Max(ButtonHeight(sh, cutscene), ButtonHeight(sh, sync));
-                if (Button(new Rect(0f, y, sh, height), cutscene, CutsceneSync.Available))
-                    ToggleStorySetting(InariOnlinePlugin.Cfg.CoopCutsceneAllPlayers, true);
-                if (Button(new Rect(sh + 12f * U, y, sh, height), sync)) ToggleStorySetting(InariOnlinePlugin.Cfg.SyncStoryWithHost, false);
+                FocusButton("shared-story", new Rect(0f, y, sh, height), cutscene,
+                    () => ToggleStorySetting(InariOnlinePlugin.Cfg.CoopCutsceneAllPlayers, true), CutsceneSync.Available);
+                FocusButton("sync-story", new Rect(sh + 12f * U, y, sh, height), sync,
+                    () => ToggleStorySetting(InariOnlinePlugin.Cfg.SyncStoryWithHost, false));
                 y += height + 10f * U;
                 Label(0f, ref y, W, Muted(Localization.T("settings.story.host_hint")), PanelScale, null, 6f);
-                if (ButtonRow(ref y, Mathf.Min(W, 260f * U), Localization.T("ui.launcher.settings"))) OpenSettings();
+                FocusButtonRow("settings", ref y, Mathf.Min(W, 260f * U), Localization.T("ui.launcher.settings"), OpenSettings);
                 string status;
                 string sub;
                 if (OnlineRuntime.HostInGame || (OnlineRuntime.HostInLoading && OnlineRuntime.HostPeerCount > 0))
@@ -1398,7 +1340,8 @@ namespace InariOnline.Mod
                 string sync = Localization.T("settings.story.sync", OnOff(InariOnlinePlugin.Cfg.SyncStoryWithHost.Value));
                 string shared = Localization.T("settings.story.shared_host", OnOff(OnlineRuntime.RoomCoopCutscene));
                 float height = Mathf.Max(ButtonHeight(gh, sync), ButtonHeight(gh, shared));
-                if (Button(new Rect(0f, y, gh, height), sync)) ToggleStorySetting(InariOnlinePlugin.Cfg.SyncStoryWithHost, false);
+                FocusButton("sync-story", new Rect(0f, y, gh, height), sync,
+                    () => ToggleStorySetting(InariOnlinePlugin.Cfg.SyncStoryWithHost, false));
                 var sharedBox = new Rect(gh + 12f * U, y, gh, height);
                 GUI.Box(sharedBox, GUIContent.none, t.Box);
                 DrawCentered(sharedBox, shared, PanelScale, PixelTheme.ColMuted, 16f * U);
@@ -1407,11 +1350,9 @@ namespace InariOnline.Mod
                 string leave = Localization.T("ui.lobby.leave_room");
                 string enter = Localization.T("ui.launcher.enter_game");
                 height = Mathf.Max(ButtonHeight(gh, leave), ButtonHeight(gh, enter));
-                if (Button(new Rect(0f, y, gh, height), leave, true, true)) OnlineRuntime.LeaveFromUi();
+                FocusButton("leave-room", new Rect(0f, y, gh, height), leave, () => OnlineRuntime.LeaveFromUi(), danger: true);
                 if (OnlineRuntime.CanEnterGameFromPanel)
-                {
-                    if (Button(new Rect(gh + 12f * U, y, gh, height), enter)) OnlineRuntime.EnterGameFromPanel();
-                }
+                    FocusButton("enter-game", new Rect(gh + 12f * U, y, gh, height), enter, OnlineRuntime.EnterGameFromPanel);
                 y += height + 10f * U;
                 string status;
                 string sub;
@@ -1441,10 +1382,10 @@ namespace InariOnline.Mod
                     sub = Muted(Localization.T("ui.lobby.guest_connection_hint"));
                 }
                 Box(0f, ref y, W, status, sub);
-                if (ButtonRow(ref y, Mathf.Min(W, 260f * U), Localization.T("ui.launcher.settings"))) OpenSettings();
+                FocusButtonRow("settings", ref y, Mathf.Min(W, 260f * U), Localization.T("ui.launcher.settings"), OpenSettings);
             }
 
-            FinishPanel(y, ref _lobbyContentHeight);
+            FinishPanel(panel, y, ref _lobbyContentHeight, ref _lobbyScroll);
         }
 
         private void DrawFriendList(ref float y, float W)
@@ -1463,23 +1404,20 @@ namespace InariOnline.Mod
                 string status = f.PlayingThisGame ? Success(f.Status) : Muted(f.Status);
                 float nameH = MeasureHeight(f.Name, textW);
                 float height = Mathf.Max(nameH + MeasureHeight(status, textW), buttonH) + 12f * U;
-                GUI.Box(new Rect(0f, y, W, height), GUIContent.none, t.Box);
+                var row = new Rect(0f, y, W, height);
+                GUI.Box(row, GUIContent.none, t.Box);
                 t.Text.DrawWrapped(12f * U, y + 6f * U, f.Name, PanelScale, textW, PixelTheme.ColText);
                 t.Text.DrawWrapped(12f * U, y + 6f * U + nameH, status, PanelScale, textW, PixelTheme.ColText);
-                if (Button(new Rect(W - buttonW - 8f * U, y + (height - buttonH) * 0.5f, buttonW, buttonH), invite))
+                FocusButton($"invite-friend/{f.SteamId}", new Rect(W - buttonW - 8f * U, y + (height - buttonH) * 0.5f, buttonW, buttonH), invite, () =>
                 {
                     if (OnlineRuntime.InviteFriend(f.SteamId)) ShowToast(() => Localization.T("ui.friends.invite_sent"));
-                }
+                }, !OnlineRuntime.Busy, focusBounds: row);
                 y += height + 6f * U;
             }
             if (_friends.Count == 0) Box(0f, ref y, W, Dim(Localization.T("ui.friends.empty")));
             else if (_friends.Count > 9) Label(0f, ref y, W, Muted(Localization.T("ui.friends.list_limit", 9, _friends.Count)), PanelScale, null, 6f);
             if (!string.IsNullOrEmpty(OnlineRuntime.LastInviteMessage)) Box(0f, ref y, W, Teal(OnlineRuntime.LastInviteMessage));
-            if (ButtonRow(ref y, Mathf.Min(W, 220f * U), Localization.T("ui.lobby.back_to_room")))
-            {
-                _showFriendList = false;
-                _lobbyScroll = Vector2.zero;
-            }
+            FocusButtonRow("back-to-room", ref y, Mathf.Min(W, 220f * U), Localization.T("ui.lobby.back_to_room"), CloseFriendList);
         }
 
         private void DrawMembers(SteamLobbyService lobby, ref float y, float W, bool allowKick = false)
@@ -1500,13 +1438,14 @@ namespace InariOnline.Mod
                     : m.Ready == "1" ? Success(Localization.T("common.ready")) : Muted(Localization.T("ui.lobby.member_joined"));
                 float nameH = MeasureHeight(name, textW);
                 float height = Mathf.Max(nameH + MeasureHeight(state, textW), showKick ? buttonH : 0f) + 12f * U;
-                GUI.Box(new Rect(0f, y, W, height), GUIContent.none, t.Box);
+                var row = new Rect(0f, y, W, height);
+                GUI.Box(row, GUIContent.none, t.Box);
                 t.Text.DrawWrapped(12f * U, y + 6f * U, name, PanelScale, textW, PixelTheme.ColText);
                 t.Text.DrawWrapped(12f * U, y + 6f * U + nameH, state, PanelScale, textW, PixelTheme.ColText);
                 if (showKick)
                 {
-                    if (Button(new Rect(W - buttonW - 8f * U, y + (height - buttonH) * 0.5f, buttonW, buttonH), kick, true, true))
-                        OnlineRuntime.KickMemberFromUi(m.SteamId, m.Name);
+                    FocusButton($"kick-member/{m.SteamId}", new Rect(W - buttonW - 8f * U, y + (height - buttonH) * 0.5f, buttonW, buttonH), kick,
+                        () => OnlineRuntime.KickMemberFromUi(m.SteamId, m.Name), !OnlineRuntime.Busy, danger: true, focusBounds: row);
                 }
                 y += height + 6f * U;
             }
@@ -1521,7 +1460,8 @@ namespace InariOnline.Mod
             OnlineRuntime.UpdateHostRulesFromUi();
         }
 
-        private void StepperRow(ref float y, float width, string label, string value, Action onMinus, Action onPlus)
+        private void StepperRow(string id, ref float y, float width, string label, string value, Action onMinus, Action onPlus,
+            bool enabled = true)
         {
             float plusW = Mathf.Min(width * 0.18f, Mathf.Max(48f * U, _theme.Text.LineHeight(PanelScale) + 8f * U));
             float valW = Mathf.Min(width * 0.32f, Mathf.Max(92f * U, _theme.Text.MeasureWidth(value, PanelScale) + 16f * U));
@@ -1531,11 +1471,16 @@ namespace InariOnline.Mod
             float labelW = Mathf.Max(1f, minusX - 10f * U);
             float labelH = MeasureHeight(label, labelW);
             float height = Mathf.Max(BtnH, Mathf.Max(labelH, MeasureHeight(value, Mathf.Max(1f, valW - 8f * U))) + 8f * U);
-            bool minus = Button(new Rect(minusX, y, plusW, height), "-");
+            RegisterFocus(id, new Rect(0f, y, width, height), enabled, onPlus, delta =>
+            {
+                if (delta < 0) onMinus();
+                else onPlus();
+            });
+            bool minus = Button(new Rect(minusX, y, plusW, height), "-", enabled);
             var valueBox = new Rect(valX, y, valW, height);
             GUI.Box(valueBox, GUIContent.none, _theme.Box);
             DrawCentered(valueBox, value, PanelScale, PixelTheme.ColGold, 8f * U);
-            bool plus = Button(new Rect(plusX, y, plusW, height), "+");
+            bool plus = Button(new Rect(plusX, y, plusW, height), "+", enabled);
             _theme.Text.DrawWrapped(0f, y + (height - labelH) * 0.5f, label, PanelScale, labelW, PixelTheme.ColText);
             y += height + 10f * U;
             if (minus) onMinus();
@@ -1568,100 +1513,101 @@ namespace InariOnline.Mod
                 : Localization.T("settings.balance.effect_per_player", hp, poise, Math.Max(1, playerCount));
         }
 
+        private static readonly string[] VoicePushToTalkKeys = { "V", "B", "N", "G" };
+
         private void DrawSettings(int id)
         {
             var cfg = InariOnlinePlugin.Cfg;
             float W = ContentW;
             float y = 0f;
-            BeginPanel(_settingsRect, ref _settingsScroll, _settingsContentHeight);
+            const GamepadPanel panel = GamepadPanel.Settings;
+            BeginPanel(panel, _settingsRect, ref _settingsScroll, _settingsContentHeight, _settingsFocus);
             DrawHeader(ref y, W, "F8");
             Label(0f, ref y, W, Teal(Localization.T("ui.launcher.settings")), PanelScale, null, 8f);
 
-            string[] tabs =
-            {
-                Localization.T("settings.tab.interface"), Localization.T("settings.tab.death"), Localization.T("settings.tab.balance"),
-                Localization.T("ui.lobby.room_name"), Localization.T("settings.tab.voice")
-            };
+            var tabs = new string[_settingsFocus.TabCount];
+            for (int i = 0; i < tabs.Length; i++) tabs[i] = SettingsTabName(i);
             float tabGap = 8f * U;
             float tabW = (W - tabGap * (tabs.Length - 1)) / tabs.Length;
             float tabH = BtnH;
             foreach (string tab in tabs) tabH = Mathf.Max(tabH, ButtonHeight(tabW, tab));
             for (int i = 0; i < tabs.Length; i++)
             {
-                if (Button(new Rect((tabW + tabGap) * i, y, tabW, tabH), tabs[i], selected: _settingsTab == i) && _settingsTab != i)
-                {
-                    _settingsTab = i;
+                if (Button(new Rect((tabW + tabGap) * i, y, tabW, tabH), tabs[i], selected: _settingsFocus.TabIndex == i) && _settingsFocus.SetTab(i))
                     _settingsScroll = Vector2.zero;
-                }
             }
             y += tabH + 10f * U;
 
-            if (_settingsTab == 0)
+            if (_settingsFocus.TabIndex == 0)
             {
                 var languages = Localization.Languages;
                 int languageIndex = Localization.SelectedIndex;
-                if (ButtonRow(ref y, W, Localization.T("settings.language", languages[languageIndex].DisplayName), languages.Count > 1))
+                FocusChoiceRow(nameof(cfg.Language), ref y, W, Localization.T("settings.language", languages[languageIndex].DisplayName), delta =>
                 {
-                    cfg.Language.Value = languages[(languageIndex + 1) % languages.Count].Locale;
+                    cfg.Language.Value = languages[(languageIndex + delta + languages.Count) % languages.Count].Locale;
                     Localization.ApplyLanguage();
                     SaveSettings();
-                }
-                if (ButtonRow(ref y, W, Localization.T("settings.font.panel", PanelScale, ScaleLabel(PanelScale))))
+                }, languages.Count > 1);
+                FocusChoiceRow(nameof(cfg.PanelFontScale), ref y, W, Localization.T("settings.font.panel", PanelScale, ScaleLabel(PanelScale)), delta =>
                 {
-                    cfg.PanelFontScale.Value = cfg.PanelFontScale.Value % 3 + 1;
+                    cfg.PanelFontScale.Value = (PanelScale - 1 + delta + 3) % 3 + 1;
                     SaveSettings();
-                }
-                if (ButtonRow(ref y, W, Localization.T("settings.font.chat", ChatScale, ScaleLabel(ChatScale))))
+                });
+                FocusChoiceRow(nameof(cfg.ChatFontScale), ref y, W, Localization.T("settings.font.chat", ChatScale, ScaleLabel(ChatScale)), delta =>
                 {
-                    cfg.ChatFontScale.Value = cfg.ChatFontScale.Value % 3 + 1;
+                    cfg.ChatFontScale.Value = (ChatScale - 1 + delta + 3) % 3 + 1;
                     SaveSettings();
-                }
-                if (ButtonRow(ref y, W, Localization.T("settings.story.sync_setting", OnOff(cfg.SyncStoryWithHost.Value))))
+                });
+                FocusButtonRow(nameof(cfg.SyncStoryWithHost), ref y, W, Localization.T("settings.story.sync_setting", OnOff(cfg.SyncStoryWithHost.Value)), () =>
                 {
                     cfg.SyncStoryWithHost.Value = !cfg.SyncStoryWithHost.Value;
                     SaveSettings();
-                }
+                });
                 if (!CutsceneSync.Available)
                 {
                     Label(0f, ref y, W, Muted(Localization.T("settings.story.shared_unavailable")), PanelScale, null, 6f);
                 }
-                else if (ButtonRow(ref y, W, Localization.T("settings.story.shared_host", OnOff(cfg.CoopCutsceneAllPlayers.Value))))
+                else
                 {
-                    cfg.CoopCutsceneAllPlayers.Value = !cfg.CoopCutsceneAllPlayers.Value;
-                    SaveSettings();
+                    FocusButtonRow(nameof(cfg.CoopCutsceneAllPlayers), ref y, W,
+                        Localization.T("settings.story.shared_host", OnOff(cfg.CoopCutsceneAllPlayers.Value)), () =>
+                        {
+                            cfg.CoopCutsceneAllPlayers.Value = !cfg.CoopCutsceneAllPlayers.Value;
+                            SaveSettings();
+                        });
                 }
                 Label(0f, ref y, W, Muted(Localization.T("settings.font.preview")), PanelScale, null, 4f);
                 Label(0f, ref y, W, Muted(Localization.T("settings.story.saved_hint")), PanelScale, null, 6f);
             }
-            else if (_settingsTab == 1)
+            else if (_settingsFocus.TabIndex == 1)
             {
                 string deathMode = cfg.DeathMode.Value == DeathMode.RespawnAtLastRespawnPoint
                     ? Localization.T("settings.death.mode_respawn") : Localization.T("settings.death.mode_spectate");
-                if (ButtonRow(ref y, W, deathMode))
+                FocusChoiceRow(nameof(cfg.DeathMode), ref y, W, deathMode, _ =>
                 {
                     cfg.DeathMode.Value = cfg.DeathMode.Value == DeathMode.RespawnAtLastRespawnPoint ? DeathMode.SpectateUntilNextRespawnPoint : DeathMode.RespawnAtLastRespawnPoint;
                     SaveSettings();
-                }
-                if (ButtonRow(ref y, W, Localization.T("settings.death.penalty", OnOff(cfg.DeathPenaltyEnabled.Value))))
+                });
+                FocusButtonRow(nameof(cfg.DeathPenaltyEnabled), ref y, W, Localization.T("settings.death.penalty", OnOff(cfg.DeathPenaltyEnabled.Value)), () =>
                 {
                     cfg.DeathPenaltyEnabled.Value = !cfg.DeathPenaltyEnabled.Value;
                     SaveSettings();
-                }
-                StepperRow(ref y, W, Localization.T("settings.death.base_delay"), Localization.T("common.seconds", Number(cfg.DeathPenaltyBaseSeconds.Value)),
+                });
+                StepperRow(nameof(cfg.DeathPenaltyBaseSeconds), ref y, W, Localization.T("settings.death.base_delay"), Localization.T("common.seconds", Number(cfg.DeathPenaltyBaseSeconds.Value)),
                     () => { cfg.DeathPenaltyBaseSeconds.Value = Mathf.Max(0f, cfg.DeathPenaltyBaseSeconds.Value - 1f); SaveSettings(); },
                     () => { cfg.DeathPenaltyBaseSeconds.Value = Mathf.Min(60f, cfg.DeathPenaltyBaseSeconds.Value + 1f); SaveSettings(); });
-                StepperRow(ref y, W, Localization.T("settings.death.delay_per_death"), Localization.T("common.seconds", Number(cfg.DeathPenaltyIncrementSeconds.Value)),
+                StepperRow(nameof(cfg.DeathPenaltyIncrementSeconds), ref y, W, Localization.T("settings.death.delay_per_death"), Localization.T("common.seconds", Number(cfg.DeathPenaltyIncrementSeconds.Value)),
                     () => { cfg.DeathPenaltyIncrementSeconds.Value = Mathf.Max(0f, cfg.DeathPenaltyIncrementSeconds.Value - 1f); SaveSettings(); },
                     () => { cfg.DeathPenaltyIncrementSeconds.Value = Mathf.Min(30f, cfg.DeathPenaltyIncrementSeconds.Value + 1f); SaveSettings(); });
-                StepperRow(ref y, W, Localization.T("settings.death.max_delay"), Localization.T("common.seconds", Number(cfg.DeathPenaltyMaxSeconds.Value)),
+                StepperRow(nameof(cfg.DeathPenaltyMaxSeconds), ref y, W, Localization.T("settings.death.max_delay"), Localization.T("common.seconds", Number(cfg.DeathPenaltyMaxSeconds.Value)),
                     () => { cfg.DeathPenaltyMaxSeconds.Value = Mathf.Max(0f, cfg.DeathPenaltyMaxSeconds.Value - 5f); SaveSettings(); },
                     () => { cfg.DeathPenaltyMaxSeconds.Value = Mathf.Min(120f, cfg.DeathPenaltyMaxSeconds.Value + 5f); SaveSettings(); });
-                if (ButtonRow(ref y, W, Localization.T("settings.death.catch_up", OnOff(cfg.CatchUpEnabled.Value))))
+                FocusButtonRow(nameof(cfg.CatchUpEnabled), ref y, W, Localization.T("settings.death.catch_up", OnOff(cfg.CatchUpEnabled.Value)), () =>
                 {
                     cfg.CatchUpEnabled.Value = !cfg.CatchUpEnabled.Value;
                     SaveSettings();
-                }
-                StepperRow(ref y, W, Localization.T("settings.death.respawn_point_gap"), cfg.CatchUpGapThreshold.Value.ToString(CultureInfo.InvariantCulture),
+                });
+                StepperRow(nameof(cfg.CatchUpGapThreshold), ref y, W, Localization.T("settings.death.respawn_point_gap"), cfg.CatchUpGapThreshold.Value.ToString(CultureInfo.InvariantCulture),
                     () => { cfg.CatchUpGapThreshold.Value = Mathf.Max(1, cfg.CatchUpGapThreshold.Value - 1); SaveSettings(); },
                     () => { cfg.CatchUpGapThreshold.Value = Mathf.Min(6, cfg.CatchUpGapThreshold.Value + 1); SaveSettings(); });
                 string limitMode = cfg.CatchUpLimit.Value switch
@@ -1670,92 +1616,92 @@ namespace InariOnline.Mod
                     CatchUpLimitMode.PerSave => Localization.T("settings.death.limit_per_save"),
                     _ => Localization.T("common.unlimited")
                 };
-                if (ButtonRow(ref y, W, Localization.T("settings.death.catch_up_limit", limitMode)))
+                FocusChoiceRow(nameof(cfg.CatchUpLimit), ref y, W, Localization.T("settings.death.catch_up_limit", limitMode), delta =>
                 {
-                    cfg.CatchUpLimit.Value = cfg.CatchUpLimit.Value == CatchUpLimitMode.PerHour ? CatchUpLimitMode.PerSave : cfg.CatchUpLimit.Value == CatchUpLimitMode.PerSave ? CatchUpLimitMode.None : CatchUpLimitMode.PerHour;
+                    var current = cfg.CatchUpLimit.Value;
+                    int index = current is CatchUpLimitMode.PerHour or CatchUpLimitMode.PerSave ? (int)current : 0;
+                    cfg.CatchUpLimit.Value = (CatchUpLimitMode)((index + delta + 3) % 3);
                     SaveSettings();
-                }
+                });
                 if (cfg.CatchUpLimit.Value == CatchUpLimitMode.PerHour)
                 {
-                    StepperRow(ref y, W, Localization.T("settings.death.uses_per_hour"), cfg.CatchUpPerHourLimit.Value.ToString(CultureInfo.InvariantCulture),
+                    StepperRow(nameof(cfg.CatchUpPerHourLimit), ref y, W, Localization.T("settings.death.uses_per_hour"), cfg.CatchUpPerHourLimit.Value.ToString(CultureInfo.InvariantCulture),
                         () => { cfg.CatchUpPerHourLimit.Value = Mathf.Max(0, cfg.CatchUpPerHourLimit.Value - 1); SaveSettings(); },
                         () => { cfg.CatchUpPerHourLimit.Value = Mathf.Min(20, cfg.CatchUpPerHourLimit.Value + 1); SaveSettings(); });
                 }
                 else if (cfg.CatchUpLimit.Value == CatchUpLimitMode.PerSave)
                 {
-                    StepperRow(ref y, W, Localization.T("settings.death.uses_per_save"), cfg.CatchUpPerSaveLimit.Value.ToString(CultureInfo.InvariantCulture),
+                    StepperRow(nameof(cfg.CatchUpPerSaveLimit), ref y, W, Localization.T("settings.death.uses_per_save"), cfg.CatchUpPerSaveLimit.Value.ToString(CultureInfo.InvariantCulture),
                         () => { cfg.CatchUpPerSaveLimit.Value = Mathf.Max(0, cfg.CatchUpPerSaveLimit.Value - 1); SaveSettings(); },
                         () => { cfg.CatchUpPerSaveLimit.Value = Mathf.Min(20, cfg.CatchUpPerSaveLimit.Value + 1); SaveSettings(); });
                 }
-                if (ButtonRow(ref y, W, Localization.T("settings.death.force_teleport", OnOff(cfg.ForceTeleportEnabled.Value))))
+                FocusButtonRow(nameof(cfg.ForceTeleportEnabled), ref y, W, Localization.T("settings.death.force_teleport", OnOff(cfg.ForceTeleportEnabled.Value)), () =>
                 {
                     cfg.ForceTeleportEnabled.Value = !cfg.ForceTeleportEnabled.Value;
                     SaveSettings();
-                }
-                StepperRow(ref y, W, Localization.T("settings.death.force_threshold"), cfg.ForceTeleportGapThreshold.Value.ToString(CultureInfo.InvariantCulture),
+                });
+                StepperRow(nameof(cfg.ForceTeleportGapThreshold), ref y, W, Localization.T("settings.death.force_threshold"), cfg.ForceTeleportGapThreshold.Value.ToString(CultureInfo.InvariantCulture),
                     () => { cfg.ForceTeleportGapThreshold.Value = Mathf.Max(1, cfg.ForceTeleportGapThreshold.Value - 1); SaveSettings(); },
                     () => { cfg.ForceTeleportGapThreshold.Value = Mathf.Min(9, cfg.ForceTeleportGapThreshold.Value + 1); SaveSettings(); });
-                StepperRow(ref y, W, Localization.T("settings.death.force_countdown"), Localization.T("common.seconds", Number(cfg.ForceTeleportCountdownSeconds.Value)),
+                StepperRow(nameof(cfg.ForceTeleportCountdownSeconds), ref y, W, Localization.T("settings.death.force_countdown"), Localization.T("common.seconds", Number(cfg.ForceTeleportCountdownSeconds.Value)),
                     () => { cfg.ForceTeleportCountdownSeconds.Value = Mathf.Max(1f, cfg.ForceTeleportCountdownSeconds.Value - 1f); SaveSettings(); },
                     () => { cfg.ForceTeleportCountdownSeconds.Value = Mathf.Min(60f, cfg.ForceTeleportCountdownSeconds.Value + 1f); SaveSettings(); });
             }
-            else if (_settingsTab == 2)
+            else if (_settingsFocus.TabIndex == 2)
             {
-                if (ButtonRow(ref y, W, Localization.T("settings.balance.enabled", OnOff(cfg.BalanceEnabled.Value))))
+                FocusButtonRow(nameof(cfg.BalanceEnabled), ref y, W, Localization.T("settings.balance.enabled", OnOff(cfg.BalanceEnabled.Value)), () =>
                 {
                     cfg.BalanceEnabled.Value = !cfg.BalanceEnabled.Value;
                     SaveSettings();
-                }
+                });
                 string mode = cfg.BalanceMode.Value == CoopBalanceMode.Fixed ? Localization.T("settings.balance.fixed") : Localization.T("settings.balance.per_player");
-                if (ButtonRow(ref y, W, Localization.T("settings.balance.mode", mode)))
+                FocusChoiceRow(nameof(cfg.BalanceMode), ref y, W, Localization.T("settings.balance.mode", mode), _ =>
                 {
                     cfg.BalanceMode.Value = cfg.BalanceMode.Value == CoopBalanceMode.Fixed ? CoopBalanceMode.PerAdditionalPlayer : CoopBalanceMode.Fixed;
                     SaveSettings();
-                }
-                if (ButtonRow(ref y, W, Localization.T("settings.balance.health_unit", BonusUnitLabel(cfg.BalanceHealthUnit.Value))))
+                });
+                FocusChoiceRow(nameof(cfg.BalanceHealthUnit), ref y, W, Localization.T("settings.balance.health_unit", BonusUnitLabel(cfg.BalanceHealthUnit.Value)), _ =>
                 {
                     cfg.BalanceHealthUnit.Value = cfg.BalanceHealthUnit.Value == CoopBonusUnit.Percent ? CoopBonusUnit.Flat : CoopBonusUnit.Percent;
                     SaveSettings();
-                }
-                if (ButtonRow(ref y, W, Localization.T("settings.balance.poise_unit", BonusUnitLabel(cfg.BalancePoiseUnit.Value))))
+                });
+                FocusChoiceRow(nameof(cfg.BalancePoiseUnit), ref y, W, Localization.T("settings.balance.poise_unit", BonusUnitLabel(cfg.BalancePoiseUnit.Value)), _ =>
                 {
                     cfg.BalancePoiseUnit.Value = cfg.BalancePoiseUnit.Value == CoopBonusUnit.Percent ? CoopBonusUnit.Flat : CoopBonusUnit.Percent;
                     SaveSettings();
-                }
+                });
                 if (cfg.BalanceMode.Value == CoopBalanceMode.Fixed)
                 {
-                    StepperRow(ref y, W, cfg.BalanceHealthUnit.Value == CoopBonusUnit.Percent ? Localization.T("settings.balance.fixed_health_percent") : Localization.T("settings.balance.fixed_health_flat"), Number(cfg.BalanceFixedHealth.Value),
+                    StepperRow(nameof(cfg.BalanceFixedHealth), ref y, W, cfg.BalanceHealthUnit.Value == CoopBonusUnit.Percent ? Localization.T("settings.balance.fixed_health_percent") : Localization.T("settings.balance.fixed_health_flat"), Number(cfg.BalanceFixedHealth.Value),
                         () => { cfg.BalanceFixedHealth.Value = Mathf.Max(0f, cfg.BalanceFixedHealth.Value - 5f); SaveSettings(); },
                         () => { cfg.BalanceFixedHealth.Value = Mathf.Min(1000f, cfg.BalanceFixedHealth.Value + 5f); SaveSettings(); });
-                    StepperRow(ref y, W, cfg.BalancePoiseUnit.Value == CoopBonusUnit.Percent ? Localization.T("settings.balance.fixed_poise_percent") : Localization.T("settings.balance.fixed_poise_flat"), Number(cfg.BalanceFixedPoise.Value),
+                    StepperRow(nameof(cfg.BalanceFixedPoise), ref y, W, cfg.BalancePoiseUnit.Value == CoopBonusUnit.Percent ? Localization.T("settings.balance.fixed_poise_percent") : Localization.T("settings.balance.fixed_poise_flat"), Number(cfg.BalanceFixedPoise.Value),
                         () => { cfg.BalanceFixedPoise.Value = Mathf.Max(0f, cfg.BalanceFixedPoise.Value - 5f); SaveSettings(); },
                         () => { cfg.BalanceFixedPoise.Value = Mathf.Min(1000f, cfg.BalanceFixedPoise.Value + 5f); SaveSettings(); });
                 }
                 else
                 {
-                    StepperRow(ref y, W, cfg.BalanceHealthUnit.Value == CoopBonusUnit.Percent ? Localization.T("settings.balance.per_player_health_percent") : Localization.T("settings.balance.per_player_health_flat"), Number(cfg.BalanceHealthPerExtraPlayer.Value),
+                    StepperRow(nameof(cfg.BalanceHealthPerExtraPlayer), ref y, W, cfg.BalanceHealthUnit.Value == CoopBonusUnit.Percent ? Localization.T("settings.balance.per_player_health_percent") : Localization.T("settings.balance.per_player_health_flat"), Number(cfg.BalanceHealthPerExtraPlayer.Value),
                         () => { cfg.BalanceHealthPerExtraPlayer.Value = Mathf.Max(0f, cfg.BalanceHealthPerExtraPlayer.Value - 5f); SaveSettings(); },
                         () => { cfg.BalanceHealthPerExtraPlayer.Value = Mathf.Min(1000f, cfg.BalanceHealthPerExtraPlayer.Value + 5f); SaveSettings(); });
-                    StepperRow(ref y, W, cfg.BalancePoiseUnit.Value == CoopBonusUnit.Percent ? Localization.T("settings.balance.per_player_poise_percent") : Localization.T("settings.balance.per_player_poise_flat"), Number(cfg.BalancePoisePerExtraPlayer.Value),
+                    StepperRow(nameof(cfg.BalancePoisePerExtraPlayer), ref y, W, cfg.BalancePoiseUnit.Value == CoopBonusUnit.Percent ? Localization.T("settings.balance.per_player_poise_percent") : Localization.T("settings.balance.per_player_poise_flat"), Number(cfg.BalancePoisePerExtraPlayer.Value),
                         () => { cfg.BalancePoisePerExtraPlayer.Value = Mathf.Max(0f, cfg.BalancePoisePerExtraPlayer.Value - 5f); SaveSettings(); },
                         () => { cfg.BalancePoisePerExtraPlayer.Value = Mathf.Min(1000f, cfg.BalancePoisePerExtraPlayer.Value + 5f); SaveSettings(); });
                 }
                 var roomRules = OnlineRuntime.DisplayRoomRules;
                 Label(0f, ref y, W, Muted(Localization.T("settings.balance.effect", DescribeBalance(roomRules.ToBalance(), roomRules.MaxPlayers))), PanelScale, null, 6f);
             }
-            else if (_settingsTab == 3)
+            else if (_settingsFocus.TabIndex == 3)
             {
+                bool enabled = !OnlineRuntime.Busy;
                 if (OnlineRuntime.Role == LobbyRole.Host && OnlineRuntime.Lobby != null)
                 {
-                    if (ButtonRow(ref y, W, Localization.T("settings.room.visibility", RoomVisibility())))
-                        OnlineRuntime.ToggleRoomVisibilityFromUi();
-                    if (ButtonRow(ref y, W, Localization.T("settings.room.password", RoomPasswordAction())))
-                        OpenPrompt(() => Localization.T("prompt.change_room_password", LineBreak), true,
-                            pwd => OnlineRuntime.SetRoomPasswordFromUi(pwd));
+                    FocusButtonRow("room-visibility", ref y, W, Localization.T("settings.room.visibility", RoomVisibility()),
+                        OnlineRuntime.ToggleRoomVisibilityFromUi, enabled);
+                    FocusButtonRow("room-password", ref y, W, Localization.T("settings.room.password", RoomPasswordAction()),
+                        () => OpenPrompt(() => Localization.T("prompt.change_room_password", LineBreak), PromptTextKind.RoomPassword, OnlineRuntime.SetRoomPasswordFromUi), enabled);
                     if (OnlineRuntime.RoomPasswordSet)
-                    {
-                        if (ButtonRow(ref y, W, Localization.T("settings.room.clear_password"))) OnlineRuntime.ClearRoomPasswordFromUi();
-                    }
+                        FocusButtonRow("clear-password", ref y, W, Localization.T("settings.room.clear_password"), OnlineRuntime.ClearRoomPasswordFromUi, enabled);
                     Label(0f, ref y, W, Muted(Localization.T("settings.room.visibility_hint")), PanelScale, null, 6f);
                     Label(0f, ref y, W, Muted(Localization.T("settings.room.kick_hint")), PanelScale, null, 6f);
                 }
@@ -1765,38 +1711,45 @@ namespace InariOnline.Mod
                 }
                 else
                 {
-                    if (ButtonRow(ref y, W, Localization.T("settings.room.new_visibility", RoomVisibility())))
-                        OnlineRuntime.ToggleRoomVisibilityFromUi();
-                    if (ButtonRow(ref y, W, Localization.T("settings.room.new_password", RoomPasswordAction())))
-                        OpenPrompt(() => Localization.T("prompt.set_room_password"), true, pwd => OnlineRuntime.SetRoomPasswordFromUi(pwd));
+                    FocusButtonRow("room-visibility", ref y, W, Localization.T("settings.room.new_visibility", RoomVisibility()),
+                        OnlineRuntime.ToggleRoomVisibilityFromUi, enabled);
+                    FocusButtonRow("room-password", ref y, W, Localization.T("settings.room.new_password", RoomPasswordAction()),
+                        () => OpenPrompt(() => Localization.T("prompt.set_room_password"), PromptTextKind.RoomPassword, OnlineRuntime.SetRoomPasswordFromUi), enabled);
                     Label(0f, ref y, W, Muted(Localization.T("settings.room.next_room_hint")), PanelScale, null, 6f);
+                }
+                if (OnlineRuntime.Role != LobbyRole.Guest)
+                {
+                    StepperRow(nameof(cfg.MaxPlayers), ref y, W, Localization.T("settings.room.next_room_capacity"), cfg.MaxPlayers.Value.ToString(CultureInfo.InvariantCulture),
+                        () => { cfg.MaxPlayers.Value = LobbyPublication.NormalizeCapacity(cfg.MaxPlayers.Value - 1); cfg.Save(); },
+                        () => { cfg.MaxPlayers.Value = LobbyPublication.NormalizeCapacity(cfg.MaxPlayers.Value + 1); cfg.Save(); }, enabled);
                 }
             }
             else
             {
                 string voiceEnabled = cfg.VoiceEnabled.Value ? Localization.T("settings.voice.on_hold_to_talk") : Localization.T("common.off");
-                if (ButtonRow(ref y, W, Localization.T("settings.voice.enabled", voiceEnabled)))
+                FocusButtonRow(nameof(cfg.VoiceEnabled), ref y, W, Localization.T("settings.voice.enabled", voiceEnabled), () =>
                 {
                     cfg.VoiceEnabled.Value = !cfg.VoiceEnabled.Value;
                     VoiceEngine.RefreshEnabled();
                     SaveSettings();
-                }
-                if (ButtonRow(ref y, W, Localization.T("settings.voice.push_to_talk", cfg.VoicePushToTalkKey.Value ?? "V")))
+                });
+                string ptt = cfg.VoicePushToTalkKey.Value ?? VoicePushToTalkKeys[0];
+                FocusChoiceRow(nameof(cfg.VoicePushToTalkKey), ref y, W, Localization.T("settings.voice.push_to_talk", ptt), delta =>
                 {
-                    string cur = (cfg.VoicePushToTalkKey.Value ?? "V").ToUpperInvariant();
-                    string next = cur == "V" ? "B" : cur == "B" ? "N" : cur == "N" ? "G" : "V";
-                    cfg.VoicePushToTalkKey.Value = next;
+                    int count = VoicePushToTalkKeys.Length;
+                    int index = Array.IndexOf(VoicePushToTalkKeys, ptt.ToUpperInvariant());
+                    cfg.VoicePushToTalkKey.Value = VoicePushToTalkKeys[index < 0 ? 0 : (index + delta + count) % count];
                     SaveSettings();
-                }
-                StepperRow(ref y, W, Localization.T("settings.voice.volume"), Localization.T("common.percent", Mathf.RoundToInt(cfg.VoiceVolume.Value * 100f)),
+                });
+                StepperRow(nameof(cfg.VoiceVolume), ref y, W, Localization.T("settings.voice.volume"), Localization.T("common.percent", Mathf.RoundToInt(cfg.VoiceVolume.Value * 100f)),
                     () => { cfg.VoiceVolume.Value = Mathf.Clamp01(cfg.VoiceVolume.Value - 0.1f); SaveSettings(); },
                     () => { cfg.VoiceVolume.Value = Mathf.Clamp01(cfg.VoiceVolume.Value + 0.1f); SaveSettings(); });
-                StepperRow(ref y, W, Localization.T("settings.voice.jitter_buffer"), Localization.T("common.milliseconds", cfg.VoiceJitterMs.Value),
+                StepperRow(nameof(cfg.VoiceJitterMs), ref y, W, Localization.T("settings.voice.jitter_buffer"), Localization.T("common.milliseconds", cfg.VoiceJitterMs.Value),
                     () => { cfg.VoiceJitterMs.Value = Mathf.Clamp(cfg.VoiceJitterMs.Value - 10, 40, 150); SaveSettings(); },
                     () => { cfg.VoiceJitterMs.Value = Mathf.Clamp(cfg.VoiceJitterMs.Value + 10, 40, 150); SaveSettings(); });
                 string muted = VoiceEngine.SelfMuted ? Localization.T("voice.muted") : Localization.T("voice.unmuted");
-                if (ButtonRow(ref y, W, Localization.T("settings.voice.self_mute", muted, cfg.VoiceSelfMuteKey.Value ?? "M")))
-                    VoiceEngine.ToggleSelfMute();
+                FocusButtonRow("self-mute", ref y, W, Localization.T("settings.voice.self_mute", muted, cfg.VoiceSelfMuteKey.Value ?? "M"),
+                    VoiceEngine.ToggleSelfMute);
                 string speaking = VoiceEngine.IsRecording ? Success(Localization.T("voice.speaking"))
                     : VoiceEngine.IsAnyRemoteSpeaking() ? Teal(Localization.T("voice.teammate_speaking")) : Muted(Localization.T("voice.status.idle"));
                 Label(0f, ref y, W, Localization.T("settings.voice.status", VoiceEngine.Status, speaking, VoiceEngine.ActivePlaybacks,
@@ -1815,11 +1768,12 @@ namespace InariOnline.Mod
                         bool vmuted = VoiceEngine.IsSenderMuted(vpid);
                         string vname = OnlineRuntime.GetVoicePeerDisplayName(vpid) ?? string.Empty;
                         string player = $"P{vpid}";
+                        string peerId = OnlineRuntime.ResolveVoiceSenderKey(vpid) ?? player;
                         string peerMuted = vmuted ? Localization.T("voice.muted") : Localization.T("voice.unmuted");
-                        if (ButtonRow(ref y, W, Localization.T("settings.voice.peer_mute", player, vname, peerMuted)))
-                            VoiceEngine.SetSenderMuted(vpid, !vmuted);
+                        FocusButtonRow($"peer-mute/{peerId}", ref y, W, Localization.T("settings.voice.peer_mute", player, vname, peerMuted),
+                            () => VoiceEngine.SetSenderMuted(vpid, !vmuted));
                         int vpct = Mathf.RoundToInt(VoiceEngine.GetSenderVolume(vpid) * 100f);
-                        StepperRow(ref y, W, Localization.T("settings.voice.peer_volume", player), Localization.T("common.percent", vpct),
+                        StepperRow($"peer-volume/{peerId}", ref y, W, Localization.T("settings.voice.peer_volume", player), Localization.T("common.percent", vpct),
                             () => VoiceEngine.SetSenderVolume(vpid, VoiceEngine.GetSenderVolume(vpid) - 0.1f),
                             () => VoiceEngine.SetSenderVolume(vpid, VoiceEngine.GetSenderVolume(vpid) + 0.1f));
                     }
@@ -1828,12 +1782,8 @@ namespace InariOnline.Mod
             }
 
             Label(0f, ref y, W, Muted(Localization.T("settings.room_rules_hint")), PanelScale, null, 6f);
-            if (ButtonRow(ref y, Mathf.Min(W, 260f * U), Localization.T("ui.lobby.back_to_room")))
-            {
-                _f8Mode = 1;
-                _lobbyScroll = Vector2.zero;
-            }
-            FinishPanel(y, ref _settingsContentHeight);
+            FocusButtonRow("back-to-room", ref y, Mathf.Min(W, 260f * U), Localization.T("ui.lobby.back_to_room"), () => SetF8Mode(1));
+            FinishPanel(panel, y, ref _settingsContentHeight, ref _settingsScroll);
         }
 
         // ------------------------------------------------------------------ F9 诊断（技术细节都放这里）
@@ -1855,7 +1805,8 @@ namespace InariOnline.Mod
             var cfg = InariOnlinePlugin.Cfg;
             float W = ContentW;
             float y = 0f;
-            BeginPanel(_diagRect, ref _diagScroll, _diagContentHeight);
+            const GamepadPanel panel = GamepadPanel.Diagnostics;
+            BeginPanel(panel, _diagRect, ref _diagScroll, _diagContentHeight);
 
             DrawHeader(ref y, W, "F9");
             string role = CoopRuntime.Role switch
@@ -1943,7 +1894,7 @@ namespace InariOnline.Mod
             Label(0f, ref y, W, Muted(Localization.T("diag.font", t.Text.DescribeForUi())), PanelScale, null, 2f);
             Label(0f, ref y, W, Dim(Localization.T("diag.clone_keys")), PanelScale, null, 2f);
 
-            FinishPanel(y, ref _diagContentHeight);
+            FinishPanel(panel, y, ref _diagContentHeight, ref _diagScroll);
         }
 
         // ------------------------------------------------------------------ F7/F6 客人角色克隆实验（E1/E2）
