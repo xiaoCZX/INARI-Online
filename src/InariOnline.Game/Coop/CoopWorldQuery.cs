@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using InariOnline.Core.Protocol;
 using InariOnline.Core.Rules;
 using UnityEngine;
 
@@ -147,6 +148,11 @@ namespace InariOnline.Game.Coop
             reason = null;
             if (machine == null) { reason = "玩家不存在"; return false; }
             Vector3 prev = machine.transform.position;
+            if (!ProtocolValidation.IsCheckpointPosition(targetPosition.x, targetPosition.y) || !ProtocolValidation.IsCheckpointPosition(prev.z, 0f))
+            {
+                reason = "invalid teleport coordinates";
+                return false;
+            }
             try
             {
                 targetPosition.z = prev.z;
@@ -192,6 +198,7 @@ namespace InariOnline.Game.Coop
         /// <summary>把房主世界中的某个玩家（0=房主本人，1..3=客人克隆体/显示代理）传送到指定位置。</summary>
         public static bool TeleportPlayer(PlayerId id, Vector3 targetPosition)
         {
+            if (!ProtocolValidation.IsCheckpointPosition(targetPosition.x, targetPosition.y)) return false;
             try
             {
                 if (id.Value == 0)
@@ -211,6 +218,7 @@ namespace InariOnline.Game.Coop
                 if (h.IsProxy)
                 {
                     targetPosition.z = h.Root.transform.position.z;
+                    if (!ProtocolValidation.IsCheckpointPosition(targetPosition.z, 0f)) return false;
                     PlayerCloneService.TeleportProxy(id.Value, targetPosition);
                     CoopLog.I($"[Gather] 客人显示代理 P{id.Value} 传送到 ({targetPosition.x:0.0},{targetPosition.y:0.0})");
                     return true;

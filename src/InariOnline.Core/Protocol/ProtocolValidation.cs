@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using InariOnline.Core.Rules;
 
 namespace InariOnline.Core.Protocol
@@ -9,6 +10,51 @@ namespace InariOnline.Core.Protocol
         public const float MaxCoord = 100000f;
         public const float MaxVelocity = 10000f;
         public const float MaxDamage = 1000000f;
+        public const float MaxEntityHealth = 1000000f;
+
+        public static bool IsPlayerId(byte id) => id < ProtocolConstants.MaxPlayers;
+
+        public static bool IsJoinRejectReason(byte reason) =>
+            reason >= (byte)JoinRejectReason.VersionMismatch && reason <= (byte)JoinRejectReason.InvalidPassword;
+
+        public static bool IsSceneName(string name)
+        {
+            if (string.IsNullOrEmpty(name) || name.Length > ProtocolConstants.MaxStringBytes ||
+                string.Equals(name, "PersistableGameScene", StringComparison.OrdinalIgnoreCase) ||
+                name[0] == ' ' || name[name.Length - 1] == ' ') return false;
+            foreach (char c in name)
+                if (!(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') &&
+                    c != '_' && c != '-' && c != ' ') return false;
+            return true;
+        }
+
+        public static bool IsValidRules(SessionRules rules) => rules != null &&
+            rules.MaxPlayers >= 2 && rules.MaxPlayers <= ProtocolConstants.MaxPlayers &&
+            (rules.DeathMode == DeathMode.SpectateUntilNextRespawnPoint || rules.DeathMode == DeathMode.RespawnAtLastRespawnPoint) &&
+            (uint)rules.CatchUpLimitMode <= (uint)CatchUpLimitMode.PerSave &&
+            (rules.BalanceMode == CoopBalanceMode.Fixed || rules.BalanceMode == CoopBalanceMode.PerAdditionalPlayer) &&
+            IsBonusUnit(rules.BalanceHealthUnit) && IsBonusUnit(rules.BalancePoiseUnit) &&
+            InRange(rules.DeathPenaltyBaseSeconds, 3600) && InRange(rules.DeathPenaltyIncrementSeconds, 3600) &&
+            InRange(rules.DeathPenaltyMaxSeconds, 3600) && InRange(rules.ForceTeleportCountdownSeconds, 3600) &&
+            InRange(rules.BalanceFixedHealth, MaxEntityHealth) && InRange(rules.BalanceFixedPoise, MaxEntityHealth) &&
+            InRange(rules.BalanceHealthPerAdditionalPlayer, MaxEntityHealth) && InRange(rules.BalancePoisePerAdditionalPlayer, MaxEntityHealth) &&
+            (uint)rules.CatchUpGapThreshold <= byte.MaxValue && (uint)rules.ForceTeleportGapThreshold <= byte.MaxValue &&
+            (uint)rules.CatchUpPerHourLimit <= byte.MaxValue && (uint)rules.CatchUpPerSaveLimit <= byte.MaxValue;
+
+        private static bool IsBonusUnit(CoopBonusUnit unit) => unit == CoopBonusUnit.Percent || unit == CoopBonusUnit.Flat;
+
+        private static bool InRange(float value, float max) => value >= 0f && value <= max;
+
+        public static bool IsAvatarVisualState(byte flags, byte facing, byte state, byte climb) =>
+            (flags & ~7) == 0 && facing <= 1 && (state <= 26 || state == 100) && climb <= 6;
+
+        public static bool IsValidEntityExtra(byte[] extra)
+        {
+            if (extra == null || extra.Length < 9) return true;
+            float hp = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(extra.AsSpan(1, 4)));
+            float maxHp = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(extra.AsSpan(5, 4)));
+            return extra[0] <= 1 && InRange(maxHp, MaxEntityHealth) && InRange(hp, maxHp);
+        }
 
         public static bool IsFinite(float v) => !float.IsNaN(v) && !float.IsInfinity(v);
 

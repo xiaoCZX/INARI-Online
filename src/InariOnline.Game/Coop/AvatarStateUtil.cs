@@ -17,9 +17,15 @@ namespace InariOnline.Game.Coop
 
         public const string PersistableSceneName = "PersistableGameScene";
 
-        public static bool IsValidGameplaySceneName(string name)
+        public static bool IsValidGameplaySceneName(string name) => ProtocolValidation.IsSceneName(name);
+
+        public static bool CanLoadGameplayScene(string name)
         {
-            return !string.IsNullOrEmpty(name) && !string.Equals(name, PersistableSceneName, StringComparison.Ordinal);
+            if (!IsValidGameplaySceneName(name)) return false;
+            var gm = Singleton<GameManager>.Instance;
+            var menu = gm?.GameSettingManager?.MainMenuScene;
+            return (menu == null || !string.Equals(name, menu.SceneReference.Name, StringComparison.OrdinalIgnoreCase)) &&
+                Application.CanStreamedLevelBeLoaded(name);
         }
 
         /// <summary>

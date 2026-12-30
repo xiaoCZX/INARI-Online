@@ -182,10 +182,14 @@ namespace InariOnline.Tests
             var join = new JoinRequestMsg { ModVersion = GameBuildCatalog.ModVersion }.Encode();
             transport.Open(old);
             transport.Deliver(old, join);
-            host.StartSession();
+            Assert.True(host.BeginLoad("SceneX"));
+            transport.Deliver(old, new LoadCompleteMsg { RoundId = host.RoundId, SceneId = "SceneX" }.Encode());
+            Assert.Equal(SessionState.InGame, host.State);
             uint previousRound = host.RoundId;
             Assert.True(host.SuspendSessionToLobby("next round"));
-            host.StartSession();
+            Assert.True(host.BeginLoad("SceneX"));
+            transport.Deliver(old, new LoadCompleteMsg { RoundId = host.RoundId, SceneId = "SceneX" }.Encode());
+            Assert.Equal(SessionState.InGame, host.State);
             Assert.NotEqual(previousRound, host.RoundId);
             transport.Open(replacement);
             transport.Deliver(replacement, join);
@@ -202,6 +206,24 @@ namespace InariOnline.Tests
             transport.Deliver(replacement, death.Encode());
             Assert.Equal(((byte)1, host.RoundId, 7u), Assert.Single(reports));
             host.Dispose();
+        }
+
+        [Fact]
+        public void FailedGuestCanReconnectAsLateJoinWhileOtherGuestStarts()
+        {
+            using var room = new Room(3);
+            var ready = room.Add(101, autoJoin: true);
+            var failed = room.Add(102, autoJoin: true);
+            room.WaitFor(() => ready.Session.State == SessionState.Lobby && failed.Session.State == SessionState.Lobby);
+            failed.Game.LoadState = ClientLoadState.InvalidScene;
+            Assert.True(room.Session.BeginLoad("SceneX"));
+            room.WaitFor(() => ready.Session.State == SessionState.InGame && failed.Session.State == SessionState.Closed);
+            Assert.Equal(DisconnectReasonCode.Timeout, Assert.Single(room.Game.Left).Reason);
+
+            var retry = room.Add(102, autoJoin: true);
+            room.WaitFor(() => retry.Session.State == SessionState.InGame);
+            Assert.Equal(room.Session.RoundId, retry.Session.RoundId);
+            Assert.Empty(retry.Game.LoadedScenes);
         }
 
         [Fact]
@@ -439,6 +461,7 @@ namespace InariOnline.Tests
             public readonly LiteNetTransport Net = new LiteNetTransport();
             public readonly ClientPacketAdapter Adapter;
             public readonly ClientSession Session;
+            public readonly StubClientGame Game = new StubClientGame();
             public NetPeer Peer { get; private set; }
 
             public Guest(ulong steamId, InMemorySnsLink link, byte maxPlayers, bool autoJoin, bool connectLnl)
@@ -449,7 +472,7 @@ namespace InariOnline.Tests
                 Net.StartClient();
                 Pump.AttachLiteNet(new IPEndPoint(IPAddress.Loopback, Net.LocalPort));
                 Adapter = new ClientPacketAdapter(Net, Pump);
-                if (autoJoin) Session = new ClientSession(Adapter, new StubClientGame(), new ClientOptions { ClientNonce = steamId, ExpectedMaxPlayers = maxPlayers });
+                if (autoJoin) Session = new ClientSession(Adapter, Game, new ClientOptions { ClientNonce = steamId, ExpectedMaxPlayers = maxPlayers });
                 if (connectLnl) Pump.Opened += (_, token) => Peer = Net.Connect("127.0.0.1", Pump.ListenPort, token);
             }
 

@@ -4,6 +4,11 @@ using System.Text;
 
 namespace InariOnline.Core.Protocol
 {
+    internal static class PacketText
+    {
+        internal static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
+    }
+
     /// <summary>轻量小端二进制写入器（协议统一小端；字符串/字节数组带 ushort 长度前缀）。</summary>
     public sealed class PacketWriter
     {
@@ -100,8 +105,8 @@ namespace InariOnline.Core.Protocol
         public bool TryReadBool(out bool v)
         {
             v = false;
-            if (!TryReadByte(out var b)) return false;
-            v = b != 0;
+            if (!TryReadByte(out var b) || b > 1) return false;
+            v = b == 1;
             return true;
         }
 
@@ -183,10 +188,10 @@ namespace InariOnline.Core.Protocol
             if (!TryReadBytesPrefixed(maxBytes, out var bytes)) return false;
             try
             {
-                value = Encoding.UTF8.GetString(bytes);
+                value = PacketText.Utf8.GetString(bytes);
                 return true;
             }
-            catch
+            catch (DecoderFallbackException)
             {
                 return false;
             }

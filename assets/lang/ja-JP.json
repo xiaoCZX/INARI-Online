@@ -363,6 +363,8 @@
     "ui.lobby.room_full": "ルームが満員です",
     "ui.lobby.room_name": "ルーム",
     "ui.lobby.room_summary": "{0} · {1}（「設定 → ルーム」で変更）",
+    "ui.lobby.round_load_failed": "ゲストの読み込みに失敗しました。ホストはタイトル画面に戻って次のラウンドを開始できます。",
+    "ui.lobby.round_load_timeout": "ゲストの読み込みがタイムアウトしました。ホストはタイトル画面に戻って次のラウンドを開始できます。",
     "ui.lobby.search_result": "{0} · {1}/{2}人 · {3} · {4} · {5}",
     "ui.lobby.search_results": "参加可能なルーム（{0}）",
     "ui.lobby.status_closed": "ルーム閉鎖中",

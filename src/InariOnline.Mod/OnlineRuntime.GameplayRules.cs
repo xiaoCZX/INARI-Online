@@ -76,8 +76,8 @@ namespace InariOnline.Mod
         private static float _nextWipeSend;
 
         private static bool CanGateCutscenes() => Role == LobbyRole.Host
-            ? _hostSession != null && _hostSession.State != SessionState.Closed && _hostSession.JoinedPlayerCount > 0
-            : _clientSession?.State == SessionState.InGame || _clientSession?.State == SessionState.Loading;
+            ? _hostSession?.State == SessionState.InGame && _hostSession.JoinedPlayerCount > 0
+            : _clientSession?.State == SessionState.InGame && _clientGame?.HasActiveTempSave == true;
 
         private static void AttachGameplayRules()
         {
@@ -325,6 +325,7 @@ namespace InariOnline.Mod
 
         private static void HostRecordCheckpoint(byte pid, CheckpointLocation point, float now)
         {
+            if (!IsValidTeleportTarget(point.Scene, point.X, point.Y)) return;
             if (!_catchUpEngine.RecordCheckpoint(new PlayerId(pid), point, now)) return;
             var active = _catchUpEngine.ActiveCheckpoint;
             InariOnlinePlugin.Log.LogInfo($"[Rules] P{pid} 激活重生点 #{active.Index} {point.Scene}/{point.Id}");
@@ -351,7 +352,7 @@ namespace InariOnline.Mod
 
         private static void GuestReceiveCheckpoint(RespawnActivatedMsg msg)
         {
-            if (_clientGame?.HasActiveTempSave == true && _guestPresenceInGame == true && Application.CanStreamedLevelBeLoaded(msg.SceneName) &&
+            if (_clientGame?.HasActiveTempSave == true && _guestPresenceInGame == true && IsValidTeleportTarget(msg.SceneName, msg.X, msg.Y) &&
                 CheckpointLocation.TryCreate(msg.SceneName, msg.X, msg.Y, out var point) && point.Id == msg.CheckpointId &&
                 _receivedCheckpoints.TryConfirm(msg.Index, point))
                 RespawnRuleRuntime.OnRemoteCheckpointActivated(msg.PlayerId);
@@ -419,7 +420,7 @@ namespace InariOnline.Mod
 
         private static void GuestReceiveCutscene(CutsceneSyncMsg msg)
         {
-            if (!RoomCoopCutscene || _migrationWaiting || msg.SyncId == 0 || string.IsNullOrWhiteSpace(msg.Key)) return;
+            if (!RoomCoopCutscene || _migrationWaiting || _clientGame?.HasActiveTempSave != true) return;
             if (_finishedGuestCutscenes.TryGetValue(msg.Key, out uint finished) && msg.SyncId <= finished)
             {
                 if (msg.Action == CutsceneSyncMsg.Play && msg.SyncId == finished && CutsceneSync.HasConfirmed(msg.Key))
@@ -529,7 +530,7 @@ namespace InariOnline.Mod
             var gm = Singleton<GameManager>.Instance;
             // Loading, cutscenes and pause keep an existing player present. Only leaving the owned save removes them.
             bool present = hasTempSave && (_guestPresenceInGame == true || RespawnCheckpointObjects.TryGetActiveScene(gm, out _));
-            bool showAvatar = hasTempSave && IsLocalInGameMode();
+            bool showAvatar = present && IsLocalInGameMode();
             if (present != _guestPresenceInGame || showAvatar != _guestAvatarPresence)
             {
                 if (_guestPresenceInGame == true && !present)
@@ -637,7 +638,7 @@ namespace InariOnline.Mod
         {
             if (_catchUpEngine == null || !CanStartCatchUp(pid, now)) return;
             var target = _catchUpEngine.ActiveCheckpoint.Location;
-            if (target.Scene == null || !Application.CanStreamedLevelBeLoaded(target.Scene)) return;
+            if (!IsValidTeleportTarget(target.Scene, target.X, target.Y)) return;
             var player = new PlayerId(pid);
             var reservation = _catchUpEngine.ReserveCatchUpTeleport(player, now, forced);
             if (!reservation.Success)
@@ -676,11 +677,11 @@ namespace InariOnline.Mod
         private static void GuestReceiveCatchUp(CatchUpTeleportMsg msg)
         {
             if (msg.ReservationId <= _lastCatchUpCommand) return;
+            if (!IsValidTeleportTarget(msg.SceneName, msg.X, msg.Y) ||
+                !CheckpointLocation.TryCreate(msg.SceneName, msg.X, msg.Y, out var target) || target.Id != msg.CheckpointId) return;
             _lastCatchUpCommand = msg.ReservationId;
             if (_pendingGuestTp.Active || _clientGame?.HasActiveTempSave != true || _guestPresenceInGame != true ||
-                CoopRuntime.Rules?.CatchUpEnabled != true ||
-                !CheckpointLocation.TryCreate(msg.SceneName, msg.X, msg.Y, out var target) || target.Id != msg.CheckpointId ||
-                !Application.CanStreamedLevelBeLoaded(msg.SceneName))
+                CoopRuntime.Rules?.CatchUpEnabled != true)
             {
                 SendGuestCatchUpArrival(msg.ReservationId, false);
                 return;

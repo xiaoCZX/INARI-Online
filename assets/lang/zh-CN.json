@@ -363,6 +363,8 @@
     "ui.lobby.room_full": "房间已满",
     "ui.lobby.room_name": "房间",
     "ui.lobby.room_summary": "{0} · {1}（可在「设置 → 房间」修改）",
+    "ui.lobby.round_load_failed": "客人加载失败。房主可以返回标题画面，再开始一轮。",
+    "ui.lobby.round_load_timeout": "客人加载超时。房主可以返回标题画面，再开始一轮。",
     "ui.lobby.search_result": "{0} · {1}/{2} 人 · {3} · {4} · {5}",
     "ui.lobby.search_results": "可加入的房间（{0}）",
     "ui.lobby.status_closed": "房间已关闭",

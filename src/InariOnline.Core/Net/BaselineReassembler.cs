@@ -7,8 +7,9 @@ namespace InariOnline.Core.Net
     public sealed class BaselineReassembler
     {
         private uint _baselineId;
+        private uint _roundId;
         private uint _hostTick;
-        private uint _expectedSize;
+        private int _expectedSize;
         private uint _expectedCrc;
         private ushort _chunkCount;
         private byte[][] _chunks;
@@ -25,6 +26,7 @@ namespace InariOnline.Core.Net
         {
             _active = false;
             _baselineId = 0;
+            _chunkCount = 0;
             _chunks = null;
             _received = 0;
             _endReceived = false;
@@ -32,14 +34,13 @@ namespace InariOnline.Core.Net
 
         public bool Begin(BaselineBeginMsg msg)
         {
+            if (msg == null || msg.BaselineId == 0 || msg.Compressed || msg.UncompressedSize > ProtocolConstants.MaxBaselineBytes ||
+                msg.ChunkCount != ProtocolConstants.BaselineChunkCount((int)msg.UncompressedSize)) return false;
             Reset();
-            if (msg == null) return false;
-            if (msg.ChunkCount < 1 || msg.ChunkCount > ProtocolConstants.MaxBaselineChunks) return false;
-            if (msg.UncompressedSize > ProtocolConstants.MaxBaselineBytes) return false;
-            if (msg.Compressed) return false; // v1 暂不启用压缩（保留标志位）
             _baselineId = msg.BaselineId;
+            _roundId = msg.RoundId;
             _hostTick = msg.HostTick;
-            _expectedSize = msg.UncompressedSize;
+            _expectedSize = (int)msg.UncompressedSize;
             _expectedCrc = msg.Crc32;
             _chunkCount = msg.ChunkCount;
             _chunks = new byte[_chunkCount][];
@@ -51,9 +52,10 @@ namespace InariOnline.Core.Net
 
         public bool AddChunk(BaselineChunkMsg msg)
         {
-            if (!_active || msg == null || msg.BaselineId != _baselineId) return false;
+            if (!_active || msg == null || msg.BaselineId != _baselineId || msg.RoundId != _roundId) return false;
             if (msg.Index >= _chunkCount) return false;
-            if (msg.Data == null || msg.Data.Length > ProtocolConstants.MaxBaselineChunkBytes) return false;
+            int expected = Math.Min(ProtocolConstants.MaxBaselineChunkBytes, _expectedSize - msg.Index * ProtocolConstants.MaxBaselineChunkBytes);
+            if (msg.Data == null || msg.Data.Length != expected) return false;
             if (_chunks[msg.Index] != null) return true; // 重复分片忽略
             _chunks[msg.Index] = msg.Data;
             _received++;
@@ -62,7 +64,7 @@ namespace InariOnline.Core.Net
 
         public bool MarkEnd(BaselineEndMsg msg)
         {
-            if (!_active || msg == null || msg.BaselineId != _baselineId) return false;
+            if (!_active || msg == null || msg.BaselineId != _baselineId || msg.RoundId != _roundId || msg.HostTick != _hostTick) return false;
             _endReceived = true;
             return true;
         }
@@ -79,19 +81,7 @@ namespace InariOnline.Core.Net
                 return null;
             }
 
-            int total = 0;
-            for (int i = 0; i < _chunkCount; i++)
-            {
-                if (_chunks[i] == null) { error = "missing chunk " + i; Reset(); return null; }
-                total += _chunks[i].Length;
-            }
-            if (total != _expectedSize)
-            {
-                error = $"size mismatch {total} != {_expectedSize}";
-                Reset();
-                return null;
-            }
-            var result = new byte[total];
+            var result = new byte[_expectedSize];
             int pos = 0;
             for (int i = 0; i < _chunkCount; i++)
             {
@@ -114,8 +104,9 @@ namespace InariOnline.Core.Net
         {
             if (baseline == null) baseline = Array.Empty<byte>();
             int chunkSize = ProtocolConstants.MaxBaselineChunkBytes;
-            int count = Math.Max(1, (baseline.Length + chunkSize - 1) / chunkSize);
-            if (count > ProtocolConstants.MaxBaselineChunks) throw new InvalidOperationException("baseline too large");
+            if (baseline.Length > ProtocolConstants.MaxBaselineBytes)
+                throw new InvalidOperationException($"baseline exceeds {ProtocolConstants.MaxBaselineBytes} bytes");
+            int count = ProtocolConstants.BaselineChunkCount(baseline.Length);
             chunkCount = (ushort)count;
             var chunks = new byte[count][];
             for (int i = 0; i < count; i++)

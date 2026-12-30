@@ -1,4 +1,5 @@
 using System.Linq;
+using InariOnline.Core.GameBuild;
 using InariOnline.Core.Net;
 using InariOnline.Core.Protocol;
 using InariOnline.Core.Rules;
@@ -30,8 +31,8 @@ namespace InariOnline.Tests
         {
             using (var h = new SessionHarness())
             {
-                Assert.Equal(22, ProtocolConstants.Version);
-                var c = h.AddClient(1, o => o.ProtocolVersion = 21);
+                Assert.Equal(GameBuildCatalog.ProtocolVersion, h.Host.Options.ProtocolVersion);
+                var c = h.AddClient(1, o => o.ProtocolVersion = GameBuildCatalog.ProtocolVersion - 1);
                 Assert.Equal(SessionState.Closed, c.Session.State);
                 Assert.Contains("VersionMismatch", c.Game.Ended.Single().Message);
                 Assert.Empty(h.HostGame.Joined);
@@ -143,12 +144,12 @@ namespace InariOnline.Tests
             h.StartGame();
             h.TickAll(1f / 60f, 6);
             long before = c.Session.SnapshotsReceived;
-            var old = new Snapshot { Tick = 1, Seq = 1, Players = new[] { new PlayerSnapshot { PlayerId = 0 } } }.Encode();
+            var old = new Snapshot { RoundId = h.Host.RoundId, Tick = 1, Seq = 1, Players = new[] { new PlayerSnapshot { PlayerId = 0 } } }.Encode();
             c.Endpoint.InjectFromHost(PacketChannel.Snapshots, old);
             Assert.Equal(before, c.Session.SnapshotsReceived);
             Assert.Equal(1, c.Session.SnapshotsDroppedStale);
             // 更新的序号仍被接受
-            var newer = new Snapshot { Tick = 999, Seq = (ushort)(c.Session.LastSnapshotSeq + 1), Players = new[] { new PlayerSnapshot { PlayerId = 0 } } }.Encode();
+            var newer = new Snapshot { RoundId = h.Host.RoundId, Tick = 999, Seq = (ushort)(c.Session.LastSnapshotSeq + 1), Players = new[] { new PlayerSnapshot { PlayerId = 0 } } }.Encode();
             c.Endpoint.InjectFromHost(PacketChannel.Snapshots, newer);
             Assert.Equal(before + 1, c.Session.SnapshotsReceived);
         }

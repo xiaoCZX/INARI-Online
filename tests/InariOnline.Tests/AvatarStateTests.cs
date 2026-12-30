@@ -156,7 +156,7 @@ namespace InariOnline.Tests
             var cub = cu.Encode();
             Assert.True(CatchUpStateMsg.TryDecode(new PacketReader(cub, 1, cub.Length - 1), out var cud));
             Assert.Equal(2, cud.Gap); Assert.Equal(3, cud.RemainingUses); Assert.Equal((ushort)5000, cud.ForceRemainingMs); Assert.Equal((byte)3, cud.Flags);
-            var ct = new CatchUpTeleportMsg { X = 5f, Y = 6f, Forced = 1, SceneName = "S2" };
+            var ct = new CatchUpTeleportMsg { RoundId = 7, ReservationId = 1, X = 5f, Y = 6f, Forced = 1, SceneName = "S2" };
             var ctb = ct.Encode();
             Assert.True(CatchUpTeleportMsg.TryDecode(new PacketReader(ctb, 1, ctb.Length - 1), out var ctd));
             Assert.Equal(5f, ctd.X); Assert.Equal((byte)1, ctd.Forced); Assert.Equal("S2", ctd.SceneName);

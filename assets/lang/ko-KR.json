@@ -363,6 +363,8 @@
     "ui.lobby.room_full": "방이 가득 찼습니다",
     "ui.lobby.room_name": "방",
     "ui.lobby.room_summary": "{0} · {1} (‘설정 → 방’에서 변경)",
+    "ui.lobby.round_load_failed": "게스트 로딩에 실패했습니다. 호스트는 타이틀 화면으로 돌아가 새 라운드를 시작할 수 있습니다.",
+    "ui.lobby.round_load_timeout": "게스트 로딩 시간이 초과되었습니다. 호스트는 타이틀 화면으로 돌아가 새 라운드를 시작할 수 있습니다.",
     "ui.lobby.search_result": "{0} · {1}/{2}명 · {3} · {4} · {5}",
     "ui.lobby.search_results": "참가 가능한 방 ({0})",
     "ui.lobby.status_closed": "방 닫힘",

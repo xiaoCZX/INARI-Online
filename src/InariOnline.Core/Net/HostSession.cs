@@ -13,13 +13,14 @@ namespace InariOnline.Core.Net
         public byte SnapshotHz = 20;
         public float InputStaleSeconds = 0.25f;
         public float LoadTimeoutSeconds = 60f;
-        public byte ProtocolVersion = ProtocolConstants.Version;
+        public byte ProtocolVersion = GameBuildCatalog.ProtocolVersion;
         public string ModVersion = GameBuildCatalog.ModVersion;
         public uint GameBuildHash;
         public SessionRules Rules = new SessionRules();
         public int SnapshotByteBudget = 900;
         public Func<uint> CombatClockMs;
         public Func<float> CombatAttackPower;
+        public Func<StorySyncMsg> BuildStorySync;
         /// <summary>房间密码校验值；非空时 JoinRequest 必须携带匹配的 PasswordProof。</summary>
         public byte[] RequiredPasswordProof = Array.Empty<byte>();
         public LobbyAdmission Admission;
@@ -33,7 +34,10 @@ namespace InariOnline.Core.Net
         public bool Connected = true;
         public bool Joined;
         public bool Ready;
-        public bool Loaded;
+        internal uint LoadedRoundId;
+        internal bool StoryAcknowledged;
+        internal float NextStorySendAt;
+        internal byte[] StoryPayload;
         public byte[] RejoinToken = new byte[16];
         public readonly InputBuffer Input = new InputBuffer();
         public ushort LastConsumedInputSeq;
@@ -77,7 +81,7 @@ namespace InariOnline.Core.Net
         private readonly ulong[] _latestGeneration = new ulong[byte.MaxValue + 1];
         private readonly byte[] _tokenScratch = new byte[16];
         private float _clock;
-        private float _tickAccumulator;
+        private double _tickAccumulator;
         private float _loadStartedAt;
         private uint _hostTick;
         private ushort _snapshotSeq;
@@ -85,7 +89,8 @@ namespace InariOnline.Core.Net
         private uint _eventId;
         private uint _teamRespawnGeneration;
         private string _currentSceneId = string.Empty;
-        private byte _loadMode;
+        private uint _roundCounter;
+        private byte[] _loadingStory;
         private bool _disposed;
         private uint _combatRound, _combatConnection, _combatScene, _combatVisit, _combatSequence;
         private ulong _legacyGeneration;
@@ -103,6 +108,8 @@ namespace InariOnline.Core.Net
 
         public SessionState State { get; private set; } = SessionState.Lobby;
         public uint RoundId { get; private set; }
+        public bool HostSceneReady { get; set; } = true;
+        public RoundEndReason LastRoundEndReason { get; private set; }
         public uint HostTick => _hostTick;
         public float Clock => _clock;
         public int JoinedPlayerCount
@@ -126,6 +133,9 @@ namespace InariOnline.Core.Net
         public event Action<byte> PlayerReadyChanged;
         public event Action<SessionState> StateChanged;
         public event Action<byte, string> BaselineSent;
+        public event Action<byte, string> BaselineSendFailed;
+        public event Action<byte, string> StorySyncFailed;
+        public event Action<byte, LoadFailure> PlayerLoadFailed;
         public event Action<byte> GatherRequested;
         public event Action<byte, GatherResponseMsg> GatherResponded;
         public event Action<byte> BossGoRequested;
@@ -150,8 +160,8 @@ namespace InariOnline.Core.Net
             _hostTransport = transport as IHostPacketTransport;
             _game = game ?? throw new ArgumentNullException(nameof(game));
             _options = options ?? new HostOptions();
-            if (_options.Rules == null) _options.Rules = new SessionRules();
-            _options.Rules.MaxPlayers = _options.MaxPlayers;
+            if (_options.MaxPlayers < 2 || _options.MaxPlayers > ProtocolConstants.MaxPlayers) _options.MaxPlayers = 2;
+            if (!SetRules(_options.Rules)) _options.Rules = new SessionRules { MaxPlayers = _options.MaxPlayers };
             if (_options.TickRate < 10 || _options.TickRate > 120) _options.TickRate = 60;
             if (_options.SnapshotHz < 1 || _options.SnapshotHz > _options.TickRate) _options.SnapshotHz = 20;
             if (_hostTransport != null)
@@ -244,7 +254,7 @@ namespace InariOnline.Core.Net
                     peer.Joined = false;
                     try { _game.OnPlayerLeft(peerId, reason); }
                     finally { PlayerLeft?.Invoke(peerId, reason); }
-                    if (State == SessionState.Loading && AllJoinedLoaded()) StartSession();
+                    TryFinishLoadingAfterRemoval();
                 }
             }
             finally
@@ -309,7 +319,7 @@ namespace InariOnline.Core.Net
                     break;
                 case MsgId.PlayerReady:
                     if (!PlayerReadyMsg.TryDecode(r, out var ready)) { InvalidPackets++; break; }
-                    if (_peers.TryGetValue(peerId, out var p) && p.Joined)
+                    if (State == SessionState.Lobby && _peers.TryGetValue(peerId, out var p) && p.Joined)
                     {
                         p.Ready = ready.Ready;
                         PlayerReadyChanged?.Invoke(peerId);
@@ -317,15 +327,20 @@ namespace InariOnline.Core.Net
                     break;
                 case MsgId.LoadComplete:
                     if (!LoadCompleteMsg.TryDecode(r, out var lc)) { InvalidPackets++; break; }
-                    if (_peers.TryGetValue(peerId, out var pl) && pl.Joined && State == SessionState.Loading && lc.SceneId == _currentSceneId)
+                    if (State == SessionState.Loading && lc.RoundId == RoundId && lc.SceneId == _currentSceneId &&
+                        _peers.TryGetValue(peerId, out var pl) && pl.Joined)
                     {
-                        pl.Loaded = lc.Ok;
-                        if (!lc.Ok) { KickInternal(pl, "load failed", JoinRejectReason.InternalError); break; }
-                        if (AllJoinedLoaded()) StartSession();
+                        if (!lc.Ok) HandleLoadFailure(pl, lc.Failure);
+                        else
+                        {
+                            pl.LoadedRoundId = RoundId;
+                            StartSession();
+                        }
                     }
                     break;
                 case MsgId.StateSyncRequest:
-                    if (State == SessionState.InGame && _peers.TryGetValue(peerId, out var ps) && ps.Joined)
+                    if (!SimpleExtraMessages.TryDecodeRound(r, out var syncRound)) { InvalidPackets++; break; }
+                    if (TryGetRoundPeer(peerId, syncRound, out var ps))
                     {
                         var rss = RateFor(peerId);
                         if (_clock - rss.StateSyncLast < 5f) { RateLimitedPackets++; break; } // 基线请求限频 1 次/5 秒
@@ -333,24 +348,36 @@ namespace InariOnline.Core.Net
                         SendBaseline(ps);
                     }
                     break;
+                case MsgId.StorySyncAck:
+                    if (!SimpleExtraMessages.TryDecodeRound(r, out var storyRound)) { InvalidPackets++; break; }
+                    if (storyRound == RoundId && _peers.TryGetValue(peerId, out var storyPeer) && storyPeer.Joined && storyPeer.StoryPayload != null)
+                    {
+                        storyPeer.StoryAcknowledged = true;
+                        storyPeer.StoryPayload = null;
+                        if (State == SessionState.Loading) StartSession();
+                    }
+                    break;
                 case MsgId.Ping:
                     if (PingMsg.TryDecodePing(r, out var clientTime))
                     {
                         Send(peerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, PingMsg.EncodePong(clientTime, CombatNowMs));
                     }
+                    else InvalidPackets++;
                     break;
                 case MsgId.GatherRequest:
-                    if (_peers.TryGetValue(peerId, out var pg) && pg.Joined) GatherRequested?.Invoke(peerId);
+                    if (!SimpleExtraMessages.TryDecodeRound(r, out var gatherRound)) InvalidPackets++;
+                    else if (TryGetRoundPeer(peerId, gatherRound, out _)) GatherRequested?.Invoke(peerId);
                     break;
                 case MsgId.GatherResponse:
                     if (GatherResponseMsg.TryDecode(r, out var gr))
                     {
-                        if (_peers.TryGetValue(peerId, out var pgr) && pgr.Joined) GatherResponded?.Invoke(peerId, gr);
+                        if (TryGetRoundPeer(peerId, gr.RoundId, out _)) GatherResponded?.Invoke(peerId, gr);
                     }
                     else InvalidPackets++;
                     break;
                 case MsgId.BossGoRequest:
-                    if (_peers.TryGetValue(peerId, out var pb) && pb.Joined) BossGoRequested?.Invoke(peerId);
+                    if (!SimpleExtraMessages.TryDecodeRound(r, out var bossRound)) InvalidPackets++;
+                    else if (TryGetRoundPeer(peerId, bossRound, out _)) BossGoRequested?.Invoke(peerId);
                     break;
                 case MsgId.ChatSend:
                     if (ChatSendMsg.TryDecode(r, out var chat))
@@ -397,7 +424,7 @@ namespace InariOnline.Core.Net
                     else InvalidPackets++;
                     break;
                 case MsgId.CatchUpRequest:
-                    if (!r.TryReadUInt(out var cuRound) || !r.IsAtEnd) InvalidPackets++;
+                    if (!SimpleExtraMessages.TryDecodeRound(r, out var cuRound)) InvalidPackets++;
                     else if (TryGetRoundPeer(peerId, cuRound, out _)) CatchUpRequested?.Invoke(peerId);
                     break;
                 case MsgId.DeathState:
@@ -567,7 +594,7 @@ namespace InariOnline.Core.Net
         {
             if (id != MsgId.InputFrame) { UnknownPackets++; return; }
             if (!InputFrame.TryDecode(r, out var frame)) { InvalidPackets++; return; }
-            if (!_peers.TryGetValue(peerId, out var peer) || !peer.Joined) return;
+            if (!TryGetRoundPeer(peerId, frame.RoundId, out var peer)) return;
             peer.Input.AddFrame(frame, _clock);
         }
 
@@ -575,7 +602,7 @@ namespace InariOnline.Core.Net
         {
             if (!_peers.TryGetValue(peerId, out var peer) || peer.Joined || !peer.Connected) return;
 
-            if (req.ProtoVersion != _options.ProtocolVersion)
+            if (req.ProtoVersion != GameBuildCatalog.ProtocolVersion || req.ProtoVersion != _options.ProtocolVersion)
             {
                 RejectJoin(peerId, JoinRejectReason.VersionMismatch, $"protocol {req.ProtoVersion} != {_options.ProtocolVersion}");
                 return;
@@ -624,7 +651,6 @@ namespace InariOnline.Core.Net
             peer.ResetCombat();
             peer.CombatConnection = CombatPolicy.Next(ref _combatConnection);
             peer.Ready = false;
-            peer.Loaded = false;
             peer.Input.StaleAfterSeconds = _options.InputStaleSeconds;
             _game.OnPlayerJoined(peerId);
             _options.Admission?.Joined(peer.Connection);
@@ -645,6 +671,7 @@ namespace InariOnline.Core.Net
             {
                 // 迟到加入（房主已在游戏中）：把当前会话规则/开始消息与基线/剧情同步一并补发给新客人
                 SendStartSession(peer, _hostTick);
+                TrySendStory(peer);
                 SendBaseline(peer);
             }
             PlayerJoined?.Invoke(peerId);
@@ -664,19 +691,22 @@ namespace InariOnline.Core.Net
 
         // ------------------------------------------------------------------ 房主 API
 
-        public void SetRules(SessionRules rules)
+        private bool SetRules(SessionRules rules)
         {
-            _options.Rules = rules ?? new SessionRules();
-            _options.Rules.MaxPlayers = _options.MaxPlayers;
+            rules = rules ?? new SessionRules();
+            rules.MaxPlayers = _options.MaxPlayers;
+            if (!ProtocolValidation.IsValidRules(rules)) return false;
+            _options.Rules = rules;
+            return true;
         }
 
         /// <summary>把最新房间规则立即广播给所有已加入客人。</summary>
-        public void BroadcastRulesUpdate(SessionRules rules)
+        public bool BroadcastRulesUpdate(SessionRules rules)
         {
-            if (rules != null) SetRules(rules);
-            if (State == SessionState.Closed) return;
-            var bytes = new RulesUpdateMsg { Rules = _options.Rules }.Encode();
+            if (State == SessionState.Closed || !SetRules(rules ?? _options.Rules)) return false;
+            var bytes = new RulesUpdateMsg { RoundId = RoundId, Rules = _options.Rules }.Encode();
             Broadcast(PacketChannel.Control, PacketDelivery.ReliableOrdered, bytes);
+            return true;
         }
 
         public void SetRequiredPasswordProof(byte[] proof)
@@ -688,21 +718,28 @@ namespace InariOnline.Core.Net
         /// <summary>开始加载场景：Lobby → Loading，广播 BeginLoad；所有已加入客人 LoadComplete 后自动 StartSession。</summary>
         public bool BeginLoad(string sceneId, byte mode = 0)
         {
-            if (State != SessionState.Lobby) return false;
-            _currentSceneId = sceneId ?? string.Empty;
-            _loadMode = mode;
-            SetState(SessionState.Loading);
+            if (State != SessionState.Lobby || !HostSceneReady || !ProtocolValidation.IsSceneName(sceneId) || mode > 1) return false;
+            _currentSceneId = sceneId;
+            RoundId = CombatPolicy.Next(ref _roundCounter);
             _loadStartedAt = _clock;
-            var msg = new BeginLoadMsg { SceneId = _currentSceneId, Mode = _loadMode, HostTick = _hostTick };
+            foreach (var peer in _peers.Values) ResetPeerRound(peer);
+            SetState(SessionState.Loading);
+            var msg = new BeginLoadMsg
+            {
+                RoundId = RoundId, SceneId = sceneId, Mode = mode, HostTick = _hostTick, IncludesStory = _options.BuildStorySync != null
+            };
             var bytes = msg.Encode();
             foreach (var p in _peers.Values)
             {
                 if (!p.Joined) continue;
-                p.Loaded = false;
                 Send(p.PlayerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, bytes);
+                TrySendStory(p);
             }
             return true;
         }
+
+        private bool IsPeerLoaded(HostPeerState peer) => peer.LoadedRoundId == RoundId &&
+            (_options.BuildStorySync == null || peer.StoryAcknowledged);
 
         private bool AllJoinedLoaded()
         {
@@ -711,7 +748,7 @@ namespace InariOnline.Core.Net
             {
                 if (!p.Joined) continue;
                 any = true;
-                if (!p.Loaded) return false;
+                if (!IsPeerLoaded(p)) return false;
             }
             return any;
         }
@@ -719,10 +756,16 @@ namespace InariOnline.Core.Net
         /// <summary>进入 InGame：下发 StartSession 并给每个客人发基线。</summary>
         public void StartSession()
         {
-            if (State == SessionState.InGame || State == SessionState.Closed) return;
-            if (++RoundId == 0) RoundId = 1;
+            if (!HostSceneReady || (State != SessionState.Loading && State != SessionState.Lobby)) return;
+            if (State == SessionState.Loading && !AllJoinedLoaded()) return;
+            if (State == SessionState.Lobby)
+            {
+                if (JoinedPlayerCount != 0) return;
+                RoundId = CombatPolicy.Next(ref _roundCounter);
+            }
+            _loadingStory = null;
             _teamRespawnGeneration = 0;
-            CombatPolicy.Next(ref _combatRound);
+            _combatRound = RoundId;
             _combatScene = _combatSequence = 0;
             _combatVisit = 1;
             foreach (var peer in _peers.Values) peer.ResetCombat();
@@ -734,6 +777,36 @@ namespace InariOnline.Core.Net
                 SendStartSession(p, _hostTick + 1);
                 SendBaseline(p);
             }
+        }
+
+        private void TrySendStory(HostPeerState peer)
+        {
+            if (_options.BuildStorySync == null || !peer.Joined || peer.StoryAcknowledged || _clock < peer.NextStorySendAt) return;
+            peer.NextStorySendAt = _clock + 5f;
+            try
+            {
+                if (peer.StoryPayload == null)
+                {
+                    if (State == SessionState.Loading)
+                        peer.StoryPayload = _loadingStory ??= BuildStoryPayload(_currentSceneId);
+                    else
+                        peer.StoryPayload = BuildStoryPayload(null);
+                }
+                SendControl(peer.PlayerId, peer.StoryPayload);
+            }
+            catch (Exception ex)
+            {
+                StorySyncFailed?.Invoke(peer.PlayerId, ex.Message);
+            }
+        }
+
+        private byte[] BuildStoryPayload(string expectedScene)
+        {
+            var story = _options.BuildStorySync() ?? throw new InvalidOperationException("story data unavailable");
+            if (expectedScene != null && story.Scene != expectedScene)
+                throw new InvalidOperationException("story scene does not match the round's entry scene");
+            story.RoundId = RoundId;
+            return story.Encode();
         }
 
         private void SendStartSession(HostPeerState peer, uint tick)
@@ -760,19 +833,24 @@ namespace InariOnline.Core.Net
 
         public void BroadcastEvent(GameEventMsg ev)
         {
-            if (ev == null || State == SessionState.Closed) return;
-            if (ev.EventId == 0) ev.EventId = ++_eventId;
+            if (ev == null || State != SessionState.InGame) return;
+            ev.RoundId = RoundId;
+            if (ev.EventId == 0) ev.EventId = CombatPolicy.Next(ref _eventId);
             Broadcast(PacketChannel.Events, PacketDelivery.ReliableOrdered, ev.Encode());
         }
 
         public void BroadcastSpawn(EntitySpawnMsg msg)
         {
-            if (msg != null) Broadcast(PacketChannel.Events, PacketDelivery.ReliableOrdered, msg.Encode());
+            if (msg == null || State != SessionState.InGame) return;
+            msg.RoundId = RoundId;
+            Broadcast(PacketChannel.Events, PacketDelivery.ReliableOrdered, msg.Encode());
         }
 
         public void BroadcastDespawn(EntityDespawnMsg msg)
         {
-            if (msg != null) Broadcast(PacketChannel.Events, PacketDelivery.ReliableOrdered, msg.Encode());
+            if (msg == null || State != SessionState.InGame) return;
+            msg.RoundId = RoundId;
+            Broadcast(PacketChannel.Events, PacketDelivery.ReliableOrdered, msg.Encode());
         }
 
         /// <summary>语音转发：向除 skipPlayerId 外的所有已连接且已加入客人发送语音包。</summary>
@@ -806,7 +884,9 @@ namespace InariOnline.Core.Net
         {
             if (_hostTransport != null)
             {
-                _transport.DisconnectPeer(peer.PlayerId, DisconnectReasonCode.Kicked);
+                // Only an explicit kick blocks the guest from reconnecting through the lobby.
+                var disconnect = code == JoinRejectReason.Kicked ? DisconnectReasonCode.Kicked : DisconnectReasonCode.Timeout;
+                _transport.DisconnectPeer(peer.PlayerId, disconnect);
                 return;
             }
             var kick = new KickMsg { PlayerId = peer.PlayerId, Reason = (byte)code, Message = reason ?? string.Empty };
@@ -819,33 +899,76 @@ namespace InariOnline.Core.Net
             peer.KickedDisconnectAt = _clock + 0.4f;
             _game.OnPlayerLeft(peer.PlayerId, DisconnectReasonCode.Kicked);
             PlayerLeft?.Invoke(peer.PlayerId, DisconnectReasonCode.Kicked);
-            if (State == SessionState.Loading && AllJoinedLoaded()) StartSession();
+            TryFinishLoadingAfterRemoval();
+        }
+
+        private void TryFinishLoadingAfterRemoval()
+        {
+            if (State != SessionState.Loading) return;
+            if (JoinedPlayerCount == 0) SuspendSessionToLobby("all guests left while loading", RoundEndReason.LoadFailed);
+            else StartSession();
+        }
+
+        private void HandleLoadFailure(HostPeerState peer, LoadFailure failure)
+        {
+            peer.LoadedRoundId = 0;
+            PlayerLoadFailed?.Invoke(peer.PlayerId, failure);
+            string reason = "load failed: " + failure;
+            if (JoinedPlayerCount == 1)
+                SuspendSessionToLobby(reason, failure == LoadFailure.TimedOut ? RoundEndReason.LoadTimedOut : RoundEndReason.LoadFailed);
+            else
+                KickInternal(peer, reason, JoinRejectReason.InternalError);
+        }
+
+        private void ResetPeerRound(HostPeerState peer)
+        {
+            peer.LoadedRoundId = 0;
+            peer.StoryAcknowledged = false;
+            peer.NextStorySendAt = _clock;
+            peer.StoryPayload = null;
+            peer.Input.Reset();
+            peer.LastConsumedInputSeq = 0;
+            peer.LastBaselineId = 0;
+            peer.ResetCombat();
+            if (_rates.TryGetValue(peer.PlayerId, out var rate)) rate.StateSyncLast = float.NegativeInfinity;
         }
 
         /// <summary>
         /// 本轮游戏结束但房间保留（房主退出存档回到标题）：通知客人退出存档回标题，但不断开隧道、不移除玩家；
         /// 会话状态回到 Lobby，重置各客人的 Ready/Loaded，房主再次进入游戏时可重新 BeginLoad/StartSession。
         /// </summary>
-        public bool SuspendSessionToLobby(string reason)
+        public bool SuspendSessionToLobby(string reason, RoundEndReason code = RoundEndReason.HostReturned)
         {
             if (State != SessionState.InGame && State != SessionState.Loading) return false;
-            var bytes = new ReturnToLobbyMsg { Reason = reason ?? string.Empty }.Encode();
+            var bytes = new ReturnToLobbyMsg { RoundId = RoundId, Code = code, Reason = reason ?? string.Empty }.Encode();
+            List<byte> failed = null;
             foreach (var p in _peers.Values)
             {
                 if (!p.Joined) continue;
-                Send(p.PlayerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, bytes);
+                try { Send(p.PlayerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, bytes); }
+                catch (Exception) { (failed ??= new List<byte>()).Add(p.PlayerId); }
             }
             foreach (var p in _peers.Values)
             {
-                if (!p.Joined) continue;
                 p.Ready = false;
-                p.Loaded = false;
-                p.LastConsumedInputSeq = 0;
+                ResetPeerRound(p);
             }
+            ClearRound();
+            LastRoundEndReason = code;
+            SetState(SessionState.Lobby);
+            if (failed != null)
+                foreach (byte playerId in failed) _transport.DisconnectPeer(playerId, DisconnectReasonCode.TransportClosed);
+            return true;
+        }
+
+        private void ClearRound()
+        {
+            RoundId = 0;
+            _currentSceneId = string.Empty;
+            _loadingStory = null;
             _tickAccumulator = 0f;
             _snapshotSeq = 0;
-            SetState(SessionState.Lobby);
-            return true;
+            _combatRound = _combatScene = _combatVisit = _combatSequence = 0;
         }
 
         /// <summary>房主→所有客人：模式1 全体阵亡，通知所有客人统一在上一重生点复活。</summary>
@@ -885,6 +1008,7 @@ namespace InariOnline.Core.Net
             var toClose = new List<byte>();
             foreach (var p in _peers.Values) if (p.Joined) toClose.Add(p.PlayerId);
             foreach (var id in toClose) _transport.Send(id, PacketChannel.Control, PacketDelivery.ReliableOrdered, bytes);
+            ClearRound();
             SetState(SessionState.Closed);
             foreach (var id in toClose)
             {
@@ -905,9 +1029,11 @@ namespace InariOnline.Core.Net
 
         // ------------------------------------------------------------------ 主循环
 
+        // dtSeconds is elapsed wall time. The fixed-rate network simulation can catch up with
+        // a slow render frame, but a long stall never runs an unbounded number of simulation ticks.
         public void Tick(float dtSeconds)
         {
-            if (_disposed || dtSeconds <= 0f) return;
+            if (_disposed || dtSeconds <= 0f || !ProtocolValidation.IsFinite(dtSeconds)) return;
             _clock += dtSeconds;
             List<byte> kicked = null;
             foreach (var kv in _peers)
@@ -922,27 +1048,44 @@ namespace InariOnline.Core.Net
             if (kicked != null)
                 foreach (byte id in kicked) _transport.DisconnectPeer(id, DisconnectReasonCode.Kicked);
 
-            if (State == SessionState.Loading && _clock - _loadStartedAt > _options.LoadTimeoutSeconds)
+            if (State == SessionState.Loading)
             {
-                // 超时未加载完成的客人踢出；已加载的继续
-                var pending = new List<HostPeerState>();
-                foreach (var p in _peers.Values) if (p.Joined && !p.Loaded) pending.Add(p);
-                foreach (var p in pending) KickInternal(p, "load timeout", JoinRejectReason.InternalError);
-                if (State == SessionState.Loading) StartSession();
+                StartSession();
+                if (State == SessionState.Loading && _clock - _loadStartedAt >= _options.LoadTimeoutSeconds)
+                    HandleLoadTimeout();
             }
-
+            if (State == SessionState.Loading || State == SessionState.InGame)
+                foreach (var p in _peers.Values) TrySendStory(p);
             if (State != SessionState.InGame) return;
             _tickAccumulator += dtSeconds;
-            float interval = 1f / _options.TickRate;
-            if (_tickAccumulator >= interval)
+            double interval = 1.0 / _options.TickRate;
+            const int maxTicksPerFrame = 8;
+            int ticks = 0;
+            bool snapshotDue = false;
+            while (_tickAccumulator >= interval && ticks < maxTicksPerFrame)
             {
                 _tickAccumulator -= interval;
-                if (_tickAccumulator > interval) _tickAccumulator = interval; // 不追帧
-                RunTick(interval);
+                snapshotDue |= RunTick((float)interval);
+                ticks++;
             }
+            if (_tickAccumulator >= interval) _tickAccumulator %= interval;
+            if (snapshotDue) SendSnapshots();
         }
 
-        private void RunTick(float interval)
+        private void HandleLoadTimeout()
+        {
+            var pending = new List<HostPeerState>();
+            foreach (var p in _peers.Values) if (p.Joined && !IsPeerLoaded(p)) pending.Add(p);
+            if (!HostSceneReady || pending.Count == JoinedPlayerCount)
+            {
+                foreach (var p in pending) PlayerLoadFailed?.Invoke(p.PlayerId, LoadFailure.TimedOut);
+                SuspendSessionToLobby("load timeout", RoundEndReason.LoadTimedOut);
+                return;
+            }
+            foreach (var p in pending) HandleLoadFailure(p, LoadFailure.TimedOut);
+        }
+
+        private bool RunTick(float interval)
         {
             _hostTick++;
             int snapEvery = Math.Max(1, (int)Math.Round(_options.TickRate / (double)_options.SnapshotHz));
@@ -958,10 +1101,7 @@ namespace InariOnline.Core.Net
 
             _game.Tick(interval);
 
-            if (_hostTick % snapEvery == 0)
-            {
-                SendSnapshots();
-            }
+            return _hostTick % snapEvery == 0;
         }
 
         private void SendSnapshots()
@@ -992,6 +1132,7 @@ namespace InariOnline.Core.Net
                 if (!p.Joined) continue;
                 var snap = new Snapshot
                 {
+                    RoundId = RoundId,
                     Tick = _hostTick,
                     Seq = _snapshotSeq,
                     BaselineTick = 0,
@@ -1002,7 +1143,7 @@ namespace InariOnline.Core.Net
                     Entities = entities.ToArray()
                 };
                 var bytes = snap.Encode();
-                if (bytes.Length > 1200)
+                if (bytes.Length > ProtocolConstants.MaxSnapshotBytes)
                 {
                     // 极端情况兜底：只发玩家
                     snap.Entities = Array.Empty<EntitySnapshot>();
@@ -1020,27 +1161,31 @@ namespace InariOnline.Core.Net
 
         private void SendBaseline(HostPeerState peer)
         {
-            var baseline = _game.BuildBaseline() ?? Array.Empty<byte>();
-            if (baseline.Length > ProtocolConstants.MaxBaselineBytes) throw new InvalidOperationException("baseline exceeds MaxBaselineBytes");
-            uint id = ++_baselineCounter;
-            var chunks = BaselineReassembler.Split(baseline, out var count);
-            var begin = new BaselineBeginMsg
+            if (State != SessionState.InGame) return;
+            uint id = CombatPolicy.Next(ref _baselineCounter);
+            try
             {
-                BaselineId = id,
-                HostTick = _hostTick,
-                UncompressedSize = (uint)baseline.Length,
-                Crc32 = Crc32.Compute(baseline),
-                ChunkCount = count,
-                Compressed = false
-            };
-            // 基线统一走可靠有序：Begin 最先到达、End 最后到达；分片按顺序可靠送达（避免可靠无序下 End 先于 Begin/分片到达）。
-            Send(peer.PlayerId, PacketChannel.Baseline, PacketDelivery.ReliableOrdered, begin.Encode());
-            for (int i = 0; i < chunks.Length; i++)
-            {
-                var chunk = new BaselineChunkMsg { BaselineId = id, Index = (ushort)i, Data = chunks[i] };
-                Send(peer.PlayerId, PacketChannel.Baseline, PacketDelivery.ReliableOrdered, chunk.Encode());
+                var baseline = _game.BuildBaseline() ?? Array.Empty<byte>();
+                var chunks = BaselineReassembler.Split(baseline, out var count);
+                var begin = new BaselineBeginMsg
+                {
+                    RoundId = RoundId, BaselineId = id, HostTick = _hostTick, UncompressedSize = (uint)baseline.Length,
+                    Crc32 = Crc32.Compute(baseline), ChunkCount = count
+                };
+                Send(peer.PlayerId, PacketChannel.Baseline, PacketDelivery.ReliableOrdered, begin.Encode());
+                for (int i = 0; i < chunks.Length; i++)
+                {
+                    var chunk = new BaselineChunkMsg { RoundId = RoundId, BaselineId = id, Index = (ushort)i, Data = chunks[i] };
+                    Send(peer.PlayerId, PacketChannel.Baseline, PacketDelivery.ReliableOrdered, chunk.Encode());
+                }
+                var end = new BaselineEndMsg { RoundId = RoundId, BaselineId = id, HostTick = _hostTick };
+                Send(peer.PlayerId, PacketChannel.Baseline, PacketDelivery.ReliableOrdered, end.Encode());
             }
-            Send(peer.PlayerId, PacketChannel.Baseline, PacketDelivery.ReliableOrdered, new BaselineEndMsg { BaselineId = id, HostTick = _hostTick }.Encode());
+            catch (Exception ex)
+            {
+                BaselineSendFailed?.Invoke(peer.PlayerId, ex.Message);
+                return;
+            }
             peer.LastBaselineId = id;
             BaselineSent?.Invoke(peer.PlayerId, id.ToString());
         }

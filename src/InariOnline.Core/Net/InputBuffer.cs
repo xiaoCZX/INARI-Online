@@ -24,6 +24,15 @@ namespace InariOnline.Core.Net
 
         public static InputSample Neutral(ushort seq) => new InputSample { Seq = seq, MoveX = 0, MoveY = 0, Buttons = 0 };
 
+        public void Reset()
+        {
+            _pending.Clear();
+            _lastSample = default;
+            _lastConsumedSeq = 0;
+            _hasConsumed = false;
+            _lastNewSampleTime = float.NegativeInfinity;
+        }
+
         /// <summary>加入一个输入帧（Samples 最新在前，含冗余）。重复/过旧样本被忽略。</summary>
         public bool AddFrame(InputFrame frame, float nowSeconds)
         {

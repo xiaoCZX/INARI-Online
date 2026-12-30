@@ -125,7 +125,7 @@ namespace InariOnline.Mod
         private static HostPacketAdapter _hostAdapter;
         private static HostSession _hostSession;
         private static CoopHostGame _hostGame;
-        private static bool _hostWasInGameMode;
+        private static readonly HostRoundSceneState _hostRoundScene = new HostRoundSceneState();
         private static bool _hostBeginLoadPending;
         private static ClientPacketAdapter _clientAdapter;
         private static ClientSession _clientSession;
@@ -195,7 +195,6 @@ namespace InariOnline.Mod
         private static float _guestAutoLeaveAt;
         private static string _guestAutoLeaveStatus = "房主已退出，已离开房间";
         private static bool? _guestPresenceInGame;
-        private static readonly HashSet<byte> _hostStorySyncedPeers = new HashSet<byte>(); // 本轮已向哪些客人发送过剧情同步（同一轮重发基线不重复发送）
         private static float _nextAvatarSendAt;
         private static ushort _avatarSeq;
         private static int _clientConnectAttempts;
@@ -510,9 +509,9 @@ namespace InariOnline.Mod
                 if (IsMainMenuSceneLoaded()) return false;
                 var mode = gm.PlayMode;
                 if (mode == PlayMode.MenuMode || mode == PlayMode.LoadingMode || mode == PlayMode.ReStartMode) return false;
-                string scene = AvatarStateUtil.GetCurrentSceneName(gm);
-                if (!AvatarStateUtil.IsValidGameplaySceneName(scene)) return false;
-                sceneName = scene;
+                if (gm.SceneTranslationManager?.IsTransitionInProgress != false ||
+                    !RespawnCheckpointObjects.TryGetActiveScene(gm, out var root) || !AvatarStateUtil.CanLoadGameplayScene(root.SceneName)) return false;
+                sceneName = root.SceneName;
                 return true;
             }
             catch (Exception) { return false; }
@@ -674,13 +673,13 @@ namespace InariOnline.Mod
         private static byte[] MakeGatherInviteBytes(byte inviteId, byte summoner, float remainingSeconds)
         {
             ushort ms = (ushort)Mathf.Clamp(Mathf.RoundToInt(remainingSeconds * 1000f), 0, 65535);
-            return new GatherInviteMsg { InviteId = inviteId, Summoner = summoner, RemainingMs = ms }.Encode();
+            return new GatherInviteMsg { RoundId = _hostSession.RoundId, InviteId = inviteId, Summoner = summoner, RemainingMs = ms }.Encode();
         }
 
         private static void BroadcastGatherResolved(byte inviteId, byte responder, bool accepted, bool teleported, float x, float y, byte reason, string sceneName = null)
         {
             if (_hostSession == null) return;
-            var bytes = new GatherResolvedMsg { InviteId = inviteId, Responder = responder, Accepted = accepted, Teleported = teleported, X = x, Y = y, Reason = reason, SceneName = sceneName ?? string.Empty }.Encode();
+            var bytes = new GatherResolvedMsg { RoundId = _hostSession.RoundId, InviteId = inviteId, Responder = responder, Accepted = accepted, Teleported = teleported, X = x, Y = y, Reason = reason, SceneName = sceneName ?? string.Empty }.Encode();
             _hostSession.GetJoinedPlayerIds(_joinedScratch);
             foreach (var id in _joinedScratch) _hostSession.SendControl(id, bytes);
         }
@@ -799,29 +798,10 @@ namespace InariOnline.Mod
             catch (Exception) { return string.Empty; }
         }
 
-        private static bool SameSceneName(string a, string b)
-        {
-            if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return true; // 未知时按同场景处理，由落地安全检查兜底
-            return string.Equals(a, b, StringComparison.Ordinal);
-        }
-
         private static string PlayerSceneName(PlayerId id)
         {
             if (id.Value == 0) return LocalSceneName();
             return _guestSceneNames.TryGetValue(id.Value, out var s) ? (s ?? string.Empty) : string.Empty;
-        }
-
-        private static bool IsSceneLoadedNow(string scene)
-        {
-            if (string.IsNullOrEmpty(scene)) return false;
-            try
-            {
-                var sc = SceneManager.GetSceneByName(scene);
-                if (sc.IsValid() && sc.isLoaded) return true;
-                var active = SceneManager.GetActiveScene();
-                return active.IsValid() && string.Equals(active.name, scene, StringComparison.Ordinal);
-            }
-            catch (Exception) { return false; }
         }
 
         private static bool IsGameSceneReadyNow(string scene)
@@ -831,14 +811,15 @@ namespace InariOnline.Mod
                 var gm = Singleton<GameManager>.Instance;
                 if (gm == null || gm.PlayerStateMachine == null) return false;
                 if (gm.PlayMode != PlayMode.GameMode) return false;
-                if (gm.SceneTranslationManager != null && gm.SceneTranslationManager.IsLoadingScene) return false;
-                return IsSceneLoadedNow(scene);
+                return gm.SceneTranslationManager?.IsTransitionInProgress == false &&
+                    RespawnCheckpointObjects.TryGetActiveScene(gm, out var root) && root.SceneName == scene;
             }
             catch (Exception) { return false; }
         }
 
         private static void ScheduleHostTeleport(string sceneName, float x, float y, bool isInvite, byte inviteId, bool goToBoss, bool isCatchUp = false, bool forced = false, ulong catchUpReservationId = 0)
         {
+            if (!IsValidTeleportTarget(sceneName, x, y)) return;
             var p = _pendingHostTp;
             CancelPendingCatchUp(p, true);
             p.Active = true;
@@ -861,6 +842,7 @@ namespace InariOnline.Mod
 
         private static void ScheduleGuestTeleport(string sceneName, float x, float y, bool goToBoss, bool isCatchUp = false, bool forced = false, ulong catchUpReservationId = 0)
         {
+            if (!IsValidTeleportTarget(sceneName, x, y)) return;
             var p = _pendingGuestTp;
             CancelPendingCatchUp(p, false);
             p.Active = true;
@@ -880,6 +862,9 @@ namespace InariOnline.Mod
             p.RoleTag = "guest";
             InariOnlinePlugin.Log.LogInfo($"[Gather] 客人跨场景传送已排队：目标场景={p.Scene} 坐标=({x:0.0},{y:0.0}) goToBoss={goToBoss}（等待场景加载完成后传送）");
         }
+
+        private static bool IsValidTeleportTarget(string scene, float x, float y) =>
+            ProtocolValidation.IsCheckpointPosition(x, y) && AvatarStateUtil.CanLoadGameplayScene(scene);
 
         private static bool TryStartPendingSceneMove(PendingLocalTeleport p)
         {
@@ -979,16 +964,18 @@ namespace InariOnline.Mod
                 FinishPendingTeleport(p, isHost, false, "切换场景超时");
                 return;
             }
-            if (string.IsNullOrEmpty(p.Scene))
+            if (!IsValidTeleportTarget(p.Scene, p.X, p.Y))
             {
                 FinishPendingTeleport(p, isHost, false, "目标场景未知");
                 return;
             }
             if (!p.MoveRequested)
             {
+                var gm = Singleton<GameManager>.Instance;
+                if (gm?.PlayMode != PlayMode.GameMode || gm.SceneTranslationManager?.IsTransitionInProgress != false ||
+                    gm.SceneTranslationManager.IsLoadingScene) return;
                 // 已经在目标场景且加载完成 → 不重复 MoveScene，直接等待落地
-                string cur = LocalSceneName();
-                bool alreadyThere = (p.IsCatchUp ? cur == p.Scene : SameSceneName(cur, p.Scene)) && IsSceneLoadedNow(p.Scene);
+                bool alreadyThere = IsGameSceneReadyNow(p.Scene);
                 if (!alreadyThere)
                 {
                     if (!TryStartPendingSceneMove(p)) { FinishPendingTeleport(p, isHost, false, "无法切换场景"); return; }
@@ -1049,7 +1036,7 @@ namespace InariOnline.Mod
             {
                 _hostSession?.SendControl(requesterPid, new GatherResolvedMsg
                 {
-                    InviteId = inviteId, Responder = requesterPid, Accepted = true, Teleported = false,
+                    RoundId = _hostSession.RoundId, InviteId = inviteId, Responder = requesterPid, Accepted = true, Teleported = false,
                     X = 0f, Y = 0f, Reason = reason
                 }.Encode());
             }
@@ -1123,7 +1110,7 @@ namespace InariOnline.Mod
                 byte packet = (byte)((active ? 1 : 0) | (guestInFight ? 2 : 0) | (goTarget << 2));
                 if (_lastGatherStateSent.TryGetValue(pid, out var last) && last == packet) continue;
                 _lastGatherStateSent[pid] = packet;
-                var msg = new GatherStateMsg { SelfInBossFight = guestInFight, BossActive = active, GoTarget = goTarget };
+                var msg = new GatherStateMsg { RoundId = _hostSession.RoundId, SelfInBossFight = guestInFight, BossActive = active, GoTarget = goTarget };
                 _hostSession.SendControl(pid, msg.Encode());
             }
         }
@@ -1208,11 +1195,17 @@ namespace InariOnline.Mod
                 return;
             }
             string targetScene = PlayerSceneName(res.TargetPlayer);
+            if (!IsValidTeleportTarget(targetScene, targetPos.x, targetPos.y))
+            {
+                _gather.Cancel();
+                NotifyGatherTeleportFailed(pid, msg.InviteId, GatherResolveReason.Failed);
+                BroadcastGatherResolved(msg.InviteId, byte.MaxValue, false, false, 0f, 0f, GatherResolveReason.Failed);
+                return;
+            }
             if (pid == 0)
             {
                 // 房主本人响应：若目标在另一场景，先切换房主本地场景，加载完成后再传送（见 TickPendingHostTeleport）
-                string localScene = LocalSceneName();
-                if (!SameSceneName(localScene, targetScene))
+                if (!IsGameSceneReadyNow(targetScene))
                 {
                     SetGatherNotice($"正在切换到场景 {targetScene} 后传送到 {GetPlayerDisplayName(res.TargetPlayer.Value)}……", 30f);
                     ScheduleHostTeleport(targetScene, targetPos.x, targetPos.y, isInvite: true, inviteId: msg.InviteId, goToBoss: false);
@@ -1239,6 +1232,7 @@ namespace InariOnline.Mod
 
         private static void HostHandleBossGo(byte pid)
         {
+            if (_hostSession?.State != SessionState.InGame) return;
             var player = new PlayerId(pid);
             var inFight = new List<PlayerId>(4);
             HostCollectBossFightPlayers(inFight, out bool active);
@@ -1255,10 +1249,14 @@ namespace InariOnline.Mod
                 return;
             }
             string targetScene = PlayerSceneName(res.TargetPlayer);
+            if (!IsValidTeleportTarget(targetScene, pos.x, pos.y))
+            {
+                NotifyGatherTeleportFailed(pid, 0, GatherResolveReason.Failed);
+                return;
+            }
             if (pid == 0)
             {
-                string localScene = LocalSceneName();
-                if (!SameSceneName(localScene, targetScene))
+                if (!IsGameSceneReadyNow(targetScene))
                 {
                     SetGatherNotice($"正在切换到场景 {targetScene} 后前往 BOSS 战……", 30f);
                     ScheduleHostTeleport(targetScene, pos.x, pos.y, isInvite: false, inviteId: 0, goToBoss: true);
@@ -1278,7 +1276,7 @@ namespace InariOnline.Mod
                 try { CoopWorldQuery.TeleportPlayer(player, pos); } catch (Exception) { }
                 _hostSession?.SendControl(pid, new GatherResolvedMsg
                 {
-                    InviteId = 0, Responder = pid, Accepted = true, Teleported = true, X = pos.x, Y = pos.y,
+                    RoundId = _hostSession.RoundId, InviteId = 0, Responder = pid, Accepted = true, Teleported = true, X = pos.x, Y = pos.y,
                     Reason = GatherResolveReason.GoToBoss, SceneName = targetScene
                 }.Encode());
                 SetGatherNotice($"{GetPlayerDisplayName(pid)} 正在前往 BOSS 战（目标 {GetPlayerDisplayName(res.TargetPlayer.Value)}）");
@@ -1299,6 +1297,12 @@ namespace InariOnline.Mod
             if (Role == LobbyRole.Host && _hostSession != null && !Busy)
             {
                 var newRules = BuildRules();
+                newRules.MaxPlayers = _hostSession.Options.MaxPlayers;
+                if (!ProtocolValidation.IsValidRules(newRules))
+                {
+                    InariOnlinePlugin.Log.LogWarning("[Session] 房间规则超出协议范围，保留当前设置");
+                    return;
+                }
                 var settings = new RulesUpdateMsg { Rules = newRules }.Encode();
                 if (settings.AsSpan().SequenceEqual(_localRuleSettings)) return;
                 _localRuleSettings = settings;
@@ -1315,7 +1319,8 @@ namespace InariOnline.Mod
             if (Role == LobbyRole.Host) HostStartGather(PlayerId.Host);
             else if (Role == LobbyRole.Guest && _clientSession != null)
             {
-                _clientSession.SendControl(SimpleExtraMessages.GatherRequest());
+                if (!_clientSession.InGame) return;
+                _clientSession.SendControl(SimpleExtraMessages.GatherRequest(_clientSession.RoundId));
                 SetGatherNotice("正在向房主发送召集请求……", 3f);
             }
         }
@@ -1325,7 +1330,8 @@ namespace InariOnline.Mod
             if (Role == LobbyRole.Host) HostHandleBossGo(0);
             else if (Role == LobbyRole.Guest && _clientSession != null)
             {
-                _clientSession.SendControl(SimpleExtraMessages.BossGoRequest());
+                if (!_clientSession.InGame) return;
+                _clientSession.SendControl(SimpleExtraMessages.BossGoRequest(_clientSession.RoundId));
                 SetGatherNotice("正在前往 BOSS 战……", 3f);
             }
         }
@@ -1339,7 +1345,7 @@ namespace InariOnline.Mod
             if (Role == LobbyRole.Host) HostHandleGatherResponse(0, new GatherResponseMsg { InviteId = inv.InviteId, Accept = accept });
             else if (Role == LobbyRole.Guest && _clientSession != null)
             {
-                _clientSession.SendControl(new GatherResponseMsg { InviteId = inv.InviteId, Accept = accept }.Encode());
+                _clientSession.SendControl(new GatherResponseMsg { RoundId = _clientSession.RoundId, InviteId = inv.InviteId, Accept = accept }.Encode());
                 SetGatherNotice(accept ? "已同意召集，正在传送到召集者位置……" : "已拒绝召集", 3f);
             }
         }
@@ -1361,6 +1367,36 @@ namespace InariOnline.Mod
             }
         }
 
+        private static bool ObserveHostRoundScene()
+        {
+            if (_hostSession == null) return false;
+            bool inGame = IsHostInGameScene(out var sceneName);
+            bool wasInRound = _hostRoundScene.InRound;
+            bool titleReady = false;
+            if (!inGame && wasInRound)
+            {
+                var gm = Singleton<GameManager>.Instance;
+                titleReady = gm?.PlayMode == PlayMode.MenuMode && gm.SceneTranslationManager?.IsLoadingScene != true &&
+                    gm.SceneTranslationManager?.IsTransitionInProgress != true && IsMainMenuSceneLoaded();
+            }
+            _hostSession.HostSceneReady = inGame;
+            if (_hostRoundScene.Observe(inGame, titleReady))
+            {
+                _hostBeginLoadPending = false;
+                if (_hostSession.State == SessionState.InGame || _hostSession.State == SessionState.Loading)
+                {
+                    _hostSession.SuspendSessionToLobby("房主结束了本轮游戏");
+                    AddLocalSystemChat("房主结束了本轮游戏，房间保持开放");
+                }
+            }
+            if (inGame && !wasInRound) TryBeginHostLoad(sceneName);
+            if (inGame && _hostBeginLoadPending && _hostSession.JoinedPlayerCount > 0) TryBeginHostLoad(sceneName);
+            return inGame;
+        }
+
+        private static string LoadRecoveryNotice(RoundEndReason reason) => reason == RoundEndReason.LoadTimedOut
+            ? Localization.T("ui.lobby.round_load_timeout") : Localization.T("ui.lobby.round_load_failed");
+
         public static void Poll()
         {
             CoopClientGame.PollGuestSaveCleanup();
@@ -1378,6 +1414,7 @@ namespace InariOnline.Mod
             ShurikenFxRuntime.Tick(combatScene);
 
             float now = Time.unscaledTime;
+            float networkDelta = Time.unscaledDeltaTime;
             if (now >= _nextRelayPoll)
             {
                 _nextRelayPoll = now + 2f;
@@ -1400,10 +1437,11 @@ namespace InariOnline.Mod
 
             if (Role == LobbyRole.Host)
             {
+                bool inGame = _hostAwaitingOldLeave == null && !_migratedHostAwaitingTitle && ObserveHostRoundScene();
                 _hostSession?.SetCombatScene(combatScene);
                 _hostAdapter?.Poll();
                 _admission?.Tick();
-                _hostSession?.Tick(Time.deltaTime);
+                _hostSession?.Tick(networkDelta);
                 TickHostHandoff(now);
                 if (Role != LobbyRole.Host) return;
                 if (_hostAwaitingOldLeave != null || (_migratedHostAwaitingTitle && !IsMainMenuSceneLoaded())) return;
@@ -1415,35 +1453,8 @@ namespace InariOnline.Mod
                 }
                 RegisterHostPlayerIfNeeded();
                 HostPollGather();
-                bool inGame = IsHostInGameScene(out var sceneName);
-                if (inGame && !_hostWasInGameMode)
-                {
-                    InariOnlinePlugin.Log.LogInfo($"[Session] 检测到房主进入游戏模式（场景 {sceneName}），会话状态={(_hostSession != null ? _hostSession.State.ToString() : "null")}");
-                    if (_hostSession != null && _hostSession.State == SessionState.Lobby) TryBeginHostLoad(sceneName);
-                }
-                if (!inGame && (_hostWasInGameMode || _catchUpEngine != null || _hostSession?.State == SessionState.Loading || HostInGame))
-                {
-                    var gm = Singleton<GameManager>.Instance;
-                    bool hostReturnedToMenu = gm?.PlayMode == PlayMode.MenuMode && gm.SceneTranslationManager?.IsLoadingScene != true;
-                    if (hostReturnedToMenu && _hostSession != null)
-                    {
-                        ResetGameplayRound();
-                        _hostWasInGameMode = false;
-                        _hostBeginLoadPending = false;
-                        if (_hostSession.State == SessionState.InGame || _hostSession.State == SessionState.Loading)
-                        {
-                            InariOnlinePlugin.Log.LogInfo("[Session] 检测到房主退出存档回到标题：本轮结束，房间保持开放（客人回到标题页但仍留在房间）");
-                            HostBroadcastSystemChat("房主结束了本轮游戏，房间保持开放");
-                            try { _hostSession.SuspendSessionToLobby("房主结束了本轮游戏"); } catch (Exception) { }
-                            try { _hostGame?.ResetRound(); } catch (Exception) { }
-                            ResetGatherState();
-                            Status = "房主已退出游戏，房间保持开放；再次开始游戏时好友可重新进入";
-                        }
-                    }
-                }
                 if (inGame)
                 {
-                    _hostWasInGameMode = true;
                     EnsureCatchUpEngine();
                     HostPollCheckpoints(now);
                 }
@@ -1451,11 +1462,6 @@ namespace InariOnline.Mod
                 HostPollCatchUp(now);
                 HostPollCutsceneGates(now);
                 TickPendingHostTeleport(now);
-                bool inHostScene = IsHostInGameScene(out var hostScene);
-                if (_hostBeginLoadPending && _hostSession != null && _hostSession.State == SessionState.Lobby && _hostSession.JoinedPlayerCount > 0 && inHostScene)
-                {
-                    TryBeginHostLoad(hostScene);
-                }
             }
             else if (Role == LobbyRole.Guest)
             {
@@ -1495,8 +1501,8 @@ namespace InariOnline.Mod
                 _clientPump?.Poll();
                 _clientSession?.SetCombatScene(_clientGame?.HasActiveTempSave == true && IsLocalInGameMode() ? combatScene : 0);
                 _clientTransport?.Poll();
-                _clientSession?.Tick(Time.deltaTime);
-                if (_clientSession?.State == SessionState.Loading || _clientSession?.State == SessionState.InGame)
+                _clientSession?.Tick(networkDelta);
+                if (_clientSession?.State == SessionState.InGame)
                     _clientGame?.TickSaveEntry();
                 PollGuestGameplayRules(now, _clientGame?.HasActiveTempSave == true);
                 if (PendingInvite != null && Time.unscaledTime > PendingInviteDeadline) { PendingInvite = null; PendingInviteDeadline = 0f; }
@@ -2033,13 +2039,14 @@ namespace InariOnline.Mod
                 SnapshotHz = 20,
                 GameBuildHash = BuildHashFromTag(fp.ShortTag),
                 Rules = handoff?.Rules ?? localRules,
+                BuildStorySync = _hostGame.BuildStorySync,
                 CombatClockMs = CombatClockMs,
                 CombatAttackPower = HostCombatAttackPower,
                 Admission = _admission
             };
             _hostSession = new HostSession(_hostAdapter, _hostGame, options);
             CoopRuntime.Rules = _hostSession.Rules;
-            _hostWasInGameMode = false;
+            _hostRoundScene.Reset();
             _hostBeginLoadPending = false;
             _hostSession.PlayerJoined += pid =>
             {
@@ -2076,7 +2083,6 @@ namespace InariOnline.Mod
                 _lastGatherStateSent.Remove(pid);
                 _bubbleText[pid] = null;
                 _bubbleUntil[pid] = 0f;
-                _hostStorySyncedPeers.Remove(pid);
                 _guestBossFight.Remove(pid);
                 _guestSceneNames.Remove(pid);
                 RemoveGuestRuleState(pid, disconnected: true);
@@ -2092,36 +2098,26 @@ namespace InariOnline.Mod
                 else if (st == SessionState.Lobby || st == SessionState.Closed)
                 {
                     VoiceEngine.EndRound();
-                    ResetGameplayRound(resumeDeath: st == SessionState.Closed && _hostWasInGameMode);
+                    ResetGameplayRound(resumeDeath: st == SessionState.Closed && _hostRoundScene.InRound);
                 }
                 if (st == SessionState.InGame) BeginHostNetworkRound();
                 InariOnlinePlugin.Log.LogInfo($"[Session] 房主会话状态 -> {st}");
-                if (st == SessionState.Loading || st == SessionState.Lobby) _hostStorySyncedPeers.Clear(); // 新一轮/回到房间：允许重新发送一次剧情同步
                 if (st == SessionState.Loading) { Status = "游戏已开始，等待好友进入游戏……"; HostBroadcastSystemChat("房主开始了游戏"); }
                 else if (st == SessionState.InGame) { Status = "游戏进行中：好友角色已进入你的世界（输入同步）"; HostBroadcastSystemChat("全员已进入游戏，合作开始！"); try { InariOnline.Game.Coop.CoopBalanceRuntime.RefreshAllInScene(); } catch (Exception) { } }
-                else if (st == SessionState.Lobby) { Status = "房间开放中：等待房主再次开始游戏，好友仍在房间内"; }
-            };
-            _hostSession.BaselineSent += (pid, id) =>
-            {
-                InariOnlinePlugin.Log.LogInfo($"[Session] 已向 P{pid} 下发基线 #{id}");
-                // 剧情同步只在客人加入房间/开局时发送一次：房主当前场景、重生点、已播放过的剧情记录。
-                // 重发基线（StateSyncRequest，例如客人死亡重开/加载卡顿）不再重发剧情同步，避免覆盖客人本地进度/重生点。
-                if (_hostGame != null && _hostSession != null && _hostSession.State == SessionState.InGame)
+                else if (st == SessionState.Lobby)
                 {
-                    if (!_hostStorySyncedPeers.Add(pid))
-                    {
-                        InariOnlinePlugin.Log.LogInfo($"[StorySync] 本轮已向 P{pid} 发送过剧情同步，重发基线不重复发送");
-                        return;
-                    }
-                    try
-                    {
-                        var story = _hostGame.BuildStorySync();
-                        _hostSession.SendControl(pid, story.Encode());
-                        InariOnlinePlugin.Log.LogInfo($"[StorySync] 已向 P{pid} 发送剧情同步：场景={story.Scene} 重生点=({story.SpawnX:0.0},{story.SpawnY:0.0}) 已过剧情记录={story.PlayedKeys.Length} 条");
-                    }
-                    catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[StorySync] 发送剧情同步失败：" + ex.Message); }
+                    _hostGame.ResetRound();
+                    ResetGatherState();
+                    _hostBeginLoadPending = _hostRoundScene.InRound && _hostSession.JoinedPlayerCount == 0;
+                    Status = _hostSession.LastRoundEndReason == RoundEndReason.HostReturned
+                        ? "房间开放中：等待房主再次开始游戏，好友仍在房间内"
+                        : LoadRecoveryNotice(_hostSession.LastRoundEndReason);
                 }
             };
+            _hostSession.BaselineSent += (pid, id) => InariOnlinePlugin.Log.LogInfo($"[Session] 已向 P{pid} 下发基线 #{id}");
+            _hostSession.BaselineSendFailed += (pid, err) => InariOnlinePlugin.Log.LogWarning($"[Session] P{pid} 基线发送失败：{err}");
+            _hostSession.StorySyncFailed += (pid, err) => InariOnlinePlugin.Log.LogWarning($"[StorySync] P{pid} 同步失败，将重试：{err}");
+            _hostSession.PlayerLoadFailed += (pid, reason) => InariOnlinePlugin.Log.LogWarning($"[Session] P{pid} 加载失败：{reason}");
             _hostSession.GatherRequested += pid => HostHandleGatherRequest(pid);
             _hostSession.GatherResponded += (pid, msg) => HostHandleGatherResponse(pid, msg);
             _hostSession.BossGoRequested += pid => HostHandleBossGo(pid);
@@ -2381,6 +2377,7 @@ namespace InariOnline.Mod
                 }
             };
             _clientSession.BaselineApplied += bytes => InariOnlinePlugin.Log.LogInfo($"[Session] 客人收到基线 {bytes.Length} 字节");
+            _clientSession.BaselineRecoveryFailed += err => InariOnlinePlugin.Log.LogWarning($"[Session] 基线恢复耗尽重试：{err}");
             _clientSession.CutsceneSyncReceived += GuestReceiveCutscene;
             _clientSession.CheckpointConfirmed += GuestReceiveCheckpoint;
             _clientSession.CatchUpStateReceived += st =>
@@ -2419,8 +2416,6 @@ namespace InariOnline.Mod
             _clientSession.CatchUpTeleportReceived += GuestReceiveCatchUp;
             _clientSession.StorySyncReceived += msg =>
             {
-                if (_clientSession?.State != SessionState.Loading && _clientSession?.State != SessionState.InGame) return;
-                _clientGame?.ApplyStorySync(msg);
                 InariOnlinePlugin.Log.LogInfo($"[StorySync] 客人收到剧情同步数据：场景={msg.Scene} 记录={msg.PlayedKeys.Length} 条，开关={(InariOnlinePlugin.Cfg.SyncStoryWithHost.Value ? "开" : "关")}");
             };
             _clientSession.HostMigratingReceived += msg =>
@@ -2431,14 +2426,14 @@ namespace InariOnline.Mod
             };
             _clientSession.ReturnedToLobbyReceived += msg =>
             {
-                InariOnlinePlugin.Log.LogInfo("[Session] 房主结束了本轮游戏，客人保留房间资格");
-                try { _clientGame?.ResetForNextRound(); } catch (Exception) { }
+                InariOnlinePlugin.Log.LogInfo($"[Session] 回合 {msg.RoundId} 返回大厅：{msg.Code} {msg.Reason}");
                 PendingInvite = null; PendingInviteDeadline = 0f;
                 _guestPresenceInGame = null;
                 ResetGatherState();
                 CanGoToBoss = false; SelfInBossFight = false; BossFightActive = false;
-                Status = "房主结束了本轮游戏，房间保持开放，等待房主再次开始游戏";
-                AddLocalSystemChat("房主结束了本轮游戏，房间保持开放，等待房主再次开始");
+                Status = msg.Code == RoundEndReason.HostReturned ? "房主结束了本轮游戏，房间保持开放，等待房主再次开始游戏"
+                    : LoadRecoveryNotice(msg.Code);
+                AddLocalSystemChat(Status);
             };
             _clientSession.ChatBroadcastReceived += msg =>
             {
@@ -2460,6 +2455,7 @@ namespace InariOnline.Mod
             };
             _clientSession.GatherResolvedReceived += msg =>
             {
+                if (msg.Teleported && !IsValidTeleportTarget(msg.SceneName, msg.X, msg.Y)) return;
                 if (PendingInvite != null && PendingInvite.InviteId == msg.InviteId) { PendingInvite = null; PendingInviteDeadline = 0f; }
                 if (msg.Reason == GatherResolveReason.Expired) { SetGatherNotice("召集已过期"); return; }
                 if (msg.Reason == GatherResolveReason.Declined) { SetGatherNotice("有队友拒绝了召集"); return; }
@@ -2474,8 +2470,7 @@ namespace InariOnline.Mod
                     if (msg.Teleported)
                     {
                         string targetScene = msg.SceneName ?? string.Empty;
-                        string localScene = LocalSceneName();
-                        if (!string.IsNullOrEmpty(targetScene) && !SameSceneName(localScene, targetScene))
+                        if (!IsGameSceneReadyNow(targetScene))
                         {
                             // 跨场景：先切换到目标场景，等场景加载完成后再传送到目标坐标
                             bool goBoss = msg.Reason == GatherResolveReason.GoToBoss;
@@ -2595,7 +2590,7 @@ namespace InariOnline.Mod
             CombatSyncRuntime.GetHostCombatPose = null;
             ShurikenFxRuntime.OnLocalFx = null;
             ClearCombatRound();
-            if (_hostSession != null) DetachGameplayRules(resumeDeath: _hostWasInGameMode);
+            if (_hostSession != null) DetachGameplayRules(resumeDeath: _hostRoundScene.InRound);
             try { _hostSession?.Dispose(); } catch { }
             _hostSession = null;
             _hostAdapter?.Dispose();
@@ -2603,7 +2598,7 @@ namespace InariOnline.Mod
             _hostGame = null;
             _localRuleSettings = null;
             _hostBeginLoadPending = false;
-            _hostWasInGameMode = false;
+            _hostRoundScene.Reset();
             if (_hostTransport != null) { try { _hostTransport.Dispose(); } catch { } _hostTransport = null; }
             if (_hostPump != null) { try { _hostPump.Dispose(); } catch { } _hostPump = null; }
             if (_snsListener != null) { try { _snsListener.Dispose(); } catch { } _snsListener = null; }
@@ -2652,7 +2647,6 @@ namespace InariOnline.Mod
             _joinAttemptId = 0;
             _joinApprovalRetryAt = 0f;
             _joinApprovalWaiting = false;
-            _hostStorySyncedPeers.Clear();
             _clientConnectAttempts = 0;
             _clientRetryAt = 0f;
             _clientRetryScheduled = false;
