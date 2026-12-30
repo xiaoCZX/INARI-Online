@@ -287,12 +287,14 @@ namespace InariOnline.Tests
             var cutscenes = new List<CutsceneSyncMsg>();
             var presence = new List<bool>();
             var avatarPresence = new List<bool>();
+            var avatars = new List<AvatarStateMsg>();
             int checkpoints = 0;
             h.Host.DeathStateReceived += (_, msg) => lives.Add(msg);
             h.Host.CatchUpArrivalReceived += (_, msg) => arrivals.Add(msg);
             h.Host.RespawnPointActivatedReceived += (_, _) => checkpoints++;
             h.Host.SavePresenceReceived += (_, present) => presence.Add(present);
             h.Host.PlayerPresenceReceived += (_, visible) => avatarPresence.Add(visible);
+            h.Host.AvatarStateReceived += (_, avatar) => avatars.Add(avatar);
             guest.Session.TeamRespawnReceivedWithGeneration += wipes.Add;
             guest.Session.CutsceneSyncReceived += cutscenes.Add;
             h.StartGame();
@@ -301,10 +303,13 @@ namespace InariOnline.Tests
 
             void SendRuleMessages(uint round)
             {
-                guest.Session.SendControl(new DeathStateMsg { RoundId = round, DeathId = 17, State = TeamPlayerObservation.WaitingRespawn }.Encode());
+                var death = new DeathStateMsg { RoundId = round, DeathId = 17, State = TeamPlayerObservation.WaitingRespawn }.Encode();
+                Assert.Equal(0x7B, death[0]);
+                guest.Session.SendControl(death);
                 guest.Session.SendControl(new RespawnActivatedMsg { RoundId = round, SceneName = "A", CheckpointId = "100:200", X = 1, Y = 2 }.Encode());
                 guest.Session.SendControl(new CatchUpArrivalMsg { RoundId = round, ReservationId = 9, Landed = true, AvatarSequence = 20 }.Encode());
                 guest.Session.SendControl(new PlayerPresenceMsg { RoundId = round, InSave = true, InGame = false }.Encode());
+                guest.Session.SendAvatarState(new AvatarStateMsg { RoundId = round, SceneHash = 1, Seq = 20 }.Encode());
                 h.Host.SendControl(1, new TeamRespawnMsg { RoundId = round, Generation = 1, DeathId = 17 }.Encode());
                 h.Host.SendControl(1, new CutsceneSyncMsg { RoundId = round, SyncId = 12, Key = "A|id:intro" }.Encode());
                 h.Network.DeliverAll();
@@ -321,6 +326,7 @@ namespace InariOnline.Tests
             Assert.Empty(arrivals);
             Assert.Empty(cutscenes);
             Assert.Empty(presence);
+            Assert.Empty(avatars);
             Assert.Equal(0, checkpoints);
             SendRuleMessages(nextRound);
             Assert.Equal(17u, Assert.Single(lives).DeathId);
@@ -331,6 +337,7 @@ namespace InariOnline.Tests
             Assert.Equal(12u, cutscene.SyncId);
             Assert.True(Assert.Single(presence));
             Assert.False(Assert.Single(avatarPresence));
+            Assert.Equal(nextRound, Assert.Single(avatars).RoundId);
             Assert.Equal(1, checkpoints);
         }
 

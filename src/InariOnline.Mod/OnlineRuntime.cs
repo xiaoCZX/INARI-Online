@@ -1472,16 +1472,8 @@ namespace InariOnline.Mod
             if (Role != LobbyRole.Guest || _clientGame?.HasActiveTempSave == true)
                 RespawnRuleRuntime.Tick(Time.unscaledTime); // 死亡惩罚倒计时
             try { VoiceEngine.Tick(); } catch (Exception) { } // M8 语音采集/转发/解码播放
-            if (Role == LobbyRole.Guest && CoopRuntime.InSession)
-            {
-                try
-                {
-                    var gm = Singleton<GameManager>.Instance;
-                    if (gm != null && gm.PlayerStateMachine != null && gm.PlayMode == PlayMode.GameMode)
-                        InariOnline.Game.Coop.CombatSyncRuntime.ObserveGuestAttack(gm.PlayerStateMachine);
-                }
-                catch (Exception) { }
-            }
+            uint combatScene = CombatSyncRuntime.GetLocalScene();
+            ShurikenFxRuntime.Tick(combatScene);
 
             float now = Time.unscaledTime;
             if (now >= _nextRelayPoll)
@@ -1506,6 +1498,7 @@ namespace InariOnline.Mod
 
             if (Role == LobbyRole.Host)
             {
+                _hostSession?.SetCombatScene(combatScene);
                 _hostAdapter?.Poll();
                 _hostSession?.Tick(Time.deltaTime);
                 if (Time.unscaledTime >= _nextLobbyMetaMaintain)
@@ -1628,6 +1621,7 @@ namespace InariOnline.Mod
                     TryScheduleClientRetry("timeout");
                 }
                 _clientPump?.Poll();
+                _clientSession?.SetCombatScene(_clientGame?.HasActiveTempSave == true && IsLocalInGameMode() ? combatScene : 0);
                 _clientTransport?.Poll();
                 _clientSession?.Tick(Time.deltaTime);
                 if (_clientSession?.State == SessionState.Loading || _clientSession?.State == SessionState.InGame)
@@ -1690,6 +1684,7 @@ namespace InariOnline.Mod
                 Status = "Steam 已就绪";
                 InariOnlinePlugin.Log.LogInfo($"[Online] Steam 已附着：appId={SteamGateway.AppId} overlay={SteamGateway.IsOverlayEnabled} relay={relayText}");
                 Attached = true;
+                Localization.ApplyLanguage();
                 ParseLaunchArgsOnce();
             }
             catch (Exception ex)
@@ -2105,6 +2100,8 @@ namespace InariOnline.Mod
                 SnapshotHz = 20,
                 GameBuildHash = BuildHashFromTag(fp.ShortTag),
                 Rules = BuildRules(),
+                CombatClockMs = CombatClockMs,
+                CombatAttackPower = HostCombatAttackPower,
                 RequiredPasswordProof = Lobby.PasswordProof ?? Array.Empty<byte>()
             };
             _hostSession = new HostSession(_hostAdapter, _hostGame, options);
@@ -2113,6 +2110,7 @@ namespace InariOnline.Mod
             _hostBeginLoadPending = false;
             _hostSession.PlayerJoined += pid =>
             {
+                if (_hostSession.TryGetPeer(pid, out var peer)) CoopRuntime.Players.BindConnection(new PlayerId(pid), peer.CombatConnection);
                 if (VoiceAllowed)
                 {
                     VoiceEngine.BindHostPeer(pid, HostVoiceSteamId(pid));
@@ -2127,6 +2125,8 @@ namespace InariOnline.Mod
             };
             _hostSession.PlayerLeft += (pid, reason) =>
             {
+                if (_hostSession.TryGetPeer(pid, out var peer)) CoopRuntime.Marks.InvalidateOwner(new MarkOwner(new PlayerId(pid), peer.CombatConnection));
+                CoopRuntime.Players.UnbindConnection(new PlayerId(pid));
                 if (VoiceEngine.RemovePeer(pid)) PublishVoiceRoster();
                 _hostStorySyncedPeers.Remove(pid);
                 _guestBossFight.Remove(pid);
@@ -2138,6 +2138,7 @@ namespace InariOnline.Mod
             };
             _hostSession.StateChanged += st =>
             {
+                if (st != SessionState.InGame) ClearCombatRound();
                 if (st == SessionState.Loading) StartVoiceRound();
                 else if (st == SessionState.Lobby || st == SessionState.Closed)
                 {
@@ -2187,39 +2188,24 @@ namespace InariOnline.Mod
             _hostSession.DeathStateReceived += HostReceiveLife;
             _hostSession.CatchUpArrivalReceived += HostReceiveCatchUpArrival;
             _hostSession.CatchUpRequested += HostHandleCatchUpRequest;
-            _hostSession.CombatAttackReceived += (pid, msg) => InariOnline.Game.Coop.CombatSyncRuntime.ApplyGuestAttack(pid, msg);
+            _hostSession.CombatAttackReceived += CombatSyncRuntime.ApplyGuestAttack;
             _hostSession.VoicePacketReceived += (pid, data) => VoiceEngine.OnHostVoiceFromGuest(pid, data);
-            _hostSession.ShurikenFxReceived += (pid, msg) =>
+            _hostSession.ShurikenFxReceived += (pid, msg) => ShurikenFxRuntime.ApplyRemoteFx(msg);
+            ShurikenFxRuntime.OnLocalFx = (scene, msg) =>
             {
-                try { InariOnline.Game.Coop.ShurikenFxRuntime.ApplyRemoteFx(msg); } catch (Exception) { }
-                try
-                {
-                    var bytes = msg.Encode();
-                    _hostSession.GetJoinedPlayerIds(_joinedScratch);
-                    for (int i = 0; i < _joinedScratch.Count; i++)
-                        if (_joinedScratch[i] != pid) _hostSession.SendControl(_joinedScratch[i], bytes);
-                }
-                catch (Exception) { }
-            };
-            InariOnline.Game.Coop.ShurikenFxRuntime.OnLocalFx = msg =>
-            {
-                try
-                {
-                    msg.Owner = 0;
-                    var bytes = msg.Encode();
-                    _hostSession.GetJoinedPlayerIds(_joinedScratch);
-                    for (int i = 0; i < _joinedScratch.Count; i++) _hostSession.SendControl(_joinedScratch[i], bytes);
-                }
-                catch (Exception) { }
+                _hostSession?.SetCombatScene(scene);
+                _hostSession?.SendShurikenFx(scene, msg);
             };
             VoiceEngine.SetHooks(null, (skip, data, len) =>
             {
                 try { _hostSession?.BroadcastVoiceExcept(skip, data, 0, len); } catch (Exception) { }
             });
-            InariOnline.Game.Coop.CombatSyncRuntime.OnHostSendHurt = (pid, hurt) =>
+            CombatSyncRuntime.GetHostCombatPose = (pid, scene) =>
+                _hostSession != null && _hostSession.TryGetCombatPose(pid, scene, out var pose) ? pose : null;
+            CombatSyncRuntime.OnHostSendHurt = (pid, scene, hurt) =>
             {
-                try { _hostSession?.SendControl(pid, hurt.Encode()); }
-                catch (Exception ex) { InariOnlinePlugin.Log.LogWarning($"[Combat] 下发客人 P{pid} 受击失败：{ex.Message}"); }
+                _hostSession?.SetCombatScene(scene);
+                return _hostSession?.SendPlayerHurt(pid, scene, hurt) == true;
             };
             _hostSession.AvatarStateReceived += (pid, msg) =>
             {
@@ -2443,6 +2429,7 @@ namespace InariOnline.Mod
                 GameBuildHash = BuildHashFromTag(fp.ShortTag),
                 ClientNonce = NewNonce(),
                 InputRedundancy = 4,
+                CombatClockMs = CombatClockMs,
                 PasswordProof = Lobby.PasswordProof ?? Array.Empty<byte>()
             });
             _clientSession.Joined += () =>
@@ -2460,6 +2447,7 @@ namespace InariOnline.Mod
             };
             _clientSession.StateChanged += st =>
             {
+                if (st != SessionState.InGame) ClearCombatRound();
                 if (st == SessionState.Lobby || st == SessionState.Closed) VoiceEngine.EndRound();
                 if (st == SessionState.Lobby || st == SessionState.Loading) ResetGameplayRound();
                 if (st == SessionState.InGame)
@@ -2481,30 +2469,21 @@ namespace InariOnline.Mod
             {
                 if (_guestPresenceInGame == true && _clientGame?.HasActiveTempSave == true) ApplyCatchUpUiState(st);
             };
-            InariOnline.Game.Coop.CombatSyncRuntime.OnGuestAttack = msg =>
+            CombatSyncRuntime.OnGuestAttack = (scene, msg) =>
             {
-                try { _clientSession?.SendControl(msg.Encode()); } catch (Exception) { }
-            };
-            _clientSession.PlayerHurtReceived += msg =>
-            {
-                if (_clientGame?.HasActiveTempSave == true) InariOnline.Game.Coop.CombatSyncRuntime.ApplyGuestHurt(msg);
+                _clientSession?.SetCombatScene(scene);
+                return _clientSession?.SendCombatAttack(scene, msg) == true;
             };
             _clientSession.TeamRespawnReceivedWithGeneration += RespawnRuleRuntime.OnTeamWipeRespawn;
-            _clientSession.ShurikenFxReceived += msg =>
+            _clientSession.PlayerHurtReceived += msg =>
             {
-                if (msg == null || _clientSession == null) return;
-                if (msg.Owner == _clientSession.LocalPlayerId) return;
-                try { InariOnline.Game.Coop.ShurikenFxRuntime.ApplyRemoteFx(msg); } catch (Exception) { }
+                if (_clientGame?.HasActiveTempSave == true) CombatSyncRuntime.ApplyGuestHurt(msg);
             };
-            InariOnline.Game.Coop.ShurikenFxRuntime.OnLocalFx = msg =>
+            _clientSession.ShurikenFxReceived += ShurikenFxRuntime.ApplyRemoteFx;
+            ShurikenFxRuntime.OnLocalFx = (scene, msg) =>
             {
-                try
-                {
-                    if (_clientSession == null) return;
-                    msg.Owner = _clientSession.LocalPlayerId;
-                    _clientSession.SendControl(msg.Encode());
-                }
-                catch (Exception) { }
+                _clientSession?.SetCombatScene(scene);
+                _clientSession?.SendShurikenFx(scene, msg);
             };
             _clientSession.VoiceReceived += data => VoiceEngine.OnClientVoice(data);
             _clientSession.VoiceRosterReceived += VoiceEngine.ApplyRoster;
@@ -2512,7 +2491,6 @@ namespace InariOnline.Mod
             {
                 try { _clientSession?.SendVoice(data); } catch (Exception) { }
             }, null);
-            InariOnline.Game.Coop.CombatSyncRuntime.ResetGuestSeq();
             _clientSession.RulesUpdated += rules =>
             {
                 if (rules == null) return;
@@ -2679,12 +2657,30 @@ namespace InariOnline.Mod
 
         // ------------------------------------------------------------------ 清理
 
+        private static uint CombatClockMs() => unchecked((uint)Environment.TickCount);
+
+        private static float HostCombatAttackPower()
+        {
+            var gm = Singleton<GameManager>.Instance;
+            if (gm == null || gm.PlayerStateMachine == null || gm.PlayerStateMachine.Entity == null) return 10f;
+            return gm.PlayerStateMachine.Entity.StatComponent.GetFinalStat(StatType.AttackDamage);
+        }
+
+        private static void ClearCombatRound()
+        {
+            CombatSyncRuntime.Reset();
+            ShurikenFxRuntime.Clear();
+            CoopRuntime.Marks.Clear();
+        }
+
         private static void DisposeHostTunnel()
         {
             ResetGatherState();
             VoiceEngine.Reset();
-            InariOnline.Game.Coop.CombatSyncRuntime.OnHostSendHurt = null;
-            InariOnline.Game.Coop.ShurikenFxRuntime.OnLocalFx = null;
+            CombatSyncRuntime.OnHostSendHurt = null;
+            CombatSyncRuntime.GetHostCombatPose = null;
+            ShurikenFxRuntime.OnLocalFx = null;
+            ClearCombatRound();
             if (_hostSession != null) DetachGameplayRules(resumeDeath: _hostWasInGameMode);
             try { _hostSession?.Dispose(); } catch { }
             _hostSession = null;
@@ -2703,8 +2699,9 @@ namespace InariOnline.Mod
         {
             ResetGatherState();
             VoiceEngine.Reset();
-            InariOnline.Game.Coop.CombatSyncRuntime.OnGuestAttack = null;
-            InariOnline.Game.Coop.ShurikenFxRuntime.OnLocalFx = null;
+            CombatSyncRuntime.OnGuestAttack = null;
+            ShurikenFxRuntime.OnLocalFx = null;
+            ClearCombatRound();
             if (_clientSession != null) DetachGameplayRules(resumeDeath: preserveGame);
             try { _clientSession?.Dispose(); } catch { }
             _clientSession = null;

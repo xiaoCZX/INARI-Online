@@ -213,19 +213,23 @@ namespace InariOnline.Core.Protocol
     /// 客人→房主：客人本地主角的攻击命中框快照。
     /// Shape: 0=按状态估算范围（投掷等兜底），1=BoxOverlap（P1..P5=offsetX,offsetY,sizeX,sizeY,angle），
     /// 2=CircleOverlap（P1..P3=offsetX,offsetY,radius），3=Raycast（P1..P5=offsetX,offsetY,dirX,dirY,distance），
-    /// 4=BoxCast（P1..P8=offsetX,offsetY,sizeX,sizeY,angle,dirX,dirY,distance）。
+    /// 4=BoxCast（P1..P8=offsetX,offsetY,sizeX,sizeY,angle,dirX,dirY,distance），5=苦无传送（P1..P4=落点和苦无命中点）。
     /// Facing 为 1/0 表示右/左，房主端按 facing 镜像 offset.x 与 dir.x（与游戏 HitInstance 判定一致）。
     /// </summary>
     public sealed class CombatAttackMsg
     {
+        public const byte KunaiTeleportShape = 5;
+        public CombatStamp Stamp;
+        public uint Frame, HostVisit;
         public byte Shape;
         public float X, Y, Damage;
         public byte Facing, AttackType;
         public float P1, P2, P3, P4, P5, P6, P7, P8;
         public byte[] Encode()
         {
-            var w = new PacketWriter(64);
+            var w = new PacketWriter(80);
             w.WriteByte((byte)MsgId.CombatAttack);
+            Stamp.Write(w); w.WriteUInt(Frame); w.WriteUInt(HostVisit);
             w.WriteByte(Shape); w.WriteFloat(X); w.WriteFloat(Y); w.WriteFloat(Damage);
             w.WriteByte(Facing); w.WriteByte(AttackType);
             w.WriteFloat(P1); w.WriteFloat(P2); w.WriteFloat(P3); w.WriteFloat(P4);
@@ -235,14 +239,15 @@ namespace InariOnline.Core.Protocol
         public static bool TryDecode(PacketReader r, out CombatAttackMsg m)
         {
             m = null;
-            if (!r.TryReadByte(out var shape) || !r.TryReadFloat(out var x) || !r.TryReadFloat(out var y) ||
+            if (!CombatStamp.TryRead(ref r, out var stamp) || !r.TryReadUInt(out var frame) || !r.TryReadUInt(out var hostVisit) ||
+                !r.TryReadByte(out var shape) || !r.TryReadFloat(out var x) || !r.TryReadFloat(out var y) ||
                 !r.TryReadFloat(out var dmg) || !r.TryReadByte(out var facing) || !r.TryReadByte(out var at) ||
                 !r.TryReadFloat(out var p1) || !r.TryReadFloat(out var p2) || !r.TryReadFloat(out var p3) || !r.TryReadFloat(out var p4) ||
                 !r.TryReadFloat(out var p5) || !r.TryReadFloat(out var p6) || !r.TryReadFloat(out var p7) || !r.TryReadFloat(out var p8) ||
                 !r.IsAtEnd) return false;
             m = new CombatAttackMsg
             {
-                Shape = shape, X = x, Y = y, Damage = dmg, Facing = facing, AttackType = at,
+                Stamp = stamp, Frame = frame, HostVisit = hostVisit, Shape = shape, X = x, Y = y, Damage = dmg, Facing = facing, AttackType = at,
                 P1 = p1, P2 = p2, P3 = p3, P4 = p4, P5 = p5, P6 = p6, P7 = p7, P8 = p8
             };
             return true;
@@ -252,12 +257,16 @@ namespace InariOnline.Core.Protocol
     /// <summary>房主→单个客人：房主权威世界中的怪物/BOSS 攻击命中该客人，客人本地对主角施加受击/扣血/击退/死亡。</summary>
     public sealed class PlayerHurtMsg
     {
+        public CombatStamp Stamp;
+        public uint HostVisit;
+        public byte Target;
         public float Damage, KnockbackPower, KnockbackDuration, DirectionX, SourceX, SourceY;
         public byte AttackType;
         public byte[] Encode()
         {
-            var w = new PacketWriter(32);
+            var w = new PacketWriter(56);
             w.WriteByte((byte)MsgId.PlayerHurt);
+            Stamp.Write(w); w.WriteUInt(HostVisit); w.WriteByte(Target);
             w.WriteFloat(Damage); w.WriteFloat(KnockbackPower); w.WriteFloat(KnockbackDuration);
             w.WriteFloat(DirectionX); w.WriteFloat(SourceX); w.WriteFloat(SourceY); w.WriteByte(AttackType);
             return w.ToArray();
@@ -265,10 +274,11 @@ namespace InariOnline.Core.Protocol
         public static bool TryDecode(PacketReader r, out PlayerHurtMsg m)
         {
             m = null;
-            if (!r.TryReadFloat(out var dmg) || !r.TryReadFloat(out var kp) || !r.TryReadFloat(out var kd) ||
+            if (!CombatStamp.TryRead(ref r, out var stamp) || !r.TryReadUInt(out var hostVisit) || !r.TryReadByte(out var target) ||
+                !r.TryReadFloat(out var dmg) || !r.TryReadFloat(out var kp) || !r.TryReadFloat(out var kd) ||
                 !r.TryReadFloat(out var dir) || !r.TryReadFloat(out var sx) || !r.TryReadFloat(out var sy) ||
                 !r.TryReadByte(out var at) || !r.IsAtEnd) return false;
-            m = new PlayerHurtMsg { Damage = dmg, KnockbackPower = kp, KnockbackDuration = kd, DirectionX = dir, SourceX = sx, SourceY = sy, AttackType = at };
+            m = new PlayerHurtMsg { Stamp = stamp, HostVisit = hostVisit, Target = target, Damage = dmg, KnockbackPower = kp, KnockbackDuration = kd, DirectionX = dir, SourceX = sx, SourceY = sy, AttackType = at };
             return true;
         }
     }
@@ -299,22 +309,25 @@ namespace InariOnline.Core.Protocol
     /// </summary>
     public sealed class ShurikenFxMsg
     {
+        public CombatStamp Stamp;
         public byte Owner, Kind;
         public float X, Y, Angle, Speed, Range, EndX, EndY;
         public byte[] Encode()
         {
-            var w = new PacketWriter(48);
+            var w = new PacketWriter(56);
             w.WriteByte((byte)MsgId.ShurikenFx); w.WriteByte(Owner); w.WriteByte(Kind);
+            Stamp.Write(w);
             w.WriteFloat(X); w.WriteFloat(Y); w.WriteFloat(Angle); w.WriteFloat(Speed); w.WriteFloat(Range); w.WriteFloat(EndX); w.WriteFloat(EndY);
             return w.ToArray();
         }
         public static bool TryDecode(PacketReader r, out ShurikenFxMsg m)
         {
             m = null;
-            if (!r.TryReadByte(out var owner) || !r.TryReadByte(out var kind) || !r.TryReadFloat(out var x) || !r.TryReadFloat(out var y) ||
+            if (!r.TryReadByte(out var owner) || !r.TryReadByte(out var kind) || !CombatStamp.TryRead(ref r, out var stamp) ||
+                !r.TryReadFloat(out var x) || !r.TryReadFloat(out var y) ||
                 !r.TryReadFloat(out var angle) || !r.TryReadFloat(out var speed) || !r.TryReadFloat(out var range) ||
                 !r.TryReadFloat(out var ex) || !r.TryReadFloat(out var ey) || !r.IsAtEnd) return false;
-            m = new ShurikenFxMsg { Owner = owner, Kind = kind, X = x, Y = y, Angle = angle, Speed = speed, Range = range, EndX = ex, EndY = ey };
+            m = new ShurikenFxMsg { Stamp = stamp, Owner = owner, Kind = kind, X = x, Y = y, Angle = angle, Speed = speed, Range = range, EndX = ex, EndY = ey };
             return true;
         }
     }

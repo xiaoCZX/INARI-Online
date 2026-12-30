@@ -61,16 +61,17 @@ namespace InariOnline.Tests
 
             int avatars = 0; AvatarStateMsg lastAvatar = null;
             h.Host.AvatarStateReceived += (pid, msg) => { avatars++; lastAvatar = msg; };
-            c.Session.SendAvatarState(new AvatarStateMsg { PlayerId = 1, Seq = 1, Flags = 1, SceneHash = 1, PosX = float.NaN, PosY = 0f }.Encode());
+            uint round = c.Session.RoundId;
+            c.Session.SendAvatarState(new AvatarStateMsg { PlayerId = 1, Seq = 1, Flags = 1, SceneHash = 1, PosX = float.NaN, PosY = 0f, RoundId = round }.Encode());
             h.Network.DeliverAll();
             Assert.Equal(0, avatars);
             Assert.True(h.Host.InvalidPackets >= 1);
 
             // 合法坐标但超大：被钳制到 ±100000
-            c.Session.SendAvatarState(new AvatarStateMsg { PlayerId = 1, Seq = 2, Flags = 1, SceneHash = 1, PosX = 1e9f, PosY = -1e9f, VelX = float.PositiveInfinity }.Encode());
+            c.Session.SendAvatarState(new AvatarStateMsg { PlayerId = 1, Seq = 2, Flags = 1, SceneHash = 1, PosX = 1e9f, PosY = -1e9f, VelX = float.PositiveInfinity, RoundId = round }.Encode());
             h.Network.DeliverAll();
             Assert.Equal(0, avatars); // VelX 非有限 → 拒绝
-            c.Session.SendAvatarState(new AvatarStateMsg { PlayerId = 1, Seq = 3, Flags = 1, SceneHash = 1, PosX = 1e9f, PosY = -1e9f, VelX = 1e9f, VelY = 0f }.Encode());
+            c.Session.SendAvatarState(new AvatarStateMsg { PlayerId = 1, Seq = 3, Flags = 1, SceneHash = 1, PosX = 1e9f, PosY = -1e9f, VelX = 1e9f, VelY = 0f, RoundId = round }.Encode());
             h.Network.DeliverAll();
             Assert.Equal(1, avatars);
             Assert.NotNull(lastAvatar);
@@ -80,14 +81,17 @@ namespace InariOnline.Tests
 
             CombatAttackMsg got = null;
             h.Host.CombatAttackReceived += (pid, msg) => got = msg;
-            c.Session.SendControl(new CombatAttackMsg { X = float.NaN, Y = 0f, Damage = 5f, P1 = 1f }.Encode());
+            h.Host.SetCombatScene(42);
+            CombatSyncTests.ReportPose(h, c, 42, x: 0f, y: 0f);
+            c.Session.SendControl(new CombatAttackMsg { X = float.NaN, Y = 0f, Damage = 5f, AttackType = 2 }.Encode());
             h.Network.DeliverAll();
             Assert.Null(got);
-            c.Session.SendControl(new CombatAttackMsg { Shape = 1, X = 1e9f, Y = 0f, Damage = 99999999f, P1 = 0f, P2 = 0f, P3 = 2f, P4 = 2f }.Encode());
+            Assert.False(c.Session.SendCombatAttack(42, new CombatAttackMsg { X = 1e9f, Damage = 99999999f, AttackType = 2 }));
+            Assert.True(c.Session.SendCombatAttack(42, new CombatAttackMsg { Shape = 1, Damage = 99999999f, AttackType = 2, P3 = 2f, P4 = 2f }));
             h.Network.DeliverAll();
             Assert.NotNull(got);
-            Assert.Equal(100000f, got.X);
-            Assert.Equal(1000000f, got.Damage);
+            Assert.Equal(0f, got.X);
+            Assert.Equal(30f, got.Damage);
         }
 
         [Fact]
@@ -103,23 +107,24 @@ namespace InariOnline.Tests
             AddMsg("JoinRequest", new JoinRequestMsg { ModVersion = "0.1.0", GameBuildHash = 7, ClientNonce = 9, PreferredSlot = 1, PasswordProof = new byte[8] }.Encode(), r => (JoinRequestMsg.TryDecode(r, out var m), m));
             AddMsg("JoinAccepted", new JoinAcceptedMsg { PlayerId = 1, Slot = 1, HostTick = 3, RejoinToken = new byte[16], Rules = new SessionRules() }.Encode(), r => (JoinAcceptedMsg.TryDecode(r, out var m), m));
             AddMsg("BeginLoad", new BeginLoadMsg { SceneId = "SceneX", Mode = 1 }.Encode(), r => (BeginLoadMsg.TryDecode(r, out var m), m));
-            AddMsg("StartSession", new StartSessionMsg { StartHostTick = 1, Rules = new SessionRules() }.Encode(), r => (StartSessionMsg.TryDecode(r, out var m), m));
+            AddMsg("StartSession", new StartSessionMsg { StartHostTick = 1, RoundId = 2, CombatRound = 3, CombatConnection = 4, Rules = new SessionRules() }.Encode(), r => (StartSessionMsg.TryDecode(r, out var m), m));
             AddMsg("Snapshot", new Snapshot { Tick = 1, Seq = 2, SceneHash = 3, Players = new[] { new PlayerSnapshot { PlayerId = 0, PosX = 1, PosY = 2 } }, Entities = new[] { new EntitySnapshot { EntityId = 5, Archetype = 10, PosX = 3, PosY = 4, Extra = new byte[] { 1, 2, 3 } } } }.Encode(), r => (Snapshot.TryDecode(r, out var m), m));
             AddMsg("EntitySpawn", new EntitySpawnMsg { EntityId = 1, Archetype = 10, PrefabKey = "enemy", InitialState = new byte[] { 1 } }.Encode(), r => (EntitySpawnMsg.TryDecode(r, out var m), m));
             AddMsg("EntityDespawn", new EntityDespawnMsg { EntityId = 1, Reason = 1 }.Encode(), r => (EntityDespawnMsg.TryDecode(r, out var m), m));
             AddMsg("GameEvent", new GameEventMsg { EventId = 1, Type = 2, EntityId = 3, SourcePlayerId = 1, Tick = 4, Payload = new byte[] { 5 } }.Encode(), r => (GameEventMsg.TryDecode(r, out var m), m));
             AddMsg("GatherInvite", new GatherInviteMsg { InviteId = 1, Summoner = 0, RemainingMs = 15000 }.Encode(), r => (GatherInviteMsg.TryDecode(r, out var m), m));
             AddMsg("GatherResolved", new GatherResolvedMsg { InviteId = 1, Responder = 1, Accepted = true, Teleported = true, X = 1, Y = 2, Reason = 0, SceneName = "S" }.Encode(), r => (GatherResolvedMsg.TryDecode(r, out var m), m));
-            AddMsg("RespawnActivated", new RespawnActivatedMsg { PlayerId = 1, Index = 2, X = 5, Y = 6, SceneName = "S" }.Encode(), r => (RespawnActivatedMsg.TryDecode(r, out var m), m));
-            AddMsg("CatchUpState", new CatchUpStateMsg { SelfIndex = 1, ActiveIndex = 3, Gap = 2, RemainingUses = 3, ForceRemainingMs = 1000, Flags = 1 }.Encode(), r => (CatchUpStateMsg.TryDecode(r, out var m), m));
-            AddMsg("CatchUpTeleport", new CatchUpTeleportMsg { X = 1, Y = 2, Forced = 0, SceneName = "S" }.Encode(), r => (CatchUpTeleportMsg.TryDecode(r, out var m), m));
+            AddMsg("RespawnActivated", new RespawnActivatedMsg { PlayerId = 1, Index = 2, X = 5, Y = 6, SceneName = "S", RoundId = 1, PoseSequence = 9, CheckpointId = "500:600" }.Encode(), r => (RespawnActivatedMsg.TryDecode(r, out var m), m));
+            AddMsg("CatchUpState", new CatchUpStateMsg { SelfIndex = 1, ActiveIndex = 3, Gap = 2, RemainingUses = 3, ForceRemainingMs = 1000, Flags = 1, RoundId = 1 }.Encode(), r => (CatchUpStateMsg.TryDecode(r, out var m), m));
+            AddMsg("CatchUpTeleport", new CatchUpTeleportMsg { X = 1, Y = 2, Forced = 0, SceneName = "S", RoundId = 1, ReservationId = 3, CheckpointId = "100:200" }.Encode(), r => (CatchUpTeleportMsg.TryDecode(r, out var m), m));
             AddMsg("CatchUpArrival", new CatchUpArrivalMsg { RoundId = 1, ReservationId = 3, Landed = true, AvatarSequence = 9 }.Encode(), r => (CatchUpArrivalMsg.TryDecode(r, out var m), m));
             AddMsg("DeathState", new DeathStateMsg { RoundId = 1, DeathId = 3, State = TeamPlayerObservation.WaitingRespawn }.Encode(), r => (DeathStateMsg.TryDecode(r, out var m), m));
             AddMsg("TeamRespawn", new TeamRespawnMsg { RoundId = 1, Generation = 1, DeathId = 3 }.Encode(), r => (TeamRespawnMsg.TryDecode(r, out var m), m));
             AddMsg("RulesUpdate", new RulesUpdateMsg { Rules = new SessionRules() }.Encode(), r => (RulesUpdateMsg.TryDecode(r, out var m), m));
             AddMsg("CombatAttack", new CombatAttackMsg { Shape = 1, X = 1, Y = 2, Damage = 3, Facing = 1, AttackType = 2, P1 = 0.1f, P3 = 2f }.Encode(), r => (CombatAttackMsg.TryDecode(r, out var m), m));
             AddMsg("PlayerHurt", new PlayerHurtMsg { Damage = 5, KnockbackPower = 2, KnockbackDuration = 0.2f, DirectionX = -1, SourceX = 9, SourceY = 8, AttackType = 11 }.Encode(), r => (PlayerHurtMsg.TryDecode(r, out var m), m));
-            AddMsg("AvatarState", new AvatarStateMsg { PlayerId = 1, Seq = 2, Flags = 1, SceneHash = 3, SceneName = "S", PosX = 1, PosY = 2, Hp = 5, Stamina = 6 }.Encode(), r => (AvatarStateMsg.TryDecode(r, out var m), m));
+            AddMsg("CombatScene", new CombatSceneMsg { Round = 1, Connection = 2, SceneHash = 3, Visit = 4 }.Encode(), r => (CombatSceneMsg.TryDecode(r, out var m), m));
+            AddMsg("AvatarState", new AvatarStateMsg { PlayerId = 1, Seq = 2, Flags = 1, SceneHash = 3, SceneName = "S", PosX = 1, PosY = 2, Hp = 5, Stamina = 6, RoundId = 1, CombatRound = 2, CombatConnection = 3, CombatVisit = 4, CombatTimeMs = 5 }.Encode(), r => (AvatarStateMsg.TryDecode(r, out var m), m));
             AddMsg("ChatBroadcast", new ChatBroadcastMsg { Sender = 1, Text = "hello" }.Encode(), r => (ChatBroadcastMsg.TryDecode(r, out var m), m));
             AddMsg("ChatSend", new ChatSendMsg { Text = "hello" }.Encode(), r => (ChatSendMsg.TryDecode(r, out var m), m));
             AddRaw("VoicePacket", new VoicePacket { Kind = 1, Flags = 1, Sender = 1, StreamId = 1, FrameId = 5, Seq = 1, FragIndex = 0, FragCount = 2, Payload = new byte[16] }.Encode(), d => VoicePacket.TryDecode(d, 0, d.Length, out _));

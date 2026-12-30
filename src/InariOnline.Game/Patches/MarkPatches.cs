@@ -4,152 +4,203 @@ using System.Reflection;
 using DHUtil.DamageReaction;
 using HarmonyLib;
 using InariOnline.Core.Rules;
+using InariOnline.Game.Coop;
 using UnityEngine;
 
 namespace InariOnline.Game.Patches
 {
     internal static class MarkHookLogic
     {
-        private static float _lastDenyLogTime = -10f;
-        private static float _lastWarnLogTime = -10f;
-        private static string _lastDenyKey = string.Empty;
+        private static float _lastWarnAt = -10f;
+        internal static readonly Dictionary<WeakPointComponent, ExplosionState> Explosions = new Dictionary<WeakPointComponent, ExplosionState>();
 
-        public static int? CaptureWeakPoint<T>(ShurikenComponent<T> shuriken) where T : WeaktableCharacterInGameEntity
+        internal sealed class ExplosionState
         {
-            if (!CoopRuntime.AuthoritativeMarkRules || shuriken == null) return null;
-            try
-            {
-                var target = shuriken.Owner;
-                var weakPoint = target != null ? target.EnemyWeakPointComponent : null;
-                return weakPoint != null ? weakPoint.WeakPoint : (int?)null;
-            }
-            catch (Exception ex)
-            {
-                WarnThrottled("[Marks] 读取记号层数失败：" + ex.Message);
-                return null;
-            }
+            public WeakPointComponent WeakPoint;
+            public MarkDetonation Detonation;
+            public int Before;
+            public float ResetTime;
+            public bool Reset;
         }
 
-        public static void TrackMark<T>(ShurikenComponent<T> shuriken, int? weakPointBefore) where T : WeaktableCharacterInGameEntity
+        public static MarkOwner? ResolveOwner(DamageSender sender)
         {
-            if (!CoopRuntime.AuthoritativeMarkRules || shuriken == null || !weakPointBefore.HasValue) return;
-            try { AfterMarkAttempt(shuriken.Owner, shuriken.ShurikenObject, weakPointBefore.Value); }
-            catch (Exception ex) { WarnThrottled("[Marks] 记录记号失败：" + ex.Message); }
+            if (CombatSyncRuntime.RemoteOwner(sender) is MarkOwner remote)
+                return CoopRuntime.Players.IsCurrent(remote) ? remote : (MarkOwner?)null;
+            return ResolveOwner(sender?.Source as PlayerInGameEntity);
         }
 
-        /// <summary>RequestShuriken 之后：若目标身上的 WeakPoint 层数增加了，就把这次新增的记号归属到苦无的投掷者。</summary>
-        private static void AfterMarkAttempt(WeaktableCharacterInGameEntity target, ShurikenObject shuriken, int weakPointBefore)
+        private static MarkOwner? ResolveOwner(PlayerInGameEntity player)
         {
-            var weakPoint = target != null ? target.EnemyWeakPointComponent : null;
-            if (weakPoint == null) return;
-            int after = weakPoint.WeakPoint;
-            if (after <= weakPointBefore) return; // 被 Buff 拦截、已满 3 层、或目标已死亡重置
-
-            var thrower = shuriken != null ? shuriken.PlayerInGameEntity : null;
-            PlayerId pid;
-            if (thrower != null && CoopRuntime.Players.TryResolve(thrower, out pid))
-            {
-                // 已登记玩家（房主或客人克隆体）
-            }
-            else if (thrower == null || thrower == CoopRuntime.Players.HostEntity)
-            {
-                // 房主自己的苦无（或尚未登记但可确定为本地主角）
-                pid = PlayerId.Host;
-            }
-            else
-            {
-                WarnThrottled($"[Marks] 未登记的玩家实体打出了记号，已忽略归属（实体 {thrower.GetInstanceID()}）。");
-                return;
-            }
-
-            uint targetId = CoopRuntime.EntityIds.GetId(target);
-            int marksInGame = after;
-            if (!CoopRuntime.Marks.TryAddMark(targetId, pid))
-            {
-                // 游戏内 WeakPoint 与归属表不同步（例如外部脚本直接改了层数）：以游戏当前层数为准重建
-                WarnThrottled($"[Marks] 归属表已满但游戏内记号层数变为 {marksInGame}，重建归属表 target={targetId}。");
-                CoopRuntime.Marks.RemoveTarget(targetId);
-                for (int i = 0; i < Mathf.Min(marksInGame, MarkOwnershipTracker.MaxMarksPerTarget); i++)
-                    CoopRuntime.Marks.TryAddMark(targetId, pid);
-                return;
-            }
-
-            CoopLog.I($"[Marks] target={targetId} +1 mark by {pid} -> {CoopRuntime.Marks.Count(targetId)}/{MarkOwnershipTracker.MaxMarksPerTarget} " +
-                      $"[{string.Join(",", CoopRuntime.Marks.GetOwners(targetId))}]");
+            if (player == null) return null;
+            if (CoopRuntime.Players.TryResolveOwner(player, out var owner)) return owner;
+            var gm = Singleton<GameManager>.Instance;
+            if (gm != null && gm.PlayerStateMachine != null && gm.PlayerStateMachine.Entity == player)
+                return new MarkOwner(PlayerId.Host, 0);
+            return null;
         }
 
-        public static void ResetFor(WeakPointComponent component)
+        public static (int Before, MarkOwner? Owner)? Capture<T>(ShurikenComponent<T> shuriken) where T : WeaktableCharacterInGameEntity
         {
-            if (!CoopRuntime.InSession || component == null) return;
-            var owner = component.Owner;
-            if (owner != null && CoopRuntime.EntityIds.TryGetId(owner, out var id))
-            {
-                CoopRuntime.Marks.Reset(id);
-            }
+            if (!CoopRuntime.AuthoritativeMarkRules || shuriken == null || shuriken.Owner == null) return null;
+            var weakPoint = shuriken.Owner.EnemyWeakPointComponent;
+            if (weakPoint == null) return null;
+            var kunai = shuriken.ShurikenObject;
+            return (weakPoint.WeakPoint, kunai != null ? ResolveOwner(kunai.PlayerInGameEntity) : null);
         }
 
-        public static void WarnThrottled(string message)
+        public static void RecordAdded(WeaktableCharacterInGameEntity target, (int Before, MarkOwner? Owner)? before)
         {
-            if (Time.unscaledTime - _lastWarnLogTime < 1f) return;
-            _lastWarnLogTime = Time.unscaledTime;
-            CoopLog.W(message);
+            if (!CoopRuntime.AuthoritativeMarkRules || target == null || !before.HasValue) return;
+            var weakPoint = target.EnemyWeakPointComponent;
+            if (weakPoint == null || weakPoint.WeakPoint <= before.Value.Before) return;
+            uint id = CoopRuntime.EntityIds.GetId(target);
+            int current = Math.Min(weakPoint.WeakPoint, MarkOwnershipTracker.MaxMarksPerTarget);
+            int previous = Math.Min(before.Value.Before, current);
+            while (CoopRuntime.Marks.Count(id) < previous) CoopRuntime.Marks.TryAddMark(id, null);
+            var owner = before.Value.Owner;
+            if (owner.HasValue && !CoopRuntime.Players.IsCurrent(owner.Value)) owner = null;
+            for (int i = previous; i < current; i++) CoopRuntime.Marks.TryAddMark(id, owner);
         }
 
-        public static void DenyThrottled(string key, string message)
+        public static void ApplyGuestMark(WeaktableCharacterInGameEntity target, MarkOwner owner, float angle)
         {
-            if (key == _lastDenyKey && Time.unscaledTime - _lastDenyLogTime < 0.5f) return;
-            _lastDenyKey = key;
-            _lastDenyLogTime = Time.unscaledTime;
-            CoopLog.I(message);
+            var point = target.EnemyWeakPointComponent;
+            if (point == null || point.WeakPoint >= MarkOwnershipTracker.MaxMarksPerTarget) return;
+            var gm = Singleton<GameManager>.Instance;
+            if (gm == null || gm.PlayerStateMachine == null || gm.PlayerStateMachine.Entity == null) return;
+            float cooldown = gm.PlayerStateMachine.Entity.StatComponent.GetFinalStat(StatType.WeakPointCooldown);
+            int before = point.WeakPoint;
+            point.RequestWeakPoint(1, angle, cooldown, isStick: true, source: target);
+            RecordAdded(target, (before, owner));
+        }
+
+        public static void Warn(Exception error)
+        {
+            if (Time.unscaledTime - _lastWarnAt < 1f) return;
+            _lastWarnAt = Time.unscaledTime;
+            CoopLog.W("[Marks] " + error.Message);
         }
     }
 
-    /// <summary>敌人：客人瞬移到扎在敌人身上的己方苦无时，原生逻辑调用 RequestShuriken 加 1 层 WeakPoint；在此记录投掷者。</summary>
+    [HarmonyPatch(typeof(InGameEntity), nameof(InGameEntity.RequestDamage), typeof(DamageSender))]
+    internal static class Patch_InGameEntity_RequestDamage_CoopAttribution
+    {
+        private static void Prefix(DamageSender __0, out (bool Applied, DamageSender Previous) __state) =>
+            __state = (true, CombatSyncRuntime.BeginDamageResolution(__0));
+
+        private static void Finalizer((bool Applied, DamageSender Previous) __state)
+        {
+            if (__state.Applied) CombatSyncRuntime.EndDamageResolution(__state.Previous);
+        }
+    }
+
     [HarmonyPatch]
     internal static class Patch_EnemyShuriken_RequestShuriken
     {
         private static MethodBase TargetMethod() => PatchRegistry.RequireTarget(typeof(EnemyShurikenComponent),
             nameof(EnemyShurikenComponent.RequestShuriken), false, typeof(ShurikenComponent.ShurikenInfo));
 
-        private static void Prefix(EnemyShurikenComponent __instance, out int? __state) =>
-            __state = MarkHookLogic.CaptureWeakPoint(__instance);
+        private static void Prefix(EnemyShurikenComponent __instance, out (int, MarkOwner?)? __state)
+        {
+            __state = null;
+            try { __state = MarkHookLogic.Capture(__instance); }
+            catch (Exception ex) { MarkHookLogic.Warn(ex); }
+        }
 
-        private static void Postfix(EnemyShurikenComponent __instance, int? __state) =>
-            MarkHookLogic.TrackMark(__instance, __state);
+        private static void Postfix(EnemyShurikenComponent __instance, (int, MarkOwner?)? __state, bool __runOriginal)
+        {
+            if (!__runOriginal) return;
+            try { MarkHookLogic.RecordAdded(__instance.Owner, __state); }
+            catch (Exception ex) { MarkHookLogic.Warn(ex); }
+        }
     }
 
-    /// <summary>Boss：与敌人相同。</summary>
     [HarmonyPatch]
     internal static class Patch_BossShuriken_RequestShuriken
     {
         private static MethodBase TargetMethod() => PatchRegistry.RequireTarget(typeof(BossShurikenComponent),
             nameof(BossShurikenComponent.RequestShuriken), false, typeof(ShurikenComponent.ShurikenInfo));
 
-        private static void Prefix(BossShurikenComponent __instance, out int? __state) =>
-            __state = MarkHookLogic.CaptureWeakPoint(__instance);
+        private static void Prefix(BossShurikenComponent __instance, out (int, MarkOwner?)? __state)
+        {
+            __state = null;
+            try { __state = MarkHookLogic.Capture(__instance); }
+            catch (Exception ex) { MarkHookLogic.Warn(ex); }
+        }
 
-        private static void Postfix(BossShurikenComponent __instance, int? __state) =>
-            MarkHookLogic.TrackMark(__instance, __state);
+        private static void Postfix(BossShurikenComponent __instance, (int, MarkOwner?)? __state, bool __runOriginal)
+        {
+            if (!__runOriginal) return;
+            try { MarkHookLogic.RecordAdded(__instance.Owner, __state); }
+            catch (Exception ex) { MarkHookLogic.Warn(ex); }
+        }
     }
 
-    /// <summary>记号因超时/阶段结束被游戏重置时，清空归属表。</summary>
     [HarmonyPatch]
     internal static class Patch_EnemyWeakPoint_Reset
     {
         private static MethodBase TargetMethod() => PatchRegistry.RequireTarget(typeof(EnemyWeakPointComponent),
             nameof(EnemyWeakPointComponent.ResetWeakPoint), false, typeof(void));
 
-        private static void Postfix(EnemyWeakPointComponent __instance)
+        private static void Postfix(EnemyWeakPointComponent __instance, bool __runOriginal)
         {
-            try { MarkHookLogic.ResetFor(__instance); }
-            catch (Exception ex) { MarkHookLogic.WarnThrottled("[Marks] 重置记号失败：" + ex.Message); }
+            if (!CoopRuntime.AuthoritativeMarkRules || !__runOriginal || __instance.WeakPoint != 0) return;
+            if (MarkHookLogic.Explosions.TryGetValue(__instance, out var explosion))
+                explosion.Reset = true;
+            else if (CoopRuntime.EntityIds.TryGetId(__instance.Owner, out uint id))
+                CoopRuntime.Marks.Reset(id);
         }
     }
 
-    /// <summary>
-    /// 引爆资格（房主权威）：目标身上有记号时，只有在该目标身上拥有至少 1 个记号的玩家才能引爆；
-    /// 引爆成功后清空该目标的全部记号归属。没有记号记录时保持原版行为（例如单机或非玩家来源）。
-    /// </summary>
+    [HarmonyPatch]
+    internal static class Patch_EnemyWeakPoint_Request
+    {
+        private static MethodBase TargetMethod() => PatchRegistry.RequireTarget(typeof(WeakPointComponent),
+            nameof(WeakPointComponent.RequestWeakPoint), false, typeof(void), typeof(WeakPointInfo));
+
+        private static void Prefix(WeakPointComponent __instance, ref WeakPointInfo __0)
+        {
+            if (!CoopRuntime.AuthoritativeMarkRules || !(__instance is EnemyWeakPointComponent) || __0 == null || __0.Amount <= 0) return;
+            int amount = Math.Max(0, MarkOwnershipTracker.MaxMarksPerTarget - __instance.WeakPoint);
+            if (__0.Amount <= amount) return;
+            __0 = new WeakPointInfo
+            {
+                Amount = amount, Angle = __0.Angle, ResetTime = __0.ResetTime, IsStick = __0.IsStick,
+                Source = __0.Source, WeakPointSide = __0.WeakPointSide
+            };
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class Patch_DamageReceiver_ResolvedWeakPoint
+    {
+        private static MethodBase TargetMethod() => PatchRegistry.RequireTarget(typeof(DamageReceiver),
+            nameof(DamageReceiver.ResolvedWeakPoint), false, typeof(void), typeof(WeakPointComponent));
+
+        private static bool Prefix(DamageReceiver __instance, WeakPointComponent __0)
+        {
+            if (!CoopRuntime.AuthoritativeMarkRules || !(__0 is EnemyWeakPointComponent) || __0.WeakPoint == 0) return true;
+            var owner = MarkHookLogic.ResolveOwner(__instance.Sender);
+            if (owner.HasValue && CoopRuntime.EntityIds.TryGetId(__0.Owner, out uint id) && CoopRuntime.Marks.HasOwnMark(id, owner.Value)) return true;
+            __instance.ResolvedCommon();
+            return false;
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class Patch_DamageReaction_CommonAttackWeakPoint
+    {
+        private static MethodBase TargetMethod() => PatchRegistry.RequireTarget(typeof(DamageReactionModule),
+            "IsCommonAttackWeakPointAllowed", true, typeof(bool), typeof(AttackType));
+
+        private static void Postfix(AttackType __0, ref bool __result)
+        {
+            if (CoopRuntime.AuthoritativeMarkRules && __0 == AttackType.CommonAttack && CombatSyncRuntime.IsResolvingGuestAttack)
+                __result = true;
+        }
+    }
+
     [HarmonyPatch]
     internal static class Patch_DamageReaction_TriggerWeakPointExplosion
     {
@@ -157,54 +208,43 @@ namespace InariOnline.Game.Patches
             nameof(DamageReactionModule.TriggerWeakPointExplosion), true, typeof(void), typeof(IDamageReactionHost),
             typeof(IReadOnlyDictionary<int, WeakPointExplosionEntry>), typeof(DamageSender));
 
-        private static bool Prefix(IDamageReactionHost __0, IReadOnlyDictionary<int, WeakPointExplosionEntry> __1, DamageSender __2)
+        private static bool Prefix(IDamageReactionHost __0, IReadOnlyDictionary<int, WeakPointExplosionEntry> __1, DamageSender __2,
+            out MarkHookLogic.ExplosionState __state)
         {
-            if (!CoopRuntime.AuthoritativeMarkRules || __0 == null || __1 == null || __2 == null) return true;
-            try { return CanDetonate(__0, __2); }
-            catch (Exception ex)
+            __state = null;
+            if (!CoopRuntime.AuthoritativeMarkRules || !(__0 is WeaktableCharacterInGameEntity target) || target == null) return true;
+            try
             {
-                MarkHookLogic.WarnThrottled("[Marks] 引爆判定失败：" + ex.Message);
+                var weakPoint = target.EnemyWeakPointComponent;
+                if (weakPoint == null || weakPoint.WeakPoint == 0 || __1 == null || !__1.ContainsKey(weakPoint.WeakPoint)) return true;
+                var attacker = MarkHookLogic.ResolveOwner(__2);
+                if (!attacker.HasValue || !CoopRuntime.EntityIds.TryGetId(target, out uint id) || MarkHookLogic.Explosions.ContainsKey(weakPoint) ||
+                    !CoopRuntime.Marks.TryPrepareDetonation(id, attacker.Value, out var attempt)) return false;
+                __state = new MarkHookLogic.ExplosionState
+                {
+                    WeakPoint = weakPoint, Detonation = attempt, Before = weakPoint.WeakPoint, ResetTime = weakPoint.ResetTime
+                };
+                MarkHookLogic.Explosions.Add(weakPoint, __state);
                 return true;
             }
+            catch (Exception ex) { MarkHookLogic.Warn(ex); return false; }
         }
 
-        private static bool CanDetonate(IDamageReactionHost host, DamageSender sender)
+        private static void Finalizer(MarkHookLogic.ExplosionState __state, Exception __exception, bool __runOriginal)
         {
-            var target = host as InGameEntity;
-            if (target == null) return true;
-            uint targetId = CoopRuntime.EntityIds.GetId(target);
-            if (CoopRuntime.Marks.Count(targetId) == 0) return true; // 没有归属记录：不额外限制
-
-            var attackerEntity = sender.Source as PlayerInGameEntity;
-            PlayerId attacker = default;
-            bool resolved = false;
-            if (attackerEntity != null)
+            if (__state == null) return;
+            MarkHookLogic.Explosions.Remove(__state.WeakPoint);
+            try
             {
-                resolved = CoopRuntime.Players.TryResolve(attackerEntity, out attacker);
-                if (!resolved && attackerEntity == CoopRuntime.Players.HostEntity)
+                if (__exception != null)
                 {
-                    attacker = PlayerId.Host;
-                    resolved = true;
+                    int missing = __state.Before - __state.WeakPoint.WeakPoint;
+                    if (missing > 0) __state.WeakPoint.RequestWeakPoint(missing, 0f, __state.ResetTime, isStick: false, __state.WeakPoint.Owner);
                 }
+                else if (__runOriginal && __state.Reset)
+                    CoopRuntime.Marks.CommitDetonation(__state.Detonation, nativeSucceeded: true);
             }
-
-            if (!resolved)
-            {
-                MarkHookLogic.DenyThrottled("unknown:" + targetId,
-                    $"[Marks] 拒绝引爆 target={targetId}：攻击者不是已登记的玩家（来源未知），保留 {CoopRuntime.Marks.Count(targetId)} 个记号。");
-                return false;
-            }
-
-            var result = CoopRuntime.Marks.TryDetonate(targetId, attacker);
-            if (!result.Success)
-            {
-                MarkHookLogic.DenyThrottled(attacker + ":" + targetId,
-                    $"[Marks] 拒绝 {attacker} 引爆 target={targetId}：该玩家没有在此目标上打过记号（当前归属 {string.Join(",", CoopRuntime.Marks.GetOwners(targetId))}）。");
-                return false;
-            }
-
-            CoopLog.I($"[Marks] {attacker} 引爆 target={targetId}，消耗 {result.MarkOwners.Count} 个记号（归属 {string.Join(",", result.MarkOwners)}）。");
-            return true;
+            catch (Exception ex) { MarkHookLogic.Warn(ex); }
         }
     }
 }

@@ -6,6 +6,7 @@ using System.Text;
 using DHUtil;
 using InariOnline.Core.Net;
 using InariOnline.Core.Protocol;
+using InariOnline.Core.Rules;
 using InariOnline.Core.Saves;
 using InariOnline.Game.Input;
 using UnityEngine;
@@ -38,18 +39,16 @@ namespace InariOnline.Game.Coop
         public void OnPlayerJoined(byte playerId)
         {
             _joined.Add(playerId);
-            _present.Add(playerId);
+            // Presence is reported by the client after it has entered the temporary save.
             CoopLog.I($"[NetGame] 客人 P{playerId} 通过会话校验加入房间");
-            CoopRuntime.PlayerCount = Math.Max(1, _joined.Count + 1);
-            try { CoopBalanceRuntime.RefreshAllInScene(); } catch (Exception) { }
+            UpdateAuthoritativePlayerCount();
         }
 
         public void OnPlayerLeft(byte playerId, DisconnectReasonCode reason)
         {
             _joined.Remove(playerId);
             _present.Remove(playerId);
-            CoopRuntime.PlayerCount = Math.Max(1, _joined.Count + 1);
-            try { CoopBalanceRuntime.RefreshAllInScene(); } catch (Exception) { }
+            UpdateAuthoritativePlayerCount();
             bool transient = reason == DisconnectReasonCode.Timeout || reason == DisconnectReasonCode.TransportClosed;
             var clone = PlayerCloneService.Find(playerId);
             if (clone != null)
@@ -147,6 +146,7 @@ namespace InariOnline.Game.Coop
                     }
                     else dst.Add(MakePlayer(h.PlayerId, h.Machine, dt));
                 }
+                CoopRuntime.PlayerCount = CoopEntityBalancePolicy.AuthoritativePlayerCount(Math.Max(0, dst.Count - 1));
             }
             catch (Exception ex)
             {
@@ -306,6 +306,13 @@ namespace InariOnline.Game.Coop
                     CoopLog.I($"[NetGame] 客人 P{playerId} 退出存档回到标题，已移除其克隆角色（仍在房间内）");
                 }
             }
+            UpdateAuthoritativePlayerCount();
+        }
+
+        private void UpdateAuthoritativePlayerCount()
+        {
+            CoopRuntime.PlayerCount = CoopEntityBalancePolicy.AuthoritativePlayerCount(_present.Count);
+            try { CoopBalanceRuntime.RefreshAllInScene(); } catch (Exception) { }
         }
 
         private void SpawnClone(byte p)
@@ -342,7 +349,10 @@ namespace InariOnline.Game.Coop
         public void ResetRound()
         {
             _inGame = false;
-            CoopRuntime.PlayerCount = Math.Max(1, _joined.Count + 1);
+            _present.Clear();
+            CoopBalanceRuntime.RestoreAll();
+            EntitySyncRuntime.Clear();
+            UpdateAuthoritativePlayerCount();
             foreach (var p in new List<byte>(_spawned))
             {
                 _lastPos.Remove(p);
@@ -362,7 +372,7 @@ namespace InariOnline.Game.Coop
         {
             Rules = rules ?? new SessionRules();
             CoopRuntime.Rules = Rules;
-            CoopRuntime.PlayerCount = Math.Max(1, _joined.Count + 1);
+            UpdateAuthoritativePlayerCount();
             _lastCollectTime = -1f;
             _inGame = true;
             try { CoopBalanceRuntime.RefreshAllInScene(); } catch (Exception) { }
@@ -408,6 +418,7 @@ namespace InariOnline.Game.Coop
         private bool _entryRequested;
         private float _storyWaitDeadline;
         private string _preparedEntryScene;
+        private int _lastAuthoritativePlayerCount = 1;
         public StorySyncMsg PendingStorySync => _storySyncApplied ? null : LastStorySync;
         public StorySyncMsg LastStorySync { get; private set; }
         public bool SyncStoryEnabled { get; set; } = true;
@@ -443,7 +454,8 @@ namespace InariOnline.Game.Coop
         {
             _localPlayerId = localPlayerId;
             CoopRuntime.Rules = rules;
-            CoopRuntime.PlayerCount = Math.Max(2, CoopRuntime.PlayerCount);
+            CoopRuntime.PlayerCount = Math.Max(1, CoopRuntime.PlayerCount);
+            _lastAuthoritativePlayerCount = CoopRuntime.PlayerCount;
             if (HasActiveTempSave) CoopBalanceRuntime.RefreshAllInScene();
             CoopLog.I($"[NetGame] 客人会话开始：本地 P{localPlayerId}，规则 死亡模式={(rules != null ? rules.DeathMode.ToString() : "?")}");
         }
@@ -474,15 +486,35 @@ namespace InariOnline.Game.Coop
 
         public void ApplySnapshot(Snapshot snap)
         {
+            if (snap == null) return;
             LastSnapshot = snap;
             SnapshotsReceived++;
             _hostSceneHash = snap.SceneHash;
             var gm = Singleton<GameManager>.Instance;
-            if (!CoopGuestSave.IsActive(gm, _guestSaveGeneration)) return;
+            if (!CoopGuestSave.IsActive(gm, _guestSaveGeneration))
+            {
+                EntitySyncRuntime.ClearGuestState();
+                return;
+            }
+            UpdateAuthoritativePlayerCount(snap);
             if (gm.PlayMode == PlayMode.GameMode) TryApplyStorySyncToCurrentSave(gm, _hostSceneName);
-            EntitySyncRuntime.ApplyGuestSnapshot(snap);
+            uint localSceneHash = AvatarStateUtil.GetLocalSceneHash(gm);
+            if (CoopEntityBalancePolicy.SameScene(localSceneHash, snap.SceneHash))
+                EntitySyncRuntime.ApplyGuestSnapshot(snap, localSceneHash);
+            else
+                EntitySyncRuntime.ClearGuestState();
             SyncLocalPlayerFromSnapshot(snap);
             SyncHostViewFromSnapshot(snap);
+        }
+
+        private void UpdateAuthoritativePlayerCount(Snapshot snap)
+        {
+            int count = snap != null && snap.Players != null && snap.Players.Length > 0 ? snap.Players.Length : 1;
+            count = Math.Max(1, count);
+            if (count == _lastAuthoritativePlayerCount) return;
+            _lastAuthoritativePlayerCount = count;
+            CoopRuntime.PlayerCount = count;
+            if (HasActiveTempSave) CoopBalanceRuntime.RefreshAllInScene();
         }
 
         /// <summary>采集客人本地角色的权威姿态/动画状态，用于 30Hz 上报给房主显示代理。</summary>
@@ -507,7 +539,8 @@ namespace InariOnline.Game.Coop
                 catch (Exception) { }
                 try
                 {
-                    if (RespawnRuleRuntime.WaitingRespawn) msg.Flags |= AvatarStateUtil.FlagDead;
+                    if (machine.CurrentStateType == PlayerStateType.Dead || RespawnRuleRuntime.WaitingRespawn)
+                        msg.Flags |= AvatarStateUtil.FlagDead;
                 }
                 catch (Exception) { }
                 msg.SceneName = root.SceneName;
@@ -597,6 +630,10 @@ namespace InariOnline.Game.Coop
 
         private void ReleaseSave()
         {
+            EntitySyncRuntime.ClearGuestState();
+            CoopBalanceRuntime.RestoreAll();
+            CoopRuntime.PlayerCount = 1;
+            _lastAuthoritativePlayerCount = 1;
             if (_guestSaveGeneration == 0) return;
             CoopGuestSave.Retire(_guestSaveGeneration);
             _guestSaveGeneration = 0;
@@ -1028,12 +1065,16 @@ namespace InariOnline.Game.Coop
 
         public void OnSessionEnded(DisconnectReasonCode reason, string message)
         {
+            EntitySyncRuntime.ClearGuestState();
+            CoopBalanceRuntime.RestoreAll();
             OnSessionEndedCallback?.Invoke(reason, message ?? string.Empty);
         }
 
         public void Dispose()
         {
             ExitSaveToMainMenu();
+            EntitySyncRuntime.ClearGuestState();
+            CoopBalanceRuntime.RestoreAll();
             _sampler?.Dispose();
             _sampler = null;
             _samplerOwner = null;

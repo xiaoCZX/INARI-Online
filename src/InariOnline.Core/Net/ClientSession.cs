@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using InariOnline.Core.GameBuild;
 using InariOnline.Core.Protocol;
+using InariOnline.Core.Rules;
 
 namespace InariOnline.Core.Net
 {
@@ -17,6 +18,7 @@ namespace InariOnline.Core.Net
         public int InputRedundancy = 4;
         public float SnapshotTimeoutSeconds = 0.5f;
         public float StateSyncCooldownSeconds = 5f;
+        public Func<uint> CombatClockMs;
     }
 
     /// <summary>
@@ -42,9 +44,13 @@ namespace InariOnline.Core.Net
         private float _lastSnapshotAt;
         private float _lastSyncRequestAt = float.NegativeInfinity;
         private bool _syncRequestOutstanding;
-        private float _lastPingSentAt = float.NegativeInfinity;
         private uint _lastPingTimeMs;
+        private bool _pingPending;
         private bool _disposed;
+        private uint _combatRound, _combatConnection, _combatScene, _combatVisit, _combatSequence;
+        private uint _hostCombatScene, _hostCombatVisit, _lastHurt, _lastFx;
+        private uint _combatClockSyncedAt, _combatClockOffset;
+        private bool _hasCombatClock;
 
         public SessionState State { get; private set; } = SessionState.Idle;
         public uint RoundId { get; private set; }
@@ -145,7 +151,6 @@ namespace InariOnline.Core.Net
             if (State == SessionState.Idle || State == SessionState.Joining) SendJoin();
         }
 
-        /// <summary>向房主发送一条可靠有序的控制消息（召集响应/请求、前往 BOSS 战等）。</summary>
         /// <summary>发送客人自身角色的权威姿态/动画状态（Avatar 通道，不可靠保序，约 30Hz）。</summary>
         public void SendAvatarState(byte[] data)
         {
@@ -154,9 +159,84 @@ namespace InariOnline.Core.Net
             AvatarStatesSent++;
         }
 
+        /// <summary>向房主发送一条可靠有序的控制消息（召集响应/请求、前往 BOSS 战等）。</summary>
         public void SendControl(byte[] data)
         {
             if (data != null && State != SessionState.Closed) _transport.Send(HostPeerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, data);
+        }
+
+        public void SetCombatScene(uint sceneHash)
+        {
+            if (State != SessionState.InGame || _combatRound == 0 || _combatScene == sceneHash) return;
+            _combatScene = sceneHash;
+            uint visit = CombatPolicy.Next(ref _combatVisit);
+            SendControl(new CombatSceneMsg { Round = _combatRound, Connection = _combatConnection, SceneHash = sceneHash, Visit = visit }.Encode());
+        }
+
+        public void SendCombatAvatar(AvatarStateMsg pose)
+        {
+            if (pose == null) return;
+            pose.RoundId = RoundId;
+            if (pose.SceneHash == _combatScene && _combatVisit != 0 && TryGetHostTime(out uint now))
+            {
+                pose.CombatRound = _combatRound;
+                pose.CombatConnection = _combatConnection;
+                pose.CombatVisit = _combatVisit;
+                pose.CombatTimeMs = now;
+            }
+            SendAvatarState(pose.Encode());
+        }
+
+        public bool SendCombatAttack(uint scene, CombatAttackMsg attack)
+        {
+            if (scene != _hostCombatScene || _hostCombatVisit == 0 || !ProtocolValidation.ValidateAndClampCombatAttack(ref attack) ||
+                !TryMakeCombatStamp(scene, out var stamp)) return false;
+            attack.Stamp = stamp;
+            attack.HostVisit = _hostCombatVisit;
+            SendControl(attack.Encode());
+            return true;
+        }
+
+        public void SendShurikenFx(uint scene, ShurikenFxMsg fx)
+        {
+            if (!ProtocolValidation.ValidateShurikenFx(fx) || !TryMakeCombatStamp(scene, out var stamp)) return;
+            fx.Stamp = stamp;
+            fx.Owner = LocalPlayerId;
+            SendControl(fx.Encode());
+        }
+
+        private bool TryMakeCombatStamp(uint scene, out CombatStamp stamp)
+        {
+            stamp = default;
+            if (State != SessionState.InGame || _combatRound == 0 || scene == 0 || scene != _combatScene ||
+                !TryGetHostTime(out var now)) return false;
+            stamp = new CombatStamp(_combatRound, _combatConnection, scene, _combatVisit, CombatPolicy.Next(ref _combatSequence), now);
+            return true;
+        }
+
+        private bool TryReceiveCombat(CombatStamp stamp, int lifetimeMs, ref uint lastSequence)
+        {
+            if (State != SessionState.InGame || !stamp.IsFor(_combatRound, _combatConnection, _combatScene, _combatVisit) ||
+                !TryGetHostTime(out var now) || !CombatPolicy.IsFresh(now, stamp.TimeMs, lifetimeMs) ||
+                (lastSequence != 0 && !CombatPolicy.IsNewer(stamp.Sequence, lastSequence))) return false;
+            lastSequence = stamp.Sequence;
+            return true;
+        }
+
+        private uint CombatNowMs => _options.CombatClockMs?.Invoke() ?? (uint)(_clock * 1000f);
+
+        private bool TryGetHostTime(out uint time)
+        {
+            uint now = CombatNowMs;
+            time = unchecked(now + _combatClockOffset);
+            return _hasCombatClock && CombatPolicy.Age(now, _combatClockSyncedAt) <= 5000;
+        }
+
+        private void SendPing()
+        {
+            _lastPingTimeMs = CombatNowMs;
+            _pingPending = true;
+            SendControl(PingMsg.EncodePing(_lastPingTimeMs));
         }
 
         /// <summary>发送一条语音包（不可靠保序独立通道；仅在 InGame/Loading 时发送）。</summary>
@@ -246,9 +326,15 @@ namespace InariOnline.Core.Net
                         new LoadCompleteMsg { SceneId = begin.SceneId, Ok = ok }.Encode());
                     break;
                 case MsgId.StartSession:
-                    if (!StartSessionMsg.TryDecode(r, out var start) || start.RoundId == 0) { InvalidPackets++; break; }
+                    if (!StartSessionMsg.TryDecode(r, out var start) || start.RoundId == 0 ||
+                        start.CombatRound == 0 || start.CombatConnection == 0) { InvalidPackets++; break; }
                     // 正常流程是 Loading 后收到；迟到加入（房主已在游戏中）时在 Lobby 状态直接收到
                     if (State != SessionState.Loading && State != SessionState.Lobby) break;
+                    _combatRound = start.CombatRound;
+                    _combatConnection = start.CombatConnection;
+                    _combatScene = _combatVisit = _combatSequence = _hostCombatScene = _hostCombatVisit = _lastHurt = _lastFx = 0;
+                    _hasCombatClock = false;
+                    _pingAccumulator = 0f;
                     Rules = start.Rules ?? Rules;
                     RoundId = start.RoundId;
                     _clientTick = 0;
@@ -256,6 +342,7 @@ namespace InariOnline.Core.Net
                     _hasSnapshot = false;
                     _lastSnapshotSeq = 0;
                     SetState(SessionState.InGame);
+                    SendPing();
                     _game.OnSessionStarted(LocalPlayerId, Rules);
                     break;
                 case MsgId.Kick:
@@ -286,16 +373,34 @@ namespace InariOnline.Core.Net
                 case MsgId.ShurikenFx:
                     if (ShurikenFxMsg.TryDecode(r, out var sfx))
                     {
-                        if (sfx.Kind > 1 || !ProtocolValidation.AllFinite(sfx.X, sfx.Y, sfx.Angle, sfx.Speed, sfx.Range, sfx.EndX, sfx.EndY)) { InvalidPackets++; break; }
-                        ShurikenFxReceived?.Invoke(sfx);
+                        if (!ProtocolValidation.ValidateShurikenFx(sfx) || sfx.Owner > 3) { InvalidPackets++; break; }
+                        if (sfx.Owner != LocalPlayerId && TryReceiveCombat(sfx.Stamp, CombatPolicy.FxLifetimeMs, ref _lastFx))
+                            ShurikenFxReceived?.Invoke(sfx);
                     }
                     else InvalidPackets++;
                     break;
                 case MsgId.Pong:
-                    if (!PingMsg.TryDecodePong(r, out var clientTime, out _)) { InvalidPackets++; break; }
-                    uint nowMs = (uint)(_clock * 1000f);
-                    int rtt = unchecked((int)(nowMs - clientTime));
+                    if (!PingMsg.TryDecodePong(r, out var clientTime, out var hostTime)) { InvalidPackets++; break; }
+                    if (!_pingPending || clientTime != _lastPingTimeMs) break;
+                    _pingPending = false;
+                    uint nowMs = CombatNowMs;
+                    int rtt = CombatPolicy.Age(nowMs, clientTime);
                     if (rtt >= 0 && rtt < 60000) RttMs = rtt;
+                    if (rtt >= 0 && rtt <= 750)
+                    {
+                        _combatClockOffset = unchecked(hostTime + (uint)(rtt / 2) - nowMs);
+                        _combatClockSyncedAt = nowMs;
+                        _hasCombatClock = true;
+                    }
+                    break;
+                case MsgId.CombatScene:
+                    if (!CombatSceneMsg.TryDecode(r, out var visit)) { InvalidPackets++; break; }
+                    if (State == SessionState.InGame && visit.Round == _combatRound && visit.Connection == _combatConnection &&
+                        CombatPolicy.IsNewer(visit.Visit, _hostCombatVisit))
+                    {
+                        _hostCombatScene = visit.SceneHash;
+                        _hostCombatVisit = visit.Visit;
+                    }
                     break;
                 case MsgId.GatherInvite:
                     if (GatherInviteMsg.TryDecode(r, out var gi)) GatherInviteReceived?.Invoke(gi); else InvalidPackets++;
@@ -340,7 +445,9 @@ namespace InariOnline.Core.Net
                     if (PlayerHurtMsg.TryDecode(r, out var ph))
                     {
                         if (!ProtocolValidation.ValidateAndClampPlayerHurt(ref ph)) { InvalidPackets++; break; }
-                        PlayerHurtReceived?.Invoke(ph);
+                        if (ph.Target == LocalPlayerId && ph.HostVisit == _hostCombatVisit && ph.Stamp.SceneHash == _hostCombatScene &&
+                            TryReceiveCombat(ph.Stamp, CombatPolicy.HurtLifetimeMs, ref _lastHurt))
+                            PlayerHurtReceived?.Invoke(ph);
                     }
                     else InvalidPackets++;
                     break;
@@ -481,9 +588,7 @@ namespace InariOnline.Core.Net
             if (_pingAccumulator >= 1f)
             {
                 _pingAccumulator -= 1f;
-                _lastPingSentAt = _clock;
-                _lastPingTimeMs = (uint)(_clock * 1000f);
-                _transport.Send(HostPeerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, PingMsg.EncodePing(_lastPingTimeMs));
+                SendPing();
             }
 
             if (_clock - _lastSnapshotAt > _options.SnapshotTimeoutSeconds &&

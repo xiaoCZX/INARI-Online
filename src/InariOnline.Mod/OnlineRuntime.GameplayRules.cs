@@ -543,6 +543,7 @@ namespace InariOnline.Mod
                 var presence = new PlayerPresenceMsg { RoundId = _clientSession.RoundId, InSave = present, InGame = showAvatar };
                 if (TrySendGuestRule(presence.Encode(), warn: false))
                 {
+                    if (!showAvatar) _clientSession.SetCombatScene(0);
                     if (present != _guestPresenceInGame) _lastGuestLife = null;
                     _guestPresenceInGame = present;
                     _guestAvatarPresence = showAvatar;
@@ -590,8 +591,7 @@ namespace InariOnline.Mod
             try
             {
                 var avatar = _clientGame.BuildAvatarState(unchecked(++_avatarSeq));
-                avatar.RoundId = _clientSession.RoundId;
-                _clientSession.SendAvatarState(avatar.Encode());
+                _clientSession.SendCombatAvatar(avatar);
                 return avatar;
             }
             catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[Avatar] 上报姿态异常 " + ex.Message); return null; }

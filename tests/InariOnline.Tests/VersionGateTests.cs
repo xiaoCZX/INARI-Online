@@ -90,10 +90,12 @@ namespace InariOnline.Tests
         {
             var a = Make("x");
             var b = Make("y");
-            Assert.True(VersionGate.AreCompatible(1, a.Fingerprint, 1, a.Fingerprint.ToUpperInvariant()));
-            Assert.False(VersionGate.AreCompatible(1, a.Fingerprint, 2, a.Fingerprint));
-            Assert.False(VersionGate.AreCompatible(1, a.Fingerprint, 1, b.Fingerprint));
-            Assert.False(VersionGate.AreCompatible(1, null, 1, null));
+            const int protocol = VersionGate.ProtocolVersion;
+            Assert.Equal(21, protocol);
+            Assert.True(VersionGate.AreCompatible(protocol, a.Fingerprint, protocol, a.Fingerprint.ToUpperInvariant()));
+            Assert.False(VersionGate.AreCompatible(protocol, a.Fingerprint, 20, a.Fingerprint));
+            Assert.False(VersionGate.AreCompatible(protocol, a.Fingerprint, protocol, b.Fingerprint));
+            Assert.False(VersionGate.AreCompatible(protocol, null, protocol, null));
         }
 
         [Fact]
