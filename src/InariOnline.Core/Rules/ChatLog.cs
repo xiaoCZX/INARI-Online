@@ -1,14 +1,22 @@
+using System;
 using System.Collections.Generic;
 
 namespace InariOnline.Core.Rules
 {
     public sealed class ChatEntry
     {
+        private string _text = string.Empty;
+
         public long Id { get; internal set; }
         public bool IsSystem { get; internal set; }
         public PlayerId Sender { get; internal set; }
         public string SenderName { get; internal set; } = string.Empty;
-        public string Text { get; internal set; } = string.Empty;
+        public string Text
+        {
+            get => RenderText?.Invoke() ?? _text;
+            internal set => _text = value;
+        }
+        internal Func<string> RenderText { get; set; }
         public float TimestampSeconds { get; internal set; }
     }
 
@@ -28,9 +36,18 @@ namespace InariOnline.Core.Rules
             return e;
         }
 
-        public ChatEntry AddSystem(string text, float nowSeconds)
+        public ChatEntry AddSystem(string text, float nowSeconds) => AddSystem(text, null, nowSeconds);
+
+        public ChatEntry AddLocalizedSystem(Func<string> renderText, float nowSeconds) =>
+            AddSystem(string.Empty, renderText, nowSeconds);
+
+        private ChatEntry AddSystem(string text, Func<string> renderText, float nowSeconds)
         {
-            var e = new ChatEntry { Id = _nextId++, IsSystem = true, Sender = new PlayerId(255), SenderName = "系统", Text = text ?? string.Empty, TimestampSeconds = nowSeconds };
+            var e = new ChatEntry
+            {
+                Id = _nextId++, IsSystem = true, Sender = new PlayerId(255), SenderName = "系统",
+                Text = text ?? string.Empty, RenderText = renderText, TimestampSeconds = nowSeconds
+            };
             _entries.Add(e);
             Trim(nowSeconds);
             return e;
