@@ -1,4 +1,5 @@
 using System;
+using InariOnline.Core.Rules;
 namespace InariOnline.Core.Protocol
 {
     /// <summary>召集（Gather）相关的控制消息，沿用 Control 通道可靠有序。</summary>
@@ -43,23 +44,28 @@ namespace InariOnline.Core.Protocol
     public sealed class RespawnActivatedMsg
     {
         public byte PlayerId;
-        public ushort Index;      // 该玩家本地世界第几个首次激活的重生点（1..N）
+        public ushort Index; // 上报为 0，房主确认后分配全局序号
+        public uint RoundId;
+        public ushort PoseSequence;
         public float X;
         public float Y;
         public string SceneName = string.Empty;
+        public string CheckpointId = string.Empty;
         public byte[] Encode()
         {
             var w = new PacketWriter(100);
             w.WriteByte((byte)MsgId.RespawnPointActivated); w.WriteByte(PlayerId); w.WriteUShort(Index);
             w.WriteFloat(X); w.WriteFloat(Y); w.WriteString(SceneName ?? string.Empty, ProtocolConstants.MaxStringBytes);
+            w.WriteUInt(RoundId); w.WriteUShort(PoseSequence); w.WriteString(CheckpointId, ProtocolConstants.MaxStringBytes);
             return w.ToArray();
         }
         public static bool TryDecode(PacketReader r, out RespawnActivatedMsg msg)
         {
             msg = null;
             if (!r.TryReadByte(out var pid) || !r.TryReadUShort(out var idx) || !r.TryReadFloat(out var x) || !r.TryReadFloat(out var y) ||
-                !r.TryReadString(ProtocolConstants.MaxStringBytes, out var scene) || !r.IsAtEnd) return false;
-            msg = new RespawnActivatedMsg { PlayerId = pid, Index = idx, X = x, Y = y, SceneName = scene ?? string.Empty };
+                !r.TryReadString(ProtocolConstants.MaxStringBytes, out var scene) || !r.TryReadUInt(out var round) ||
+                !r.TryReadUShort(out var pose) || !r.TryReadString(ProtocolConstants.MaxStringBytes, out var checkpoint) || !r.IsAtEnd) return false;
+            msg = new RespawnActivatedMsg { PlayerId = pid, Index = idx, X = x, Y = y, SceneName = scene, RoundId = round, PoseSequence = pose, CheckpointId = checkpoint };
             return true;
         }
     }
@@ -67,6 +73,7 @@ namespace InariOnline.Core.Protocol
     /// <summary>房主→客人：该客人当前的追赶传送状态（乐观/落后重生点数、剩余次数、强制传送倒计时、是否可主动使用）。</summary>
     public sealed class CatchUpStateMsg
     {
+        public uint RoundId;
         public int SelfIndex;
         public int ActiveIndex;
         public int Gap;
@@ -79,14 +86,16 @@ namespace InariOnline.Core.Protocol
             w.WriteByte((byte)MsgId.CatchUpState); w.WriteUShort((ushort)Math.Max(0, Math.Min(65535, SelfIndex)));
             w.WriteUShort((ushort)Math.Max(0, Math.Min(65535, ActiveIndex))); w.WriteUShort((ushort)Math.Max(0, Math.Min(65535, Gap)));
             w.WriteInt(RemainingUses); w.WriteUShort(ForceRemainingMs); w.WriteByte(Flags);
+            w.WriteUInt(RoundId);
             return w.ToArray();
         }
         public static bool TryDecode(PacketReader r, out CatchUpStateMsg msg)
         {
             msg = null;
             if (!r.TryReadUShort(out var self) || !r.TryReadUShort(out var active) || !r.TryReadUShort(out var gap) ||
-                !r.TryReadInt(out var remaining) || !r.TryReadUShort(out var forceMs) || !r.TryReadByte(out var flags) || !r.IsAtEnd) return false;
-            msg = new CatchUpStateMsg { SelfIndex = self, ActiveIndex = active, Gap = gap, RemainingUses = remaining, ForceRemainingMs = forceMs, Flags = flags };
+                !r.TryReadInt(out var remaining) || !r.TryReadUShort(out var forceMs) || !r.TryReadByte(out var flags) ||
+                !r.TryReadUInt(out var round) || !r.IsAtEnd) return false;
+            msg = new CatchUpStateMsg { SelfIndex = self, ActiveIndex = active, Gap = gap, RemainingUses = remaining, ForceRemainingMs = forceMs, Flags = flags, RoundId = round };
             return true;
         }
     }
@@ -94,6 +103,9 @@ namespace InariOnline.Core.Protocol
     /// <summary>房主→客人：执行追赶传送 / 强制传送（客人端按需切换场景，加载完成后传送到最新重生点）。</summary>
     public sealed class CatchUpTeleportMsg
     {
+        public uint RoundId;
+        public ulong ReservationId;
+        public string CheckpointId = string.Empty;
         public float X;
         public float Y;
         public byte Forced;
@@ -103,14 +115,16 @@ namespace InariOnline.Core.Protocol
             var w = new PacketWriter(100);
             w.WriteByte((byte)MsgId.CatchUpTeleport); w.WriteFloat(X); w.WriteFloat(Y); w.WriteByte(Forced);
             w.WriteString(SceneName ?? string.Empty, ProtocolConstants.MaxStringBytes);
+            w.WriteUInt(RoundId); w.WriteULong(ReservationId); w.WriteString(CheckpointId, ProtocolConstants.MaxStringBytes);
             return w.ToArray();
         }
         public static bool TryDecode(PacketReader r, out CatchUpTeleportMsg msg)
         {
             msg = null;
             if (!r.TryReadFloat(out var x) || !r.TryReadFloat(out var y) || !r.TryReadByte(out var forced) ||
-                !r.TryReadString(ProtocolConstants.MaxStringBytes, out var scene) || !r.IsAtEnd) return false;
-            msg = new CatchUpTeleportMsg { X = x, Y = y, Forced = forced, SceneName = scene ?? string.Empty };
+                forced > 1 || !r.TryReadString(ProtocolConstants.MaxStringBytes, out var scene) || !r.TryReadUInt(out var round) ||
+                !r.TryReadULong(out var reservation) || !r.TryReadString(ProtocolConstants.MaxStringBytes, out var checkpoint) || !r.IsAtEnd) return false;
+            msg = new CatchUpTeleportMsg { X = x, Y = y, Forced = forced, SceneName = scene, RoundId = round, ReservationId = reservation, CheckpointId = checkpoint };
             return true;
         }
     }
@@ -322,25 +336,113 @@ namespace InariOnline.Core.Protocol
     {
         public static byte[] GatherRequest() => new[] { (byte)MsgId.GatherRequest };
         public static byte[] BossGoRequest() => new[] { (byte)MsgId.BossGoRequest };
-        public static byte[] CatchUpRequest() => new[] { (byte)MsgId.CatchUpRequest };
-        /// <summary>房主→所有客人：模式1 全体阵亡，统一在上一重生点复活。</summary>
-        public static byte[] TeamRespawn() => new[] { (byte)MsgId.TeamRespawn };
+        public static byte[] CatchUpRequest(uint roundId = 0)
+        {
+            var w = new PacketWriter(5);
+            w.WriteByte((byte)MsgId.CatchUpRequest);
+            w.WriteUInt(roundId);
+            return w.ToArray();
+        }
+
+        public static byte[] TeamRespawn() => new TeamRespawnMsg().Encode();
     }
 
-    /// <summary>剧情同步事件（供“剧情与房主同步 / 全员共同剧情”使用）：action 0=开始 1=结束 2=手动跳过。</summary>
+    /// <summary>模式 1 的全灭通知绑定本轮、同一次全灭及接收者的死亡编号。</summary>
+    public sealed class TeamRespawnMsg
+    {
+        public uint RoundId;
+        public uint Generation;
+        public uint DeathId;
+
+        public byte[] Encode()
+        {
+            var w = new PacketWriter(13);
+            w.WriteByte((byte)MsgId.TeamRespawn);
+            w.WriteUInt(RoundId); w.WriteUInt(Generation); w.WriteUInt(DeathId);
+            return w.ToArray();
+        }
+
+        public static bool TryDecode(PacketReader r, out TeamRespawnMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadUInt(out var round) || !r.TryReadUInt(out var generation) || !r.TryReadUInt(out var death) || !r.IsAtEnd) return false;
+            msg = new TeamRespawnMsg { RoundId = round, Generation = generation, DeathId = death };
+            return true;
+        }
+    }
+
+    /// <summary>客人可靠上报死亡动画状态与原版死亡回调是否就绪。</summary>
+    public sealed class DeathStateMsg
+    {
+        public uint RoundId;
+        public uint DeathId;
+        public TeamPlayerObservation State;
+
+        public byte[] Encode()
+        {
+            var w = new PacketWriter(10);
+            w.WriteByte((byte)MsgId.DeathState);
+            w.WriteUInt(RoundId); w.WriteUInt(DeathId); w.WriteByte((byte)State);
+            return w.ToArray();
+        }
+
+        public static bool TryDecode(PacketReader r, out DeathStateMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadUInt(out var round) || !r.TryReadUInt(out var death) || !r.TryReadByte(out var state) || !r.IsAtEnd ||
+                state < (byte)TeamPlayerObservation.Alive || state > (byte)TeamPlayerObservation.PenaltyWaiting ||
+                (state >= (byte)TeamPlayerObservation.WaitingRespawn && death == 0)) return false;
+            msg = new DeathStateMsg { RoundId = round, DeathId = death, State = (TeamPlayerObservation)state };
+            return true;
+        }
+    }
+
+    public sealed class CatchUpArrivalMsg
+    {
+        public uint RoundId;
+        public ulong ReservationId;
+        public bool Landed;
+        public ushort AvatarSequence;
+
+        public byte[] Encode()
+        {
+            var w = new PacketWriter(16);
+            w.WriteByte((byte)MsgId.CatchUpArrival);
+            w.WriteUInt(RoundId); w.WriteULong(ReservationId); w.WriteBool(Landed); w.WriteUShort(AvatarSequence);
+            return w.ToArray();
+        }
+
+        public static bool TryDecode(PacketReader r, out CatchUpArrivalMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadUInt(out var round) || !r.TryReadULong(out var reservation) || reservation == 0 ||
+                !r.TryReadBool(out var landed) || !r.TryReadUShort(out var seq) || !r.IsAtEnd) return false;
+            msg = new CatchUpArrivalMsg { RoundId = round, ReservationId = reservation, Landed = landed, AvatarSequence = seq };
+            return true;
+        }
+    }
+
     public sealed class CutsceneSyncMsg
     {
+        public const byte Play = 0;
+        public const byte Release = 3;
+        public const int MaxKeyBytes = 256;
         public byte Action;
+        public uint RoundId;
+        public uint SyncId;
         public string Key = string.Empty;
         public byte[] Encode()
         {
-            var w = new PacketWriter(64); w.WriteByte((byte)MsgId.CutsceneSync); w.WriteByte(Action); w.WriteString(Key, ProtocolConstants.MaxStringBytes); return w.ToArray();
+            var w = new PacketWriter(64);
+            w.WriteByte((byte)MsgId.CutsceneSync); w.WriteByte(Action); w.WriteUInt(RoundId); w.WriteUInt(SyncId); w.WriteString(Key, MaxKeyBytes);
+            return w.ToArray();
         }
         public static bool TryDecode(PacketReader r, out CutsceneSyncMsg msg)
         {
             msg = null;
-            if (!r.TryReadByte(out var act) || !r.TryReadString(ProtocolConstants.MaxStringBytes, out var key) || !r.IsAtEnd) return false;
-            msg = new CutsceneSyncMsg { Action = act, Key = key };
+            if (!r.TryReadByte(out var act) || act > Release || !r.TryReadUInt(out var round) || !r.TryReadUInt(out var sync) ||
+                !r.TryReadString(MaxKeyBytes, out var key) || !r.IsAtEnd) return false;
+            msg = new CutsceneSyncMsg { Action = act, RoundId = round, SyncId = sync, Key = key };
             return true;
         }
     }
@@ -491,16 +593,23 @@ namespace InariOnline.Core.Protocol
     /// <summary>客人→房主：本地触发了一段剧情（全员共同剧情开启时，由房主裁决并广播给所有人同时播放）。</summary>
     public sealed class CutsceneTriggerMsg
     {
+        public uint RoundId;
+        public uint SyncId;
+        public bool PlaybackConfirmed;
         public string Key = string.Empty;
         public byte[] Encode()
         {
-            var w = new PacketWriter(80); w.WriteByte((byte)MsgId.CutsceneTrigger); w.WriteString(Key, ProtocolConstants.MaxStringBytes); return w.ToArray();
+            var w = new PacketWriter(80);
+            w.WriteByte((byte)MsgId.CutsceneTrigger); w.WriteUInt(RoundId); w.WriteUInt(SyncId); w.WriteBool(PlaybackConfirmed);
+            w.WriteString(Key, CutsceneSyncMsg.MaxKeyBytes);
+            return w.ToArray();
         }
         public static bool TryDecode(PacketReader r, out CutsceneTriggerMsg msg)
         {
             msg = null;
-            if (!r.TryReadString(ProtocolConstants.MaxStringBytes, out var key) || !r.IsAtEnd) return false;
-            msg = new CutsceneTriggerMsg { Key = key };
+            if (!r.TryReadUInt(out var round) || !r.TryReadUInt(out var sync) || !r.TryReadBool(out var confirmed) ||
+                !r.TryReadString(CutsceneSyncMsg.MaxKeyBytes, out var key) || !r.IsAtEnd) return false;
+            msg = new CutsceneTriggerMsg { RoundId = round, SyncId = sync, PlaybackConfirmed = confirmed, Key = key };
             return true;
         }
     }
@@ -528,16 +637,23 @@ namespace InariOnline.Core.Protocol
 
 namespace InariOnline.Core.Protocol
 {
-    /// <summary>客人→房主：客人在房主世界里是否“在场”（进入关卡 / 退出存档回到标题）。房主据此显示或移除客人克隆角色，但保留房间成员身份。</summary>
+    /// <summary>客人→房主：InGame 用于代理显示，InSave 在切场景、过场及暂停期间仍表示参与本轮。</summary>
     public sealed class PlayerPresenceMsg
     {
+        public uint RoundId;
         public bool InGame;
-        public byte[] Encode() { var w = new PacketWriter(4); w.WriteByte((byte)MsgId.PlayerPresence); w.WriteBool(InGame); return w.ToArray(); }
+        public bool InSave;
+        public byte[] Encode()
+        {
+            var w = new PacketWriter(7);
+            w.WriteByte((byte)MsgId.PlayerPresence); w.WriteUInt(RoundId); w.WriteBool(InGame); w.WriteBool(InSave);
+            return w.ToArray();
+        }
         public static bool TryDecode(PacketReader r, out PlayerPresenceMsg msg)
         {
             msg = null;
-            if (!r.TryReadBool(out var inGame) || !r.IsAtEnd) return false;
-            msg = new PlayerPresenceMsg { InGame = inGame };
+            if (!r.TryReadUInt(out var round) || !r.TryReadBool(out var inGame) || !r.TryReadBool(out var inSave) || !r.IsAtEnd) return false;
+            msg = new PlayerPresenceMsg { RoundId = round, InGame = inGame, InSave = inSave };
             return true;
         }
     }

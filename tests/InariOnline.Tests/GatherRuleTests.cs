@@ -177,8 +177,13 @@ namespace InariOnline.Tests
             Assert.False(decoded.Rules.CoopCutsceneAllPlayers);
 
             var on = SessionRules.FromOptions(2, DeathMode.RespawnAtLastRespawnPoint, CoopRuleDefaults.CreatePenalty(), CoopRuleDefaults.CreateCatchUp(), new CoopBalanceOptions(), coopCutsceneAllPlayers: true);
-            var bytes2 = new StartSessionMsg { Rules = on }.Encode();
+            var bytes2 = new StartSessionMsg { StartHostTick = 5, RoundId = 9, CombatRound = 11, CombatConnection = 17, Rules = on }.Encode();
+            Assert.Equal(new byte[] { (byte)MsgId.StartSession, 5, 0, 0, 0, 9, 0, 0, 0, 11, 0, 0, 0, 17, 0, 0, 0 }, bytes2[..17]);
             Assert.True(StartSessionMsg.TryDecode(new PacketReader(bytes2, 1, bytes2.Length - 1), out var decoded2));
+            Assert.Equal(5u, decoded2.StartHostTick);
+            Assert.Equal(9u, decoded2.RoundId);
+            Assert.Equal(11u, decoded2.CombatRound);
+            Assert.Equal(17u, decoded2.CombatConnection);
             Assert.True(decoded2.Rules.CoopCutsceneAllPlayers);
         }
     }

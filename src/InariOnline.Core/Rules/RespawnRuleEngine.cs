@@ -133,7 +133,8 @@ namespace InariOnline.Core.Rules
         PlayerNotInSession = 2,
         PlayerDead = 3,
         GapTooSmall = 4,
-        NoRemainingUses = 5
+        NoRemainingUses = 5,
+        InProgress = 6
     }
 
     public sealed class CatchUpTeleportResult
@@ -144,6 +145,7 @@ namespace InariOnline.Core.Rules
         public int ToRespawnPointIndex { get; internal set; }
         public int RemainingUses { get; internal set; }
         public bool Forced { get; internal set; }
+        public ulong ReservationId { get; internal set; }
     }
 
     public sealed class RuleTickResult
@@ -181,6 +183,11 @@ namespace InariOnline.Core.Rules
         /// <summary>最新激活的重生点编号；0 表示起点区域（尚未激活任何重生点）。</summary>
         public int ActiveRespawnPointIndex { get; private set; } = 0;
         public const float HourWindowSeconds = 3600f;
+        private readonly CheckpointLedger _checkpoints = new CheckpointLedger();
+        public CheckpointRecord ActiveCheckpoint => _checkpoints.Latest;
+        private ulong _nextCatchUpReservationId;
+        private readonly Dictionary<PlayerId, (CatchUpTeleportResult Request, CatchUpLimitMode Limit)> _catchUpReservations =
+            new Dictionary<PlayerId, (CatchUpTeleportResult, CatchUpLimitMode)>();
 
         public RespawnRuleEngine(DeathMode mode, DeathPenaltyOptions penalty, IEnumerable<PlayerId> players, CatchUpTeleportOptions catchUp = null)
         {
@@ -227,13 +234,33 @@ namespace InariOnline.Core.Rules
             UpdateForceCountdowns(nowSeconds);
         }
 
+        /// <summary>房主只为首次验证的检查点分配全局序号。队友重访时沿用该点的序号。</summary>
+        public bool RecordCheckpoint(PlayerId player, CheckpointLocation location, float nowSeconds)
+        {
+            if (location.Id == null) return false;
+            if (_checkpoints.TryGet(location, out var existing))
+            {
+                SetPlayerRespawnPointIndex(player, existing.Index, nowSeconds);
+                return false;
+            }
+            if (!_checkpoints.TryConfirm(ActiveRespawnPointIndex + 1, location)) return false;
+            SetPlayerRespawnPointIndex(player, _checkpoints.Latest.Index, nowSeconds);
+            return true;
+        }
+
         public void RefreshForceCountdowns(float nowSeconds) => UpdateForceCountdowns(nowSeconds);
 
         /// <summary>复制进度（重生点序号/传送次数/倒计时），用于房主修改规则后重建引擎而不丢进度。</summary>
-        public void CopyProgressFrom(RespawnRuleEngine other)
+        public void CopyProgressFrom(RespawnRuleEngine other) => CopyProgressFrom(other, copyReservations: false);
+
+        public void CopyProgressFrom(RespawnRuleEngine other, bool copyReservations)
         {
             if (other == null) return;
             if (other.ActiveRespawnPointIndex > ActiveRespawnPointIndex) ActiveRespawnPointIndex = other.ActiveRespawnPointIndex;
+            _checkpoints.CopyFrom(other._checkpoints);
+            _nextCatchUpReservationId = Math.Max(_nextCatchUpReservationId, other._nextCatchUpReservationId);
+            if (copyReservations)
+                foreach (var pending in other._catchUpReservations) _catchUpReservations[pending.Key] = pending.Value;
             foreach (var os in other.States)
             {
                 if (!_states.TryGetValue(os.Player, out var s)) _states[os.Player] = s = new PlayerLifeState { Player = os.Player };
@@ -323,7 +350,9 @@ namespace InariOnline.Core.Rules
         }
 
         /// <summary>推进规则：处理强制传送倒计时，并返回倒计时结束可复活的玩家。</summary>
-        public RuleTickResult Update(float nowSeconds)
+        public RuleTickResult Update(float nowSeconds) => Update(nowSeconds, deferForcedTeleports: false);
+
+        public RuleTickResult Update(float nowSeconds, bool deferForcedTeleports)
         {
             var result = new RuleTickResult();
 
@@ -345,7 +374,7 @@ namespace InariOnline.Core.Rules
                     }
                     if (nowSeconds >= s.ForceTeleportAtSeconds.Value)
                     {
-                        s.RespawnPointIndex = ActiveRespawnPointIndex;
+                        if (!deferForcedTeleports) s.RespawnPointIndex = ActiveRespawnPointIndex;
                         s.ForceTeleportAtSeconds = null;
                         result.ForcedTeleports.Add(s.Player);
                     }
@@ -417,6 +446,15 @@ namespace InariOnline.Core.Rules
         public void RemovePlayer(PlayerId player)
         {
             _states.Remove(player);
+            _catchUpReservations.Remove(player);
+        }
+
+        public void ClearPlayerCheckpointProgress(PlayerId player)
+        {
+            if (!_states.TryGetValue(player, out var state)) return;
+            state.RespawnPointIndex = 0;
+            state.ForceTeleportAtSeconds = null;
+            _catchUpReservations.Remove(player);
         }
 
         // ------------------------------------------------------------------ 追赶传送
@@ -432,6 +470,7 @@ namespace InariOnline.Core.Rules
         public void ResetPerSaveUses()
         {
             foreach (var s in _states.Values) s.TeleportUsesSinceSave = 0;
+            _catchUpReservations.Clear();
         }
 
         /// <summary>当前滚动 1 小时窗口内已使用的主动传送次数。</summary>
@@ -475,6 +514,8 @@ namespace InariOnline.Core.Rules
                 return new CatchUpTeleportResult { Success = false, Reason = CatchUpReason.FeatureDisabled, FromRespawnPointIndex = s.RespawnPointIndex, ToRespawnPointIndex = ActiveRespawnPointIndex };
             if (s.IsDead)
                 return new CatchUpTeleportResult { Success = false, Reason = CatchUpReason.PlayerDead, FromRespawnPointIndex = s.RespawnPointIndex, ToRespawnPointIndex = ActiveRespawnPointIndex };
+            if (_catchUpReservations.ContainsKey(player))
+                return new CatchUpTeleportResult { Success = false, Reason = CatchUpReason.InProgress, FromRespawnPointIndex = s.RespawnPointIndex, ToRespawnPointIndex = ActiveRespawnPointIndex, RemainingUses = GetRemainingTeleports(player, nowSeconds) };
             if (GetRespawnPointGap(player) < Math.Max(1, CatchUp.GapThreshold))
                 return new CatchUpTeleportResult { Success = false, Reason = CatchUpReason.GapTooSmall, FromRespawnPointIndex = s.RespawnPointIndex, ToRespawnPointIndex = ActiveRespawnPointIndex, RemainingUses = GetRemainingTeleports(player, nowSeconds) };
             if (GetRemainingTeleports(player, nowSeconds) <= 0)
@@ -493,24 +534,65 @@ namespace InariOnline.Core.Rules
         /// <summary>玩家主动请求传送到最新重生点（由房主校验并执行）。成功消耗 1 次额度。</summary>
         public CatchUpTeleportResult TryCatchUpTeleport(PlayerId player, float nowSeconds)
         {
-            var check = CheckCatchUpTeleport(player, nowSeconds);
-            if (!check.Success) return check;
+            var reservation = ReserveCatchUpTeleport(player, nowSeconds);
+            if (!reservation.Success) return reservation;
+            CommitCatchUpTeleport(player, reservation.ReservationId, true, nowSeconds);
+            reservation.RemainingUses = CatchUp.LimitMode == CatchUpLimitMode.None ? int.MaxValue : GetRemainingTeleports(player, nowSeconds);
+            return reservation;
+        }
 
-            var s = _states[player];
-            s.RespawnPointIndex = ActiveRespawnPointIndex;
-            s.ForceTeleportAtSeconds = null;
-            switch (CatchUp.LimitMode)
-            {
-                case CatchUpLimitMode.PerHour:
-                    PruneOldUses(s, nowSeconds);
-                    s.TeleportUseTimes.Add(nowSeconds);
-                    break;
-                case CatchUpLimitMode.PerSave:
-                    s.TeleportUsesSinceSave++;
-                    break;
-            }
-            check.RemainingUses = CatchUp.LimitMode == CatchUpLimitMode.None ? int.MaxValue : GetRemainingTeleports(player, nowSeconds);
+        public CatchUpTeleportResult ReserveCatchUpTeleport(PlayerId player, float nowSeconds)
+            => ReserveCatchUpTeleport(player, nowSeconds, forced: false);
+
+        public CatchUpTeleportResult ReserveCatchUpTeleport(PlayerId player, float nowSeconds, bool forced)
+        {
+            var check = forced ? CheckForcedCatchUp(player) : CheckCatchUpTeleport(player, nowSeconds);
+            if (!check.Success) return check;
+            check.ReservationId = ++_nextCatchUpReservationId;
+            _catchUpReservations.Add(player, (check, CatchUp.LimitMode));
+            _states[player].ForceTeleportAtSeconds = null;
             return check;
+        }
+
+        private CatchUpTeleportResult CheckForcedCatchUp(PlayerId player)
+        {
+            if (!_states.TryGetValue(player, out var state)) return new CatchUpTeleportResult { Reason = CatchUpReason.PlayerNotInSession };
+            if (!CatchUp.Enabled || !CatchUp.ForceTeleportEnabled) return new CatchUpTeleportResult { Reason = CatchUpReason.FeatureDisabled };
+            if (state.IsDead) return new CatchUpTeleportResult { Reason = CatchUpReason.PlayerDead };
+            if (_catchUpReservations.ContainsKey(player)) return new CatchUpTeleportResult { Reason = CatchUpReason.InProgress };
+            if (GetRespawnPointGap(player) <= CatchUp.ForceGapThreshold) return new CatchUpTeleportResult { Reason = CatchUpReason.GapTooSmall };
+            return new CatchUpTeleportResult { Success = true, Forced = true, FromRespawnPointIndex = state.RespawnPointIndex, ToRespawnPointIndex = ActiveRespawnPointIndex };
+        }
+
+        public bool CommitCatchUpTeleport(PlayerId player, ulong reservationId, bool landed, float nowSeconds)
+        {
+            if (!_catchUpReservations.TryGetValue(player, out var reservation) || reservation.Request.ReservationId != reservationId) return false;
+            _catchUpReservations.Remove(player);
+            var state = _states[player];
+            if (!landed || state.IsDead) return false;
+            state.RespawnPointIndex = Math.Max(state.RespawnPointIndex, reservation.Request.ToRespawnPointIndex);
+            state.ForceTeleportAtSeconds = null;
+            if (!reservation.Request.Forced)
+            {
+                switch (reservation.Limit)
+                {
+                    case CatchUpLimitMode.PerHour:
+                        PruneOldUses(state, nowSeconds);
+                        state.TeleportUseTimes.Add(nowSeconds);
+                        break;
+                    case CatchUpLimitMode.PerSave:
+                        state.TeleportUsesSinceSave++;
+                        break;
+                }
+            }
+            UpdateForceCountdowns(nowSeconds);
+            return true;
+        }
+
+        public bool ReleaseCatchUpTeleport(PlayerId player, ulong reservationId)
+        {
+            return _catchUpReservations.TryGetValue(player, out var reservation) && reservation.Request.ReservationId == reservationId &&
+                   _catchUpReservations.Remove(player);
         }
 
         /// <summary>剩余强制传送倒计时秒数；未开启倒计时返回 null。</summary>
@@ -529,7 +611,7 @@ namespace InariOnline.Core.Rules
             }
             foreach (var s in _states.Values)
             {
-                if (s.IsDead)
+                if (s.IsDead || _catchUpReservations.ContainsKey(s.Player))
                 {
                     s.ForceTeleportAtSeconds = null;
                     continue;

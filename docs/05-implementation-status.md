@@ -454,7 +454,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/build.ps1 -DotnetPath 
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/pack-test.ps1 -BepInExDir $bepinex -OutputDir dist/release-audit
 ```
 
-`build.ps1` 检查游戏及加载器引用，运行单元测试并构建插件。暂存五个插件 DLL、`LiteNetLib.dll`、两份 Zpix 图集文件与 `zpix-LICENSE-NOTICE.md`。`InariOnline/BepInEx/plugins/InariOnline/manifest.json` 记录这些文件的字节数与 SHA-256。`pack-test.ps1` 用同一目录作为输入，校验清单、白名单、加载器和说明文件，校验 ZIP 后输出大小与 SHA-256。默认输出目录是 `dist/`。Windows 测试包使用协议 v19，附带 BepInEx 5.4.23.5 x64 和 Doorstop 4.5.0，分发时请同时提供对应 Doorstop 源码并遵循 Zpix 图集授权条款。[第三方组件与许可](../THIRD-PARTY-NOTICES.md)
+`build.ps1` 检查游戏及加载器引用，运行单元测试并构建插件。暂存五个插件 DLL、`LiteNetLib.dll`、两份 Zpix 图集文件、`zpix-LICENSE-NOTICE.md` 和从 `assets/lang/` 发现的语言表。`InariOnline/BepInEx/plugins/InariOnline/manifest.json` 记录这些文件的字节数与 SHA-256。`pack-test.ps1` 用同一目录作为输入，校验清单、白名单、加载器和说明文件，校验 ZIP 后输出大小与 SHA-256。默认输出目录是 `dist/`。Windows 测试包使用协议 v21，附带 BepInEx 5.4.23.5 x64 和 Doorstop 4.5.0，分发时请同时提供对应 Doorstop 源码并遵循 Zpix 图集授权条款。[第三方组件与许可](../THIRD-PARTY-NOTICES.md)
 
 需要部署时，向 `build.ps1` 传入 `-DeployTestCopy`，选择当前工作区的 `.tools/game-run`。部署到其他已经存在的游戏目录时，使用 `-DeployGameDir <游戏根目录> -ConfirmGameDeploy`。脚本校验暂存文件后只替换 `BepInEx/plugins/InariOnline/`。先退出目标游戏，以免模组文件被占用。
 
@@ -675,8 +675,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/run-test-game.ps1
 - 单测 119 通过 / 0 失败（新增 ShurikenFxMsg 编解码/截断/会话路由与房主重写 Owner 测试）。
 - 该批次测试包使用协议 **v19**。
 
-## 3.55 战斗、记号与苦无特效（协议 v20）
+## 3.55 战斗、记号与苦无特效（协议 v21）
 
 - 房主按回合、连接代次、双方在场代次、姿态和时效授权客人攻击，限制伤害和形状，并按序号和帧限频。受击包绑定目标、场景及在场代次，客人丢弃重复和过期命中。
 - 使用原生命中激活通知支持首个激活帧。房主用客人身份结算攻击；记号归属绑定连接，原生重置确认后消费共享层数。
-- 远端投掷使用独立精灵池。投掷和闪现成功后上报，房主只向同场玩家转发。房主和客人均须更新至 v20。
+- 远端投掷使用独立精灵池。投掷和闪现成功后上报，房主只向同场玩家转发。房主和客人均须更新至 v21。

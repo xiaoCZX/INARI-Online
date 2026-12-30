@@ -16,7 +16,8 @@ namespace InariOnline.Tests
             {
                 PlayerId = 2, Seq = 1234, Flags = 1, SceneHash = 0xDEADBEEF, SceneName = "Scene_Kanae_Lv001_Dev",
                 PosX = 123.5f, PosY = -45.25f, VelX = 3.5f, VelY = -1.25f,
-                Facing = 0, State = 9, ClimbMode = 6, Hp = 87, Stamina = 42, ActionSeq = 77
+                Facing = 0, State = 9, ClimbMode = 6, Hp = 87, Stamina = 42, ActionSeq = 77, RoundId = 42,
+                CombatRound = 43, CombatConnection = 44, CombatVisit = 45, CombatTimeMs = 46
             };
             var bytes = msg.Encode();
             Assert.Equal((byte)MsgId.AvatarState, bytes[0]);
@@ -37,6 +38,12 @@ namespace InariOnline.Tests
             Assert.Equal((byte)87, d.Hp);
             Assert.Equal((byte)42, d.Stamina);
             Assert.Equal((ushort)77, d.ActionSeq);
+            Assert.Equal(42u, d.RoundId);
+            Assert.Equal(43u, d.CombatRound);
+            Assert.Equal(44u, d.CombatConnection);
+            Assert.Equal(45u, d.CombatVisit);
+            Assert.Equal(46u, d.CombatTimeMs);
+            Assert.Equal(new byte[] { 42, 0, 0, 0, 43, 0, 0, 0, 44, 0, 0, 0, 45, 0, 0, 0, 46, 0, 0, 0 }, bytes[^20..]);
 
             for (int cut = 0; cut < bytes.Length - 1; cut++)
             {
@@ -89,7 +96,8 @@ namespace InariOnline.Tests
             c.Session.SendAvatarState(new AvatarStateMsg
             {
                 PlayerId = 3, Seq = 10, Flags = 1, SceneHash = 0xAABBCCDD,
-                PosX = 7.5f, PosY = -2.25f, VelX = 1f, VelY = 2f, Facing = 1, State = 9, ClimbMode = 5
+                PosX = 7.5f, PosY = -2.25f, VelX = 1f, VelY = 2f, Facing = 1, State = 9, ClimbMode = 5,
+                RoundId = c.Session.RoundId
             }.Encode());
             h.Network.DeliverAll();
             Assert.Single(got);
@@ -103,7 +111,7 @@ namespace InariOnline.Tests
         [Fact]
         public void RespawnActivatedMsg_Codec_And_Session_Routing()
         {
-            var msg = new RespawnActivatedMsg { PlayerId = 2, Index = 3, X = 12.5f, Y = -4.25f, SceneName = "Scene_Kanae_Lv001_Dev" };
+            var msg = new RespawnActivatedMsg { PlayerId = 2, Index = 3, X = 12.5f, Y = -4.25f, SceneName = "Scene_Kanae_Lv001_Dev", CheckpointId = "1250:-425", RoundId = 7, PoseSequence = 11 };
             var bytes = msg.Encode();
             Assert.Equal((byte)MsgId.RespawnPointActivated, bytes[0]);
             Assert.True(RespawnActivatedMsg.TryDecode(new PacketReader(bytes, 1, bytes.Length - 1), out var d));
@@ -112,25 +120,34 @@ namespace InariOnline.Tests
             Assert.Equal(12.5f, d.X);
             Assert.Equal(-4.25f, d.Y);
             Assert.Equal("Scene_Kanae_Lv001_Dev", d.SceneName);
+            Assert.Equal("1250:-425", d.CheckpointId);
+            Assert.Equal(7u, d.RoundId);
+            Assert.Equal((ushort)11, d.PoseSequence);
             Assert.False(RespawnActivatedMsg.TryDecode(new PacketReader(new byte[] { 1 }, 1, 0), out _));
 
             using var h = new SessionHarness(maxPlayers: 2);
-            byte hostGot = 255; ushort hostIdx = 0;
-            h.Host.RespawnPointActivatedReceived += (pid, m) => { hostGot = pid; hostIdx = m.Index; };
+            RespawnActivatedMsg hostGot = null;
+            h.Host.RespawnPointActivatedReceived += (_, m) => hostGot = m;
             var c = h.AddClient(1);
             c.Session.SetReady(true);
             h.Network.DeliverAll();
             Assert.True(h.Host.BeginLoad("SceneX"));
             h.Network.DeliverAll();
 
-            c.Session.SendControl(new RespawnActivatedMsg { PlayerId = 5, Index = 2, X = 1f, Y = 2f, SceneName = "S" }.Encode());
+            var report = new RespawnActivatedMsg { PlayerId = 5, Index = 2, X = 1f, Y = 2f, SceneName = "S", CheckpointId = "100:200", RoundId = h.Host.RoundId };
+            c.Session.SendControl(report.Encode());
             h.Network.DeliverAll();
-            Assert.Equal((byte)1, hostGot); // 身份以隧道分配的 peerId 为准
-            Assert.Equal((ushort)2, hostIdx);
+            Assert.Null(hostGot); // 全局序号仅由房主分配
+            report.Index = 0;
+            c.Session.SendControl(report.Encode());
+            h.Network.DeliverAll();
+            Assert.NotNull(hostGot);
+            Assert.Equal((byte)1, hostGot.PlayerId); // 身份以隧道分配的 peerId 为准
+            Assert.Equal((ushort)0, hostGot.Index);
 
             byte clientGot = 255;
             c.Session.RespawnPointActivatedReceived += pid => clientGot = pid;
-            h.Host.SendControl(1, new RespawnActivatedMsg { PlayerId = 0, Index = 2, X = 1f, Y = 2f, SceneName = "S" }.Encode());
+            h.Host.SendControl(1, new RespawnActivatedMsg { PlayerId = 0, Index = 2, X = 1f, Y = 2f, SceneName = "S", CheckpointId = "100:200", RoundId = h.Host.RoundId }.Encode());
             h.Network.DeliverAll();
             Assert.Equal((byte)0, clientGot);
 
