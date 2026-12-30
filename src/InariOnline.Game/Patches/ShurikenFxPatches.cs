@@ -36,11 +36,12 @@ namespace InariOnline.Game.Patches
         private static void Prefix(PlayerShurikenModule __instance)
         {
             _valid = false;
+            if (!CoopRuntime.InSession || __instance == null) return;
             try
             {
                 var gm = Singleton<GameManager>.Instance;
                 var psm = gm != null ? gm.PlayerStateMachine : null;
-                if (psm == null || __instance == null || psm.ShurikenModule != __instance) return;
+                if (psm == null || psm.ShurikenModule != __instance) return;
                 _start = psm.GetColliderCenter();
                 _valid = true;
             }

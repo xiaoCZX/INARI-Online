@@ -211,7 +211,7 @@ namespace InariOnline.Steam
             SteamMatchmaking.SetLobbyMemberData(lobby, KeyVer, GameBuildCatalog.ModVersion);
             SteamFriends.SetRichPresence("connect", "+connect_lobby " + lobbyId.ToString(CultureInfo.InvariantCulture));
             SteamFriends.SetRichPresence("status", "INARI Online 大厅（等待队友）");
-            SteamGateway.Log($"[Lobby] 大厅已创建 lobby={lobbyId} max={MaxPlayers} public={_pendingPublicLobby} password={HasPassword} nonce={SessionNonce:x16} metadataOk={ok}");
+            SteamGateway.Log($"[Lobby] 大厅已创建 max={MaxPlayers} public={_pendingPublicLobby} metadataOk={ok}");
             tcs.TrySetResult(lobbyId);
             Changed?.Invoke();
         }
@@ -376,7 +376,7 @@ namespace InariOnline.Steam
                     if (string.Equals(cur, want, StringComparison.Ordinal)) continue;
                     bool ok = SteamMatchmaking.SetLobbyData(lobby, key, want);
                     repaired++;
-                    string log = $"[Lobby] 修复大厅元数据 {key}：'{cur}' -> '{want}' ok={ok}";
+                    string log = $"[Lobby] 修复大厅元数据 {key} ok={ok}";
                     if (_lastMetaRepairLog != log)
                     {
                         _lastMetaRepairLog = log;
@@ -385,7 +385,7 @@ namespace InariOnline.Steam
                 }
                 if (repaired == 0) _lastMetaRepairLog = string.Empty;
             }
-            catch (Exception ex) { SteamGateway.LogThrottled("meta-repair", "[Lobby] MaintainHostMetadata 异常：" + ex.Message); }
+            catch (Exception ex) { SteamGateway.LogThrottled("meta-repair", "[Lobby] MaintainHostMetadata 异常：" + ex.GetType().Name); }
         }
 
         // ------------------------------------------------------------------ 客人：加入
@@ -478,7 +478,7 @@ namespace InariOnline.Steam
             SteamMatchmaking.SetLobbyMemberData(lobby, KeyVer, GameBuildCatalog.ModVersion);
             SteamMatchmaking.SetLobbyMemberData(lobby, KeyReady, "0");
             SteamMatchmaking.SetLobbyMemberData(lobby, KeyLoad, "0");
-            SteamGateway.Log($"[Lobby] 已加入大厅 lobby={lobby.m_SteamID} host={hostId} nonce={nonce:x16} state={LobbyState} max={MaxPlayers}");
+            SteamGateway.Log($"[Lobby] 已加入大厅 state={LobbyState} max={MaxPlayers}");
             tcs.TrySetResult(true);
             Changed?.Invoke();
         }
@@ -683,7 +683,7 @@ namespace InariOnline.Steam
                 SteamMatchmaking.SetLobbyMemberData(lobby, KeyVer, GameBuildCatalog.ModVersion);
                 SteamFriends.SetRichPresence("connect", "+connect_lobby " + CurrentLobbyId.ToString(CultureInfo.InvariantCulture));
                 SteamFriends.SetRichPresence("status", "INARI Online 大厅（新房主）");
-                SteamGateway.Log($"[Lobby] 房主迁移：本地成为新房主 lobby={CurrentLobbyId} max={MaxPlayers} public={_isPublicLobby} nonce={SessionNonce:x16} metadataOk={ok}");
+                SteamGateway.Log($"[Lobby] 房主迁移：本地成为新房主 max={MaxPlayers} public={_isPublicLobby} metadataOk={ok}");
                 Changed?.Invoke();
                 return true;
             }
@@ -718,7 +718,7 @@ namespace InariOnline.Steam
                 if (max >= 2) MaxPlayers = max;
             }
             catch (Exception) { }
-            SteamGateway.Log($"[Lobby] 房主迁移：已从大厅元数据发现新房主 {HostSteamId}，nonce={SessionNonce:x16}，准备重新连接");
+            SteamGateway.Log("[Lobby] 房主迁移：已从大厅元数据发现新房主，准备重新连接");
             return true;
         }
 

@@ -7,6 +7,7 @@
     <AssemblyName>InariOnline.Mod</AssemblyName>
     <RootNamespace>InariOnline.Mod</RootNamespace>
     <Deterministic>true</Deterministic>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
     <InariGameDir Condition="'$(InariGameDir)' == '' and '$(INARI_GAME_DIR)' != ''">$(INARI_GAME_DIR)</InariGameDir>
     <InariGameDir Condition="'$(InariGameDir)' == ''">$(MSBuildThisFileDirectory)..\..\Game.bak</InariGameDir>
     <BepInExCoreDir Condition="'$(BepInExCoreDir)' == ''">$(MSBuildThisFileDirectory)..\..\.tools\bepinex\BepInEx\core</BepInExCoreDir>

@@ -1,54 +1,99 @@
-﻿param(
-  [string]$Configuration = "Release",
+[CmdletBinding(DefaultParameterSetName = 'Build')]
+param(
+  [string]$Configuration = 'Release',
+  [string]$DotnetPath,
+  [string]$GameDir = $env:INARI_GAME_DIR,
+  [string]$BepInExCoreDir = $env:BepInExCoreDir,
+  [string]$OutputDir,
   [switch]$SkipTests,
-  [switch]$SkipDeploy
+  [Parameter(ParameterSetName = 'Build')][switch]$SkipDeploy,
+  [Parameter(Mandatory, ParameterSetName = 'TestCopy')][switch]$DeployTestCopy,
+  [Parameter(Mandatory, ParameterSetName = 'Game')][string]$DeployGameDir,
+  [Parameter(ParameterSetName = 'Game')][switch]$ConfirmGameDeploy
 )
-$ErrorActionPreference = "Stop"
-$root = Split-Path $PSScriptRoot
-$localDotnet = Join-Path $root ".tools\dotnet"
-if (Test-Path $localDotnet) { $env:DOTNET_ROOT = $localDotnet; $env:PATH = "$localDotnet;$env:PATH" }
-if (-not $env:INARI_GAME_DIR) { $env:INARI_GAME_DIR = Join-Path $root "Game.bak" }
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'release-files.ps1')
 
-if (-not $SkipTests) {
-  & dotnet test (Join-Path $root "tests\InariOnline.Tests\InariOnline.Tests.csproj") -c $Configuration --nologo
-  if ($LASTEXITCODE -ne 0) { throw "tests failed" }
+if (!$OutputDir) { $OutputDir = Join-Path $root 'dist' }
+$OutputDir = Get-ReleaseOutputPath $OutputDir
+if (!$GameDir) { $GameDir = Join-Path $root 'Game.bak' }
+if (!$BepInExCoreDir) { $BepInExCoreDir = Join-Path $root '.tools/bepinex/BepInEx/core' }
+if (!$DotnetPath) {
+  $DotnetPath = Join-Path $root '.tools/dotnet/dotnet.exe'
+  if (!(Test-Path -LiteralPath $DotnetPath -PathType Leaf)) { $DotnetPath = 'dotnet' }
 }
 
-& dotnet build (Join-Path $root "src\InariOnline.Mod\InariOnline.Mod.csproj") -c $Configuration --nologo
-if ($LASTEXITCODE -ne 0) { throw "build failed" }
-
-$out = Join-Path $root "src\InariOnline.Mod\bin\$Configuration\netstandard2.1"
-$dist = Join-Path $root "dist\InariOnline\BepInEx\plugins\InariOnline"
-if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
-New-Item -ItemType Directory -Force -Path $dist | Out-Null
-
-$files = @(
-  "InariOnline.Mod.dll", "InariOnline.Core.dll", "InariOnline.Transport.dll", "InariOnline.Steam.dll", "InariOnline.Game.dll"
-)
-foreach ($f in $files) {
-  $p = Join-Path $out $f
-  if (Test-Path $p) { Copy-Item $p (Join-Path $dist $f) -Force }
+$deployParent = $null
+if ($DeployGameDir -and !$ConfirmGameDeploy) {
+  throw 'Deployment to -DeployGameDir requires explicit -ConfirmGameDeploy.'
 }
-$liteNet = Join-Path $env:USERPROFILE ".nuget\packages\litenetlib\1.3.5\lib\netstandard2.1\LiteNetLib.dll"
-Copy-Item $liteNet (Join-Path $dist "LiteNetLib.dll") -Force
-Copy-Item (Join-Path $root "assets\fonts\zpix-atlas.png") (Join-Path $dist "zpix-atlas.png") -Force
-Copy-Item (Join-Path $root "assets\fonts\zpix-atlas.tsv") (Join-Path $dist "zpix-atlas.tsv") -Force
-Copy-Item (Join-Path $root "assets\fonts\README.md") (Join-Path $dist "zpix-LICENSE-NOTICE.md") -Force
+if ($DeployTestCopy) { $DeployGameDir = Join-Path $root '.tools/game-run' }
+if ($DeployGameDir) {
+  $targetGame = Get-ReleaseDirectoryPath $DeployGameDir
+  $null = Get-ReleaseFile (Join-Path $targetGame 'Inari.exe')
+  $deployParent = Get-ReleaseDirectoryPath (Join-Path $targetGame 'BepInEx/plugins')
+}
 
-# 白名单断言：禁止任何游戏文件或 Valve 原生库进入发布包
-$forbidden = Get-ChildItem $dist -Recurse -File | Where-Object { $_.Name -match "^(steam_api64?\.dll|Assembly-CSharp.*\.dll|Inari\.Runtime\.dll|Inari\.exe|steam_appid\.txt)$" }
-if ($forbidden) { throw ("forbidden files in dist: " + ($forbidden.Name -join ", ")) }
-
-if (-not $SkipDeploy) {
-  $gameDir = Join-Path $root ".tools\game-run"
-  if (-not (Test-Path $gameDir)) { $gameDir = $env:INARI_GAME_DIR }
-  $deployDir = Join-Path $gameDir "BepInEx\plugins\InariOnline"
-  if ($gameDir -and (Test-Path (Split-Path (Split-Path $deployDir)))) {
-    New-Item -ItemType Directory -Force -Path $deployDir | Out-Null
-    Copy-Item (Join-Path $dist "*") $deployDir -Force
-    Write-Host "Deployed to $deployDir"
-  } else {
-    Write-Host "Skip deploy: no game dir found (set INARI_GAME_DIR)"
+$GameDir = (Resolve-Path -LiteralPath $GameDir).ProviderPath
+$BepInExCoreDir = (Resolve-Path -LiteralPath $BepInExCoreDir).ProviderPath
+$gameManaged = Join-Path $GameDir 'Inari_Data/Managed'
+$modProject = Join-Path $root 'src/InariOnline.Mod/InariOnline.Mod.csproj'
+$gameProject = Join-Path $root 'src/InariOnline.Game/InariOnline.Game.csproj'
+$steamProject = Join-Path $root 'src/InariOnline.Steam/InariOnline.Steam.csproj'
+foreach ($path in @('Inari.exe', 'Inari_Data/boot.config', 'Inari_Data/Plugins/x86_64/steam_api64.dll')) {
+  $null = Get-ReleaseFile (Join-Path $GameDir $path)
+}
+foreach ($project in @($modProject, $gameProject, $steamProject)) {
+  [xml]$projectXml = Get-Content -LiteralPath $project -Raw -Encoding UTF8
+  foreach ($hint in $projectXml.SelectNodes('//Reference/HintPath')) {
+    $reference = $hint.InnerText.Replace('$(InariGameDir)', $GameDir).Replace('$(GameManagedDir)', $gameManaged)
+    $reference = $reference.Replace('$(BepInExCoreDir)', $BepInExCoreDir)
+    $null = Get-ReleaseFile $reference
   }
 }
-Write-Host "Build OK: $dist"
+
+if (!$SkipTests) {
+  & $DotnetPath test (Join-Path $root 'tests/InariOnline.Tests/InariOnline.Tests.csproj') -c $Configuration --nologo
+  if ($LASTEXITCODE -ne 0) { throw "Tests failed (exit $LASTEXITCODE)." }
+}
+
+$compilerOutput = New-ReleaseStage $OutputDir
+$stage = $null
+try {
+  & $DotnetPath build $modProject -c $Configuration --nologo -o $compilerOutput "-p:InariGameDir=$GameDir" "-p:BepInExCoreDir=$BepInExCoreDir"
+  if ($LASTEXITCODE -ne 0) { throw "Build failed (exit $LASTEXITCODE)." }
+
+  $builtDlls = @(Get-ChildItem -LiteralPath $compilerOutput -Force -File -Filter '*.dll' | ForEach-Object { $_.Name })
+  Assert-ReleasePaths -Expected $releaseDlls -Actual $builtDlls
+  $stage = New-ReleaseStage $OutputDir
+  $stagePlugin = Join-Path $stage $releasePluginPath
+  Copy-ReleaseFiles $compilerOutput $stagePlugin $releaseDlls
+  $fontSource = Get-ReleaseDirectoryPath (Join-Path $root 'assets/fonts')
+  Copy-ReleaseFiles $fontSource $stagePlugin $releaseZpixAssets
+  $fontNotice = Get-ReleaseFile (Join-Path $fontSource 'README.md')
+  Copy-Item -LiteralPath $fontNotice.FullName -Destination (Join-Path $stagePlugin $releaseZpixNotice)
+  New-PluginManifest $stagePlugin
+  Assert-PluginManifest $stagePlugin
+  Assert-ReleasePaths -Expected ($releasePluginDirs + $releasePluginPaths) -Actual @(Get-ReleaseTreePaths $stage)
+
+  $dist = Join-Path $OutputDir 'InariOnline'
+  Publish-ReleaseDirectory $stage $dist
+  Write-Host "BUILD OK: $dist"
+} finally {
+  if ($stage) { Remove-ReleaseStage $OutputDir $stage }
+  Remove-ReleaseStage $OutputDir $compilerOutput
+}
+
+if ($deployParent) {
+  $deployStage = New-ReleaseStage $deployParent
+  try {
+    Copy-ReleaseFiles (Join-Path $dist $releasePluginPath) $deployStage $releasePluginFiles
+    Assert-PluginManifest $deployStage
+    $deployTarget = Join-Path $deployParent 'InariOnline'
+    Publish-ReleaseDirectory $deployStage $deployTarget
+    Write-Host "DEPLOY OK: $deployTarget"
+  } finally {
+    Remove-ReleaseStage $deployParent $deployStage
+  }
+}

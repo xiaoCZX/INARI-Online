@@ -165,9 +165,15 @@ namespace InariOnline.Mod
         }
 
         public static bool Attached { get; private set; }
+        public static bool OnlineEntryReady => InariOnlinePlugin.State.OnlineEntryAvailable && Attached && Lobby != null;
         public static bool RelayReady { get; private set; }
         public static string RelayStatus { get; private set; } = "未初始化";
-        public static string Status { get; private set; } = "Steam 连接中…";
+        private static string _status = "Steam 连接中…";
+        public static string Status
+        {
+            get => InariOnlinePlugin.State.OnlineEntryBlockReason ?? _status;
+            private set => _status = value;
+        }
         public static string TunnelInfo { get; private set; } = string.Empty;
         public static bool TunnelReady { get; private set; }
         public static bool HostListening => _snsListener != null && _snsListener.IsListening;
@@ -357,9 +363,9 @@ namespace InariOnline.Mod
         }
         private static readonly List<byte> _voiceJoinedScratch = new List<byte>(4);
 
-        public static bool RoomCoopCutscene => Role == LobbyRole.Host
+        public static bool RoomCoopCutscene => CutsceneSync.Available && (Role == LobbyRole.Host
             ? InariOnlinePlugin.Cfg.CoopCutsceneAllPlayers.Value
-            : (_clientSession != null && _clientSession.Rules != null && _clientSession.Rules.CoopCutsceneAllPlayers);
+            : _clientSession?.Rules?.CoopCutsceneAllPlayers == true);
 
         private static float _nextRelayPoll;
         private static float _clientTunnelStartedAt;
@@ -395,7 +401,7 @@ namespace InariOnline.Mod
         public static List<FriendEntry> GetFriendsForInvite()
         {
             var list = new List<FriendEntry>();
-            if (!Attached) return list;
+            if (!OnlineEntryReady) return list;
             try
             {
                 int count = SteamFriends.GetFriendCount(EFriendFlags.k_EFriendFlagImmediate);
@@ -455,7 +461,7 @@ namespace InariOnline.Mod
         /// <summary>不依赖 Steam 覆盖层：通过 InviteUserToGame 发送带 "+connect_lobby" 的邀请，对方在 Steam 中接受后游戏会收到回调或带参数启动。</summary>
         public static bool InviteFriend(ulong steamId)
         {
-            if (!Attached || Lobby == null || Lobby.Role != LobbyRole.Host || Lobby.CurrentLobbyId == 0)
+            if (!OnlineEntryReady || Lobby.Role != LobbyRole.Host || Lobby.CurrentLobbyId == 0)
             {
                 LastInviteMessage = "请先创建房间";
                 return false;
@@ -466,7 +472,7 @@ namespace InariOnline.Mod
                 bool ok = SteamFriends.InviteUserToGame(new CSteamID(steamId), connect);
                 string name = SteamFriends.GetFriendPersonaName(new CSteamID(steamId));
                 LastInviteMessage = ok ? $"已向 {name} 发送邀请，等待对方接受…" : $"邀请发送失败（{name} 可能离线）";
-                InariOnlinePlugin.Log.LogInfo($"[Lobby] InviteUserToGame({steamId}) ok={ok} connect=\"{connect}\"");
+                InariOnlinePlugin.Log.LogInfo($"[Lobby] Steam 好友邀请发送结果 ok={ok}");
                 return ok;
             }
             catch (Exception ex)
@@ -488,7 +494,7 @@ namespace InariOnline.Mod
                         ulong.TryParse(args[i + 1], NumberStyles.None, CultureInfo.InvariantCulture, out var lobbyId) && lobbyId != 0)
                     {
                         _pendingLaunchLobbyId = lobbyId;
-                        InariOnlinePlugin.Log.LogInfo($"[Online] 启动参数携带邀请大厅：{lobbyId}");
+                        InariOnlinePlugin.Log.LogInfo("[Online] 启动参数携带 Steam 大厅邀请");
                         break;
                     }
                 }
@@ -507,7 +513,8 @@ namespace InariOnline.Mod
         private static SessionRules BuildRules()
         {
             var cfg = InariOnlinePlugin.Cfg;
-            return SessionRules.FromOptions(cfg.MaxPlayers.Value, cfg.DeathMode.Value, cfg.BuildPenaltyOptions(), cfg.BuildCatchUpOptions(), cfg.BuildBalanceOptions(), cfg.CoopCutsceneAllPlayers.Value);
+            return SessionRules.FromOptions(cfg.MaxPlayers.Value, cfg.DeathMode.Value, cfg.BuildPenaltyOptions(),
+                cfg.BuildCatchUpOptions(), cfg.BuildBalanceOptions(), CutsceneSync.Available && cfg.CoopCutsceneAllPlayers.Value);
         }
 
         public static bool IsMainMenuSceneLoaded()
@@ -1728,7 +1735,7 @@ namespace InariOnline.Mod
                 CoopRuntime.Rules = newRules;
                 RebuildCatchUpEngine(newRules);
                 try { InariOnline.Game.Coop.CoopBalanceRuntime.RefreshAllInScene(); } catch (Exception) { }
-                InariOnlinePlugin.Log.LogInfo("[Session] 房主更新房间规则并已实时下发给客人（全员共同剧情=" + (InariOnlinePlugin.Cfg.CoopCutsceneAllPlayers.Value ? "开" : "关") + "）");
+                InariOnlinePlugin.Log.LogInfo("[Session] 房主更新房间规则并已实时下发给客人（全员共同剧情=" + (RoomCoopCutscene ? "开" : "关") + "）");
             }
         }
 
@@ -1786,14 +1793,10 @@ namespace InariOnline.Mod
         public static void Poll()
         {
             CoopClientGame.PollGuestSaveCleanup();
-            var gate = InariOnlinePlugin.State.Gate;
-            if (gate == null || !gate.OnlineAllowed) return; // 版本门禁未通过：不接触 Steam 联机接口
+            if (!InariOnlinePlugin.State.OnlineEntryAvailable) return;
 
-            if (!Attached)
-            {
-                TryAttach();
-                if (!Attached) return;
-            }
+            if (!Attached) TryAttach();
+            if (!OnlineEntryReady) return;
 
             SteamGateway.Pump();
             CoopRemotePlayerView.Tick(); // 客人端房主镜像位置插值（每帧平滑）
@@ -1828,7 +1831,7 @@ namespace InariOnline.Mod
             {
                 ulong lobbyId = _pendingLaunchLobbyId.Value;
                 _pendingLaunchLobbyId = null;
-                InariOnlinePlugin.Log.LogInfo($"[Online] 处理启动参数邀请，加入大厅 {lobbyId}");
+                InariOnlinePlugin.Log.LogInfo("[Online] 正在处理启动参数中的 Steam 大厅邀请");
                 JoinFromUi(lobbyId);
             }
 
@@ -1965,9 +1968,10 @@ namespace InariOnline.Mod
                 {
                     if (Time.unscaledTime > _pendingRemoteCutsceneUntil)
                     {
+                        InariOnlinePlugin.Log.LogWarning($"[Cutscene] 等待本地场景就绪超时，未补播剧情 {_pendingRemoteCutsceneKey}");
                         _pendingRemoteCutsceneKey = null;
                     }
-                    else if (hasTempSave && CutsceneSync.PlayRemote(_pendingRemoteCutsceneKey))
+                    else if (hasTempSave && CutsceneSync.PlayRemote(_pendingRemoteCutsceneKey, pendingRetry: true))
                     {
                         InariOnlinePlugin.Log.LogInfo($"[Cutscene] 场景就绪后已补播房主同步剧情 {_pendingRemoteCutsceneKey}");
                         _pendingRemoteCutsceneKey = null;
@@ -2045,16 +2049,17 @@ namespace InariOnline.Mod
                 };
                 Lobby = new SteamLobbyService(state.Fingerprint.ShortTag);
                 Lobby.InviteJoinRequested += OnInviteJoinRequested;
-                Attached = true;
                 _personaCallback = Callback<PersonaStateChange_t>.Create(OnPersonaStateChanged);
-                ParseLaunchArgsOnce();
                 SteamGateway.RequestRelayAccess(out var relayText);
                 RelayStatus = relayText;
                 Status = "Steam 已就绪";
-                InariOnlinePlugin.Log.LogInfo($"[Online] Steam 已附着：appId={SteamGateway.AppId} steamId={SteamGateway.LocalSteamId} persona={SteamGateway.LocalPersonaName} overlay={SteamGateway.IsOverlayEnabled} relay={relayText}");
+                InariOnlinePlugin.Log.LogInfo($"[Online] Steam 已附着：appId={SteamGateway.AppId} overlay={SteamGateway.IsOverlayEnabled} relay={relayText}");
+                Attached = true;
+                ParseLaunchArgsOnce();
             }
             catch (Exception ex)
             {
+                DisposeLobby();
                 Status = "Steam 附着失败：" + ex.Message;
                 InariOnlinePlugin.Log.LogError("[Online] Steam 附着失败：" + ex);
             }
@@ -2080,6 +2085,7 @@ namespace InariOnline.Mod
 
         private static void OnInviteJoinRequested(ulong lobbyId)
         {
+            if (!OnlineEntryReady) return;
             if (_kickedLobbyId != 0 && lobbyId == _kickedLobbyId)
             {
                 // 房主重新邀请：解除本地“已踢出”拦截
@@ -2099,7 +2105,7 @@ namespace InariOnline.Mod
 
         public static async void HostFromUi()
         {
-            if (Busy || !Attached) return;
+            if (!OnlineEntryReady || Busy || Role != LobbyRole.None) return;
             Busy = true;
             try
             {
@@ -2113,6 +2119,7 @@ namespace InariOnline.Mod
                 Exception lastError = null;
                 for (int attempt = 0; attempt < 2; attempt++)
                 {
+                    if (!OnlineEntryReady) return;
                     try
                     {
                         id = await Lobby.HostAsync(InariOnlinePlugin.Cfg.MaxPlayers.Value, publicLobby: _roomIsPublic, allowLateJoin: true, roomPassword: _roomPassword);
@@ -2133,16 +2140,11 @@ namespace InariOnline.Mod
                     }
                 }
                 if (lastError != null) throw lastError;
+                if (!OnlineEntryReady) return;
                 try
                 {
                     StartHostTunnel();
                     Status = HostListening ? $"大厅已就绪（2 人合作）：{id}" : $"大厅已创建（{id}），但 P2P 监听失败";
-                try
-                {
-                    var lb = new CSteamID(id);
-                    InariOnlinePlugin.Log.LogInfo($"[Lobby] 房主大厅元数据：proto={SteamMatchmaking.GetLobbyData(lb, SteamLobbyService.KeyProto)} mod={SteamMatchmaking.GetLobbyData(lb, SteamLobbyService.KeyMod)} game={SteamMatchmaking.GetLobbyData(lb, SteamLobbyService.KeyGame)} mode={SteamMatchmaking.GetLobbyData(lb, SteamLobbyService.KeyMode)} join={SteamMatchmaking.GetLobbyData(lb, SteamLobbyService.KeyJoin)} vis={SteamMatchmaking.GetLobbyData(lb, SteamLobbyService.KeyVis)} host={SteamMatchmaking.GetLobbyData(lb, SteamLobbyService.KeyHost)} nonce={SteamMatchmaking.GetLobbyData(lb, SteamLobbyService.KeyNonce)} max={SteamMatchmaking.GetLobbyData(lb, SteamLobbyService.KeyMax)} pw={(string.IsNullOrEmpty(SteamMatchmaking.GetLobbyData(lb, SteamLobbyService.KeyPw)) ? "无" : "有")}");
-                }
-                catch (Exception) { }
                 }
                 catch (Exception ex)
                 {
@@ -2161,7 +2163,7 @@ namespace InariOnline.Mod
 
         public static async void SearchFromUi()
         {
-            if (Busy || !Attached) return;
+            if (!OnlineEntryReady || Busy) return;
             Busy = true;
             try
             {
@@ -2180,7 +2182,7 @@ namespace InariOnline.Mod
 
         public static async void JoinFromUi(ulong lobbyId, string password = null)
         {
-            if (Busy || !Attached) return;
+            if (!OnlineEntryReady || Busy) return;
             if (Lobby.Role != LobbyRole.None)
             {
                 Status = "已在会话中，请先离开";
@@ -2193,7 +2195,7 @@ namespace InariOnline.Mod
                 LeaveLocalSession();
                 Status = $"正在加入大厅 {lobbyId}…";
                 await Lobby.JoinAsync(lobbyId, password);
-                if (Lobby.Role == LobbyRole.Guest)
+                if (OnlineEntryReady && Lobby.Role == LobbyRole.Guest)
                 {
                     if (_kickedLobbyId != 0 && lobbyId != _kickedLobbyId) _kickedLobbyId = 0;
                     StartClientTunnel();
@@ -2217,7 +2219,7 @@ namespace InariOnline.Mod
 
         public static void InviteFromUi()
         {
-            if (Lobby == null || Lobby.Role != LobbyRole.Host) return;
+            if (!OnlineEntryReady || Lobby.Role != LobbyRole.Host) return;
             Lobby.OpenInviteDialog();
             if (!SteamGateway.IsOverlayEnabled) Status = "Steam 覆盖层未启用：请用“复制大厅 ID”发给好友";
         }
@@ -2851,7 +2853,7 @@ namespace InariOnline.Mod
             _clientSession.BaselineApplied += bytes => InariOnlinePlugin.Log.LogInfo($"[Session] 客人收到基线 {bytes.Length} 字节");
             _clientSession.CutsceneSyncReceived += msg =>
             {
-                if (msg == null || msg.Action != 0 || string.IsNullOrEmpty(msg.Key)) return;
+                if (!CutsceneSync.Available || msg == null || msg.Action != 0 || string.IsNullOrEmpty(msg.Key)) return;
                 if (_clientGame?.HasActiveTempSave != true || !CutsceneSync.PlayRemote(msg.Key))
                 {
                     // 客人可能还在加载新存档场景：暂存该剧情 key，等场景就绪后重试播放（避免错过房主开篇 CG 的同步）
@@ -3033,7 +3035,7 @@ namespace InariOnline.Mod
             ClearCatchUpUi();
             TunnelReady = false;
             TunnelInfo = $"ClientPump 本地端口 {_clientPump.ListenPort} · 正在连接房主 {Lobby.HostSteamId}";
-            InariOnlinePlugin.Log.LogInfo($"[Tunnel] 客人隧道已启动：host={Lobby.HostSteamId} lobby={Lobby.CurrentLobbyId} nonce={Lobby.SessionNonce:x16} pumpPort={_clientPump.ListenPort} forceRelay={InariOnlinePlugin.Cfg.ForceRelay.Value}");
+            InariOnlinePlugin.Log.LogInfo($"[Tunnel] 客人隧道已启动：pumpPort={_clientPump.ListenPort} forceRelay={InariOnlinePlugin.Cfg.ForceRelay.Value}");
         }
 
         private static void OnClientPumpOpened(PlayerIdValue playerId, string token)
@@ -3190,9 +3192,17 @@ namespace InariOnline.Mod
             try { Lobby?.Leave(); } catch { }
             LeaveLocalSession();
             CoopClientGame.PollGuestSaveCleanup();
+            DisposeLobby();
+        }
+
+        private static void DisposeLobby()
+        {
+            Attached = false;
+            _pendingLaunchLobbyId = null;
+            try { _personaCallback?.Dispose(); } catch { }
+            _personaCallback = null;
             try { Lobby?.Dispose(); } catch { }
             Lobby = null;
-            Attached = false;
         }
 
         private static ulong NewNonce()

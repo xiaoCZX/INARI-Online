@@ -1,4 +1,6 @@
+using System;
 using System.Collections.Generic;
+using System.Reflection;
 using DHUtil.DamageReaction;
 using HarmonyLib;
 using InariOnline.Core.Rules;
@@ -12,11 +14,35 @@ namespace InariOnline.Game.Patches
         private static float _lastWarnLogTime = -10f;
         private static string _lastDenyKey = string.Empty;
 
-        /// <summary>RequestShuriken 之后：若目标身上的 WeakPoint 层数增加了，就把这次新增的记号归属到苦无的投掷者。</summary>
-        public static void AfterMarkAttempt(WeaktableCharacterInGameEntity target, ShurikenObject shuriken, int weakPointBefore)
+        public static int? CaptureWeakPoint<T>(ShurikenComponent<T> shuriken) where T : WeaktableCharacterInGameEntity
         {
-            if (!CoopRuntime.AuthoritativeMarkRules || target == null) return;
-            int after = target.EnemyWeakPointComponent.WeakPoint;
+            if (!CoopRuntime.AuthoritativeMarkRules || shuriken == null) return null;
+            try
+            {
+                var target = shuriken.Owner;
+                var weakPoint = target != null ? target.EnemyWeakPointComponent : null;
+                return weakPoint != null ? weakPoint.WeakPoint : (int?)null;
+            }
+            catch (Exception ex)
+            {
+                WarnThrottled("[Marks] 读取记号层数失败：" + ex.Message);
+                return null;
+            }
+        }
+
+        public static void TrackMark<T>(ShurikenComponent<T> shuriken, int? weakPointBefore) where T : WeaktableCharacterInGameEntity
+        {
+            if (!CoopRuntime.AuthoritativeMarkRules || shuriken == null || !weakPointBefore.HasValue) return;
+            try { AfterMarkAttempt(shuriken.Owner, shuriken.ShurikenObject, weakPointBefore.Value); }
+            catch (Exception ex) { WarnThrottled("[Marks] 记录记号失败：" + ex.Message); }
+        }
+
+        /// <summary>RequestShuriken 之后：若目标身上的 WeakPoint 层数增加了，就把这次新增的记号归属到苦无的投掷者。</summary>
+        private static void AfterMarkAttempt(WeaktableCharacterInGameEntity target, ShurikenObject shuriken, int weakPointBefore)
+        {
+            var weakPoint = target != null ? target.EnemyWeakPointComponent : null;
+            if (weakPoint == null) return;
+            int after = weakPoint.WeakPoint;
             if (after <= weakPointBefore) return; // 被 Buff 拦截、已满 3 层、或目标已死亡重置
 
             var thrower = shuriken != null ? shuriken.PlayerInGameEntity : null;
@@ -79,45 +105,44 @@ namespace InariOnline.Game.Patches
     }
 
     /// <summary>敌人：客人瞬移到扎在敌人身上的己方苦无时，原生逻辑调用 RequestShuriken 加 1 层 WeakPoint；在此记录投掷者。</summary>
-    [HarmonyPatch(typeof(EnemyShurikenComponent), nameof(EnemyShurikenComponent.RequestShuriken))]
+    [HarmonyPatch]
     internal static class Patch_EnemyShuriken_RequestShuriken
     {
-        private static void Prefix(EnemyShurikenComponent __instance, out int __state)
-        {
-            __state = __instance != null && __instance.Owner != null ? __instance.Owner.EnemyWeakPointComponent.WeakPoint : 0;
-        }
+        private static MethodBase TargetMethod() => PatchRegistry.RequireTarget(typeof(EnemyShurikenComponent),
+            nameof(EnemyShurikenComponent.RequestShuriken), false, typeof(ShurikenComponent.ShurikenInfo));
 
-        private static void Postfix(EnemyShurikenComponent __instance, int __state)
-        {
-            if (!CoopRuntime.AuthoritativeMarkRules || __instance == null) return;
-            MarkHookLogic.AfterMarkAttempt(__instance.Owner, __instance.ShurikenObject, __state);
-        }
+        private static void Prefix(EnemyShurikenComponent __instance, out int? __state) =>
+            __state = MarkHookLogic.CaptureWeakPoint(__instance);
+
+        private static void Postfix(EnemyShurikenComponent __instance, int? __state) =>
+            MarkHookLogic.TrackMark(__instance, __state);
     }
 
     /// <summary>Boss：与敌人相同。</summary>
-    [HarmonyPatch(typeof(BossShurikenComponent), nameof(BossShurikenComponent.RequestShuriken))]
+    [HarmonyPatch]
     internal static class Patch_BossShuriken_RequestShuriken
     {
-        private static void Prefix(BossShurikenComponent __instance, out int __state)
-        {
-            __state = __instance != null && __instance.Owner != null ? __instance.Owner.EnemyWeakPointComponent.WeakPoint : 0;
-        }
+        private static MethodBase TargetMethod() => PatchRegistry.RequireTarget(typeof(BossShurikenComponent),
+            nameof(BossShurikenComponent.RequestShuriken), false, typeof(ShurikenComponent.ShurikenInfo));
 
-        private static void Postfix(BossShurikenComponent __instance, int __state)
-        {
-            if (!CoopRuntime.AuthoritativeMarkRules || __instance == null) return;
-            MarkHookLogic.AfterMarkAttempt(__instance.Owner, __instance.ShurikenObject, __state);
-        }
+        private static void Prefix(BossShurikenComponent __instance, out int? __state) =>
+            __state = MarkHookLogic.CaptureWeakPoint(__instance);
+
+        private static void Postfix(BossShurikenComponent __instance, int? __state) =>
+            MarkHookLogic.TrackMark(__instance, __state);
     }
 
     /// <summary>记号因超时/阶段结束被游戏重置时，清空归属表。</summary>
-    [HarmonyPatch(typeof(EnemyWeakPointComponent), nameof(EnemyWeakPointComponent.ResetWeakPoint))]
+    [HarmonyPatch]
     internal static class Patch_EnemyWeakPoint_Reset
     {
+        private static MethodBase TargetMethod() => PatchRegistry.RequireTarget(typeof(EnemyWeakPointComponent),
+            nameof(EnemyWeakPointComponent.ResetWeakPoint), false, typeof(void));
+
         private static void Postfix(EnemyWeakPointComponent __instance)
         {
-            if (!CoopRuntime.InSession) return;
-            MarkHookLogic.ResetFor(__instance);
+            try { MarkHookLogic.ResetFor(__instance); }
+            catch (Exception ex) { MarkHookLogic.WarnThrottled("[Marks] 重置记号失败：" + ex.Message); }
         }
     }
 
@@ -125,18 +150,32 @@ namespace InariOnline.Game.Patches
     /// 引爆资格（房主权威）：目标身上有记号时，只有在该目标身上拥有至少 1 个记号的玩家才能引爆；
     /// 引爆成功后清空该目标的全部记号归属。没有记号记录时保持原版行为（例如单机或非玩家来源）。
     /// </summary>
-    [HarmonyPatch(typeof(DamageReactionModule), nameof(DamageReactionModule.TriggerWeakPointExplosion))]
+    [HarmonyPatch]
     internal static class Patch_DamageReaction_TriggerWeakPointExplosion
     {
-        private static bool Prefix(IDamageReactionHost host, IReadOnlyDictionary<int, WeakPointExplosionEntry> table, DamageSender sender)
+        private static MethodBase TargetMethod() => PatchRegistry.RequireTarget(typeof(DamageReactionModule),
+            nameof(DamageReactionModule.TriggerWeakPointExplosion), true, typeof(void), typeof(IDamageReactionHost),
+            typeof(IReadOnlyDictionary<int, WeakPointExplosionEntry>), typeof(DamageSender));
+
+        private static bool Prefix(IDamageReactionHost __0, IReadOnlyDictionary<int, WeakPointExplosionEntry> __1, DamageSender __2)
         {
-            if (!CoopRuntime.AuthoritativeMarkRules) return true;
+            if (!CoopRuntime.AuthoritativeMarkRules || __0 == null || __1 == null || __2 == null) return true;
+            try { return CanDetonate(__0, __2); }
+            catch (Exception ex)
+            {
+                MarkHookLogic.WarnThrottled("[Marks] 引爆判定失败：" + ex.Message);
+                return true;
+            }
+        }
+
+        private static bool CanDetonate(IDamageReactionHost host, DamageSender sender)
+        {
             var target = host as InGameEntity;
             if (target == null) return true;
             uint targetId = CoopRuntime.EntityIds.GetId(target);
             if (CoopRuntime.Marks.Count(targetId) == 0) return true; // 没有归属记录：不额外限制
 
-            var attackerEntity = sender != null ? sender.Source as PlayerInGameEntity : null;
+            var attackerEntity = sender.Source as PlayerInGameEntity;
             PlayerId attacker = default;
             bool resolved = false;
             if (attackerEntity != null)

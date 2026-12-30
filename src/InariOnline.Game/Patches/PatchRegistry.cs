@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
 using HarmonyLib;
+using InariOnline.Game.Coop;
 
 namespace InariOnline.Game.Patches
 {
@@ -16,25 +19,13 @@ namespace InariOnline.Game.Patches
 
     public sealed class PatchReport
     {
-        public List<PatchStatus> Entries { get; } = new List<PatchStatus>();
-        public bool AllRequiredApplied
-        {
-            get
-            {
-                foreach (var e in Entries)
-                    if (e.Required && !e.Applied) return false;
-                return true;
-            }
-        }
-        public int AppliedCount
-        {
-            get
-            {
-                int n = 0;
-                foreach (var e in Entries) if (e.Applied) n++;
-                return n;
-            }
-        }
+        private readonly List<PatchStatus> _entries = new List<PatchStatus>();
+        public IReadOnlyList<PatchStatus> Entries => _entries;
+        public int RequiredCount => _entries.Count(e => e.Required);
+        public int RequiredAppliedCount => _entries.Count(e => e.Required && e.Applied);
+        public bool AllRequiredApplied => RequiredCount > 0 && RequiredAppliedCount == RequiredCount;
+        public int AppliedCount => _entries.Count(e => e.Applied);
+        internal void Add(PatchStatus status) => _entries.Add(status);
     }
 
     /// <summary>
@@ -80,6 +71,19 @@ namespace InariOnline.Game.Patches
             new Descriptor { Name = "PlayerShurikenModule.ShurikenTeleport coop fx (optional)", PatchType = typeof(Patch_PlayerShurikenModule_ShurikenTeleport_CoopFx), Required = false },
         };
 
+        internal static MethodInfo RequireTarget(Type type, string name, bool isStatic, Type returnType, params Type[] parameters)
+        {
+            var flags = BindingFlags.DeclaredOnly | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.ExactBinding
+                | (isStatic ? BindingFlags.Static : BindingFlags.Instance);
+            var method = type.GetMethod(name, flags, null, parameters, null);
+            if (method == null || method.IsAbstract || method.IsGenericMethod || method.ReturnType != returnType)
+            {
+                string signature = string.Join(", ", parameters.Select(p => p.Name));
+                throw new MissingMethodException($"Expected {returnType.Name} {type.FullName}.{name}({signature})");
+            }
+            return method;
+        }
+
         public static PatchReport ApplyAll(Harmony harmony)
         {
             var report = new PatchReport();
@@ -90,17 +94,20 @@ namespace InariOnline.Game.Patches
                 {
                     var processor = harmony.CreateClassProcessor(d.PatchType);
                     var methods = processor.Patch();
-                    status.PatchedMethodCount = methods != null ? methods.Count : 0;
-                    status.Applied = status.PatchedMethodCount > 0;
-                    if (!status.Applied) status.Error = "no methods patched";
+                    status.PatchedMethodCount = methods?.Count(m => m != null) ?? 0;
+                    status.Applied = status.PatchedMethodCount == 1;
+                    if (!status.Applied) status.Error = $"expected one patched method, got {status.PatchedMethodCount}";
                 }
                 catch (Exception ex)
                 {
                     status.Applied = false;
-                    status.Error = ex.GetType().Name + ": " + ex.Message;
+                    var cause = ex.GetBaseException();
+                    status.Error = cause.GetType().Name + ": " + cause.Message;
                 }
-                report.Entries.Add(status);
-                CoopLog.I($"[Patch] {(status.Applied ? "OK" : "MISSING")} {d.Name}" + (status.Error != null ? " -> " + status.Error : string.Empty));
+                report.Add(status);
+                if (d.PatchType == typeof(Patch_TimelineModulePlayer_Play)) CutsceneSync.Available = status.Applied;
+                if (status.Applied) CoopLog.I($"[Patch] OK {d.Name}");
+                else CoopLog.W($"[Patch] {(d.Required ? "REQUIRED" : "OPTIONAL")} {d.Name} -> {status.Error}");
             }
             return report;
         }

@@ -10,7 +10,7 @@ namespace InariOnline.Mod
 {
     /// <summary>
     /// Zpix（最像素）位图字体渲染器：加载由 tools/bake_zpix_atlas.py 预烘焙的 12px 字形图集（PNG + TSV），
-    /// 用 GUI.DrawTextureWithTexCoords 逐字绘制。不依赖系统字体安装，也不使用 Unity 动态字体（Unity 6 下动态字体在 IMGUI 中不可靠）。
+    /// 用 GUI.DrawTextureWithTexCoords 逐字绘制。缺少图集时改用系统字体。
     /// 支持最小富文本：&lt;color=#RRGGBB&gt;…&lt;/color&gt;、换行与按宽度自动折行（英文按字符折行）。
     /// </summary>
     public sealed class ZpixBitmapFont
@@ -38,6 +38,7 @@ namespace InariOnline.Mod
         private Texture2D _atlas;
         private int _atlasW, _atlasH;
         private Glyph _missing;
+        private GUIStyle _fallbackStyle;
 
         public static ZpixBitmapFont Load()
         {
@@ -55,7 +56,7 @@ namespace InariOnline.Mod
                 string tsv = Path.Combine(dir, "zpix-atlas.tsv");
                 if (!File.Exists(png) || !File.Exists(tsv))
                 {
-                    Status = "缺少 zpix-atlas.png / zpix-atlas.tsv，回退默认字体";
+                    Status = "缺少 Zpix 位图图集，回退系统字体";
                     return;
                 }
                 var tex = new Texture2D(2, 2, TextureFormat.RGBA32, false)
@@ -141,12 +142,14 @@ namespace InariOnline.Mod
 
         public float MeasureHeight(string text, int scale, float maxWidth)
         {
-            if (!Ready) return 40f;
+            if (!Ready)
+                return FallbackStyle(scale, true).CalcHeight(new GUIContent(StripTags(text)), Mathf.Max(1f, maxWidth));
             return Wrap(text, scale, maxWidth, Color.white).Count * LineHeight(scale);
         }
 
         public float MeasureWidth(string text, int scale)
         {
+            if (!Ready) return FallbackStyle(scale, false).CalcSize(new GUIContent(StripTags(text))).x;
             float w = 0f;
             foreach (var t in Tokenize(text ?? string.Empty, Color.white))
             {
@@ -154,6 +157,23 @@ namespace InariOnline.Mod
                 w += Adv(t.Ch, scale);
             }
             return w;
+        }
+
+        private GUIStyle FallbackStyle(int scale, bool wrap)
+        {
+            if (_fallbackStyle == null)
+            {
+                _fallbackStyle = new GUIStyle { clipping = TextClipping.Clip };
+                try
+                {
+                    _fallbackStyle.font = Font.CreateDynamicFontFromOSFont(
+                        new[] { "Microsoft YaHei", "Microsoft JhengHei", "SimHei", "SimSun", "Arial" }, GlyphHeight * 2);
+                }
+                catch (Exception) { }
+            }
+            _fallbackStyle.fontSize = GlyphHeight * scale;
+            _fallbackStyle.wordWrap = wrap;
+            return _fallbackStyle;
         }
 
         private static List<Token> Tokenize(string text, Color baseColor)
@@ -286,8 +306,12 @@ namespace InariOnline.Mod
         {
             if (!Ready)
             {
-                GUI.Label(new Rect(x, y, maxWidth, 40f), StripTags(text ?? string.Empty));
-                return 40f;
+                var style = FallbackStyle(scale, true);
+                style.normal.textColor = baseColor;
+                var content = new GUIContent(StripTags(text));
+                float height = style.CalcHeight(content, Mathf.Max(1f, maxWidth));
+                GUI.Label(new Rect(x, y, maxWidth, height), content, style);
+                return height;
             }
             var lines = Wrap(text, scale, maxWidth, baseColor);
             float cy = y;
@@ -305,8 +329,13 @@ namespace InariOnline.Mod
         {
             if (!Ready)
             {
-                GUI.Label(new Rect(x, y, maxWidth, 24f), StripTags(text ?? string.Empty));
-                return maxWidth;
+                var style = FallbackStyle(scale, false);
+                style.normal.textColor = baseColor;
+                var content = new GUIContent(StripTags(text));
+                float width = style.CalcSize(content).x;
+                if (maxWidth > 0f) width = Mathf.Min(width, maxWidth);
+                GUI.Label(new Rect(x, y, width, LineHeight(scale)), content, style);
+                return width;
             }
             var tokens = Tokenize(text ?? string.Empty, baseColor);
             float w = 0f;

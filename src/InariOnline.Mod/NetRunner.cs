@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using InariOnline.Core.GameBuild;
 using InariOnline.Core.Protocol;
 using InariOnline.Core.Rules;
 using InariOnline.Game;
@@ -179,7 +178,7 @@ namespace InariOnline.Mod
                 if (!_loggedFirstMouseEvent)
                 {
                     _loggedFirstMouseEvent = true;
-                    InariOnlinePlugin.Log.LogInfo($"[UI] InputSystem 鼠标事件已进入拦截器：type={kind} hasButtons={hasButtons} hasPos={hasPos}");
+                    InariOnlinePlugin.Log.LogDebug($"[UI] InputSystem 鼠标事件已进入拦截器：type={kind} hasButtons={hasButtons} hasPos={hasPos}");
                 }
                 const ushort LrmMask = 0x7; // left/right/middle
                 ushort prev = _lastMouseButtons;
@@ -207,7 +206,7 @@ namespace InariOnline.Mod
                     if ((_f8Mode != 0 || _showOverlay || _promptActive) && Time.unscaledTime >= _nextHijackLogAt)
                     {
                         _nextHijackLogAt = Time.unscaledTime + 1f;
-                        InariOnlinePlugin.Log.LogInfo($"[UI] 鼠标按键按下但未命中劫持区域：buttons={cur} type={kind} mode={_f8Mode} guiPos={_lastGuiMousePos.x:0},{_lastGuiMousePos.y:0} hasGui={_hasGuiMousePos} evPos={evPos.x:0},{evPos.y:0} lobby={_lobbyRect} settings={_settingsRect}");
+                        InariOnlinePlugin.Log.LogDebug($"[UI] 鼠标按键按下但未命中劫持区域：buttons={cur} type={kind} mode={_f8Mode} guiPos={_lastGuiMousePos.x:0},{_lastGuiMousePos.y:0} hasGui={_hasGuiMousePos} evPos={evPos.x:0},{evPos.y:0} lobby={_lobbyRect} settings={_settingsRect}");
                     }
                     return;
                 }
@@ -217,7 +216,7 @@ namespace InariOnline.Mod
                 if (Time.unscaledTime >= _nextHijackLogAt)
                 {
                     _nextHijackLogAt = Time.unscaledTime + 1f;
-                    InariOnlinePlugin.Log.LogInfo($"[UI] 已在 InputSystem 事件层劫持鼠标按键 {pressed}（{kind}）：mode={_f8Mode} guiPos={_lastGuiMousePos.x:0},{_lastGuiMousePos.y:0} lobby={_lobbyRect} settings={_settingsRect} overlay={_showOverlay}");
+                    InariOnlinePlugin.Log.LogDebug($"[UI] 已在 InputSystem 事件层劫持鼠标按键 {pressed}（{kind}）：mode={_f8Mode} guiPos={_lastGuiMousePos.x:0},{_lastGuiMousePos.y:0} lobby={_lobbyRect} settings={_settingsRect} overlay={_showOverlay}");
                 }
             }
             catch (Exception) { }
@@ -264,7 +263,7 @@ namespace InariOnline.Mod
         {
             if (Time.unscaledTime < _nextHijackLogAt) return;
             _nextHijackLogAt = Time.unscaledTime + 1f;
-            InariOnlinePlugin.Log.LogInfo($"[UI] 已劫持鼠标{kind}：mode={_f8Mode} guiPos={_lastGuiMousePos.x:0},{_lastGuiMousePos.y:0} lobby={_lobbyRect} settings={_settingsRect} overlay={_showOverlay}");
+            InariOnlinePlugin.Log.LogDebug($"[UI] 已劫持鼠标{kind}：mode={_f8Mode} guiPos={_lastGuiMousePos.x:0},{_lastGuiMousePos.y:0} lobby={_lobbyRect} settings={_settingsRect} overlay={_showOverlay}");
         }
 
         private static float RawButtonValue(UnityEngine.InputSystem.Controls.ButtonControl button)
@@ -324,17 +323,17 @@ namespace InariOnline.Mod
             }
 
             OnlineRuntime.Poll();
-            UpdateCloneExperiment(kb);
+            if (InariOnlinePlugin.State.OnlineEntryAvailable) UpdateCloneExperiment(kb);
 
             // 联机面板打开且未在房间中：定时刷新公开房间列表（实时显示人数/密码标记）
-            if (_f8Mode == 1 && OnlineRuntime.Role == LobbyRole.None && OnlineRuntime.Attached
+            if (_f8Mode == 1 && OnlineRuntime.Role == LobbyRole.None && OnlineRuntime.OnlineEntryReady
                 && !OnlineRuntime.Busy && Time.unscaledTime >= _nextSearchRefresh)
             {
                 _nextSearchRefresh = Time.unscaledTime + 6f;
                 OnlineRuntime.SearchFromUi();
             }
 
-            if (InariOnlinePlugin.Cfg.AutoHostLobby.Value && !_autoHostTried && OnlineRuntime.Attached && !OnlineRuntime.Busy && OnlineRuntime.Role == LobbyRole.None)
+            if (InariOnlinePlugin.Cfg.AutoHostLobby.Value && !_autoHostTried && OnlineRuntime.OnlineEntryReady && !OnlineRuntime.Busy && OnlineRuntime.Role == LobbyRole.None)
             {
                 _autoHostTried = true;
                 InariOnlinePlugin.Log.LogInfo("[Online] AutoHostLobby 测试开关：自动创建大厅");
@@ -1062,13 +1061,13 @@ namespace InariOnline.Mod
                 Box(0f, ref y, W, Gold("【提示】" + _toast));
             }
 
-            if (plugin.Gate == null || !plugin.Gate.OnlineAllowed)
+            if (!plugin.OnlineEntryAvailable)
             {
-                Box(0f, ref y, W, "当前游戏版本暂不支持联机。", "请等待模组更新；单机游戏不受影响。");
+                Box(0f, ref y, W, Danger("联机入口已禁用"), plugin.OnlineEntryBlockReason);
                 FinishLobby(ref y);
                 return;
             }
-            if (!OnlineRuntime.Attached)
+            if (!OnlineRuntime.OnlineEntryReady)
             {
                 Box(0f, ref y, W, "正在连接 Steam……", "请确认已通过 Steam 启动游戏并登录。");
                 FinishLobby(ref y);
@@ -1188,7 +1187,9 @@ namespace InariOnline.Mod
                 if (!string.IsNullOrEmpty(OnlineRuntime.LastInviteMessage)) Label(0f, ref y, W, Teal(OnlineRuntime.LastInviteMessage), PanelScale, null, 4f);
                 DrawMembers(lobby, ref y, W, true);
                 float sh = (W - 12f * U) / 2f;
-                if (Button(new Rect(0f, y, sh, BtnH), $"全员共同剧情：{(InariOnlinePlugin.Cfg.CoopCutsceneAllPlayers.Value ? "开" : "关")}")) ToggleStorySetting(InariOnlinePlugin.Cfg.CoopCutsceneAllPlayers, true);
+                string cutscene = CutsceneSync.Available ? (OnlineRuntime.RoomCoopCutscene ? "开" : "关") : "不支持";
+                if (Button(new Rect(0f, y, sh, BtnH), $"全员共同剧情：{cutscene}", CutsceneSync.Available))
+                    ToggleStorySetting(InariOnlinePlugin.Cfg.CoopCutsceneAllPlayers, true);
                 if (Button(new Rect(sh + 12f * U, y, sh, BtnH), $"剧情与房主同步：{(InariOnlinePlugin.Cfg.SyncStoryWithHost.Value ? "开" : "关")}")) ToggleStorySetting(InariOnlinePlugin.Cfg.SyncStoryWithHost, false);
                 y += RowStep;
                 Label(0f, ref y, W, Muted("全员共同剧情（只取房主设置，默认关）：任意一人触发新剧情时所有人同时播放。剧情与房主同步：仅在客人加入房间时执行一次，跳过房主已过的剧情并传送到房主位置。"), PanelScale, null, 6f);
@@ -1395,7 +1396,11 @@ namespace InariOnline.Mod
                     cfg.SyncStoryWithHost.Value = !cfg.SyncStoryWithHost.Value;
                     SaveSettings();
                 }
-                if (ChoiceRow(0f, ref y, W, $"全员共同剧情（房主设置）：{(cfg.CoopCutsceneAllPlayers.Value ? "开" : "关")}", step))
+                if (!CutsceneSync.Available)
+                {
+                    Label(0f, ref y, W, Muted("当前版本无法使用全员共同剧情，补丁状态见 F9。"), PanelScale, null, 6f);
+                }
+                else if (ChoiceRow(0f, ref y, W, $"全员共同剧情（房主设置）：{(cfg.CoopCutsceneAllPlayers.Value ? "开" : "关")}", step))
                 {
                     cfg.CoopCutsceneAllPlayers.Value = !cfg.CoopCutsceneAllPlayers.Value;
                     SaveSettings();
@@ -1615,16 +1620,23 @@ namespace InariOnline.Mod
                 Label(0f, ref y, W, $"{Muted("Build GUID")} {fp.BuildGuid}", PanelScale, null, 2f);
                 Label(0f, ref y, W, $"{Muted("指纹")} {fp.ShortTag}…（完整值见日志）", PanelScale, null, 4f);
             }
-            Label(0f, ref y, W, $"联机入口 {(plugin.OnlineEntryAvailable ? Success("可用") : Danger("禁用"))} · 单机 {(cfg.Enabled.Value ? Success("开启") : Danger("关闭"))}", PanelScale, null, 8f);
+            Label(0f, ref y, W, $"联机入口 {(plugin.OnlineEntryAvailable ? Success("可用") : Danger("禁用"))}", PanelScale, null, 4f);
+            var report = plugin.Patches;
+            if (report != null)
+            {
+                Label(0f, ref y, W, $"{Gold("必需补丁")} {report.RequiredAppliedCount}/{report.RequiredCount} · 全部 {report.AppliedCount}/{report.Entries.Count}", PanelScale, null, 2f);
+                foreach (var p in report.Entries)
+                {
+                    if (p.Applied) continue;
+                    string kind = p.Required ? Danger("必需") : Muted("可选");
+                    Label(0f, ref y, W, $"{kind} {p.Name} · {p.Error}", PanelScale, null, 4f);
+                }
+            }
 
             Box(0f, ref y, W,
-                $"{Teal("STEAM")} {(OnlineRuntime.Attached ? Success("已连接") : Muted("连接中"))} · 中继 {(OnlineRuntime.RelayReady ? Success("就绪") : Muted("协商中"))} · 隧道 {(OnlineRuntime.TunnelReady ? Success("已建立") : Muted("未建立"))}",
+                $"{Teal("STEAM")} {(OnlineRuntime.Attached ? Success("已连接") : Muted("未附着"))} · 中继 {(OnlineRuntime.RelayReady ? Success("就绪") : Muted("未就绪"))} · 隧道 {(OnlineRuntime.TunnelReady ? Success("已建立") : Muted("未建立"))}",
                 $"状态：{OnlineRuntime.Status}",
                 string.IsNullOrEmpty(OnlineRuntime.TunnelInfo) ? Dim(" ") : OnlineRuntime.TunnelInfo);
-
-            string patches = string.Empty;
-            foreach (var p in plugin.Patches.Entries) patches += (p.Applied ? Success("◆") : Danger("◇")) + p.Name + "  ";
-            Label(0f, ref y, W, $"{Gold("补丁")} {plugin.Patches.AppliedCount}/{plugin.Patches.Entries.Count}  {patches}", PanelScale, null, 6f);
 
             string penalty = cfg.DeathPenaltyEnabled.Value
                 ? $"惩罚 {cfg.DeathPenaltyBaseSeconds.Value:0.#}s 起每次 +{cfg.DeathPenaltyIncrementSeconds.Value:0.#}s 上限 {cfg.DeathPenaltyMaxSeconds.Value:0.#}s"

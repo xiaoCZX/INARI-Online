@@ -15,8 +15,14 @@ namespace InariOnline.Game.Input
         /// <summary>鼠标右键本帧按下且位于劫持区域（用于屏蔽 MS_Throw）。</summary>
         public static Func<bool> RightClickHijacked;
 
-        public static bool PointerOverPanel => IsPointerOverPanel != null && IsPointerOverPanel();
-        public static bool LeftHijacked => LeftClickHijacked != null && LeftClickHijacked();
-        public static bool RightHijacked => RightClickHijacked != null && RightClickHijacked();
+        public static bool PointerOverPanel => TryCheck(IsPointerOverPanel);
+        public static bool LeftHijacked => TryCheck(LeftClickHijacked);
+        public static bool RightHijacked => TryCheck(RightClickHijacked);
+
+        private static bool TryCheck(Func<bool> check)
+        {
+            try { return check?.Invoke() == true; }
+            catch (Exception) { return false; }
+        }
     }
 }

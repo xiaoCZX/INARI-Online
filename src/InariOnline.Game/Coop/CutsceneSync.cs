@@ -15,10 +15,15 @@ namespace InariOnline.Game.Coop
     public static class CutsceneSync
     {
         private static bool _suppress;
-        private static FieldInfo _playModeField;
-        private static bool _playModeFieldInit;
         private static readonly HashSet<string> _authorized = new HashSet<string>();
         private static readonly HashSet<string> _reportedLocal = new HashSet<string>();
+        public static bool Available { get; internal set; }
+        internal static bool CanIdentifyCutscenes => TimelineFields.PlayMode?.FieldType == typeof(PlayMode);
+
+        private static class TimelineFields
+        {
+            internal static readonly FieldInfo PlayMode = typeof(TimelineModulePlayer).GetField("playMode", BindingFlags.Instance | BindingFlags.NonPublic);
+        }
 
         /// <summary>由 Mod 层注入：本地触发剧情后的上报入口（房主本地处理 / 客人发给房主）。</summary>
         public static Action<string> LocalCutscenePlayed;
@@ -57,18 +62,13 @@ namespace InariOnline.Game.Coop
         {
             try
             {
-                if (!_playModeFieldInit)
-                {
-                    _playModeFieldInit = true;
-                    _playModeField = typeof(TimelineModulePlayer).GetField("playMode", BindingFlags.Instance | BindingFlags.NonPublic);
-                }
-                if (_playModeField == null) return true;
-                var mode = (PlayMode)_playModeField.GetValue(t);
+                if (t == null || !CanIdentifyCutscenes) return false;
+                var mode = (PlayMode)TimelineFields.PlayMode.GetValue(t);
                 return mode == PlayMode.CutSceneMode || mode == PlayMode.InGameCutSceneMode || mode == PlayMode.FreeCutSceneMode;
             }
             catch (Exception)
             {
-                return true;
+                return false;
             }
         }
 
@@ -78,10 +78,9 @@ namespace InariOnline.Game.Coop
         /// </summary>
         public static bool ShouldBlockLocalPlay(TimelineModulePlayer t)
         {
-            if (_suppress || t == null) return false;
+            if (!Available || !CoopRuntime.InSession || _suppress || t == null) return false;
             try
             {
-                if (!CoopRuntime.InSession) return false;
                 if (!t.isActiveAndEnabled) return false;
                 var rules = CoopRuntime.Rules;
                 if (rules == null || !rules.CoopCutsceneAllPlayers) return false;
@@ -89,25 +88,28 @@ namespace InariOnline.Game.Coop
                 string key = KeyOf(t);
                 if (string.IsNullOrEmpty(key)) return false;
                 if (_authorized.Contains(key)) return false;
+                var report = LocalCutscenePlayed;
+                if (report == null) return false;
                 if (_reportedLocal.Add(key))
                 {
                     CoopLog.I($"[Cutscene] 本地已触发剧情 {key}，等待所有玩家触发后共同播放");
-                    try { LocalCutscenePlayed?.Invoke(key); } catch (Exception ex) { CoopLog.W("[Cutscene] 上报剧情触发异常：" + ex.Message); }
+                    try { report(key); }
+                    catch (Exception ex)
+                    {
+                        _reportedLocal.Remove(key);
+                        CoopLog.W("[Cutscene] 上报剧情触发异常：" + ex.Message);
+                        return false;
+                    }
                 }
                 return true;
             }
             catch (Exception) { return false; }
         }
 
-        /// <summary>保留给旧 Postfix 调用：拦截机制启用后不再在 Play 后置里直接广播（由 ShouldBlockLocalPlay 上报）。</summary>
-        public static void NotifyLocalPlayed(TimelineModulePlayer t)
-        {
-        }
-
         /// <summary>房主全员触发完毕 / 客人收到房主广播：按 key 找到本地同一段剧情并播放（授权，不再拦截/上报）。</summary>
-        public static bool PlayRemote(string key)
+        public static bool PlayRemote(string key, bool pendingRetry = false)
         {
-            if (string.IsNullOrEmpty(key)) return false;
+            if (!Available || !CoopRuntime.InSession || string.IsNullOrEmpty(key)) return false;
             try
             {
                 _authorized.Add(key);
@@ -116,12 +118,11 @@ namespace InariOnline.Game.Coop
                 for (int i = 0; i < all.Length; i++)
                 {
                     var t = all[i];
-                    if (t == null) continue;
-                    if (string.Equals(KeyOf(t), key, StringComparison.Ordinal)) { target = t; break; }
+                    if (t != null && string.Equals(KeyOf(t), key, StringComparison.Ordinal) && IsCutscene(t)) { target = t; break; }
                 }
                 if (target == null)
                 {
-                    CoopLog.W($"[Cutscene] 本地找不到对应剧情 {key}，无法同步播放（可能双方不在同一场景或仍在加载）");
+                    if (!pendingRetry) CoopLog.W($"[Cutscene] 本地找不到对应剧情 {key}（可能双方不在同一场景或仍在加载）");
                     return false;
                 }
                 if (target.IsPlaybackActive)
@@ -144,7 +145,7 @@ namespace InariOnline.Game.Coop
             }
             catch (Exception ex)
             {
-                CoopLog.W("[Cutscene] 同步播放剧情异常：" + ex.GetType().Name + ": " + ex.Message);
+                if (!pendingRetry) CoopLog.W("[Cutscene] 同步播放剧情异常：" + ex.GetType().Name + ": " + ex.Message);
                 return false;
             }
         }
