@@ -11,6 +11,7 @@ namespace InariOnline.Mod
         public ConfigEntry<bool> Enabled { get; }
         public ConfigEntry<int> MaxPlayers { get; }
 
+        public ConfigEntry<string> Language { get; }
         public ConfigEntry<int> PanelFontScale { get; }
         public ConfigEntry<int> ChatFontScale { get; }
         public ConfigEntry<bool> SyncStoryWithHost { get; }
@@ -58,6 +59,7 @@ namespace InariOnline.Mod
             _file = cfg;
             Enabled = cfg.Bind("General", "Enabled", true, "模组总开关；关闭后等同原版单机。");
             MaxPlayers = cfg.Bind(new ConfigDefinition("Network", "MaxPlayers"), 2, new ConfigDescription("房间人数上限（含房主）。v1 先验收 2 人合作，允许 2–4。", new AcceptableValueRange<int>(2, 4)));
+            Language = cfg.Bind("Ui", "Language", LanguageChoice.Auto, "界面语言：Auto 跟随游戏，也可填入 lang 目录中的 locale（例如 ko-KR）。");
             PanelFontScale = cfg.Bind(new ConfigDefinition("Ui", "PanelFontScale"), 2, new ConfigDescription("联机面板（房间/设置/诊断）字号倍率：1=小(12px) 2=标准(24px) 3=大(36px)。", new AcceptableValueRange<int>(1, 3)));
             ChatFontScale = cfg.Bind(new ConfigDefinition("Ui", "ChatFontScale"), 2, new ConfigDescription("留言板字号倍率：1=小(12px) 2=标准(24px) 3=大(36px)。", new AcceptableValueRange<int>(1, 3)));
             SyncStoryWithHost = cfg.Bind("Story", "SyncStoryWithHost", true, "剧情与房主同步（仅在客人加入房间时执行一次）：跳过房主已经过的剧情，并把客人传送到房主位置。");

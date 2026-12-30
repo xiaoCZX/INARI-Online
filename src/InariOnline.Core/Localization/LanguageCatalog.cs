@@ -84,31 +84,40 @@ namespace InariOnline.Core.Localization
             }
         }
 
-        public string ResolveLocale(string requestedLocale, string gameLanguageCode, string systemLanguageCode, IEnumerable<string> availableLocales = null)
+        public string ResolveLocale(string requestedLocale, string gameLanguageCode, string systemLanguageCode, IEnumerable<string> availableLocales = null) =>
+            ResolveLocale(requestedLocale, new[] { gameLanguageCode, systemLanguageCode }, BuildLocaleSet(availableLocales));
+
+        public string ResolveLocale(string requestedLocale, IEnumerable<string> automaticLanguageCodes) =>
+            ResolveLocale(requestedLocale, automaticLanguageCodes, BuildLocaleSet(null));
+
+        private static string ResolveLocale(string requestedLocale, IEnumerable<string> automaticLanguageCodes, HashSet<string> available)
         {
-            var available = BuildLocaleSet(availableLocales);
-            string requested = LocaleCode.NormalizeTag(requestedLocale);
-            if (!string.IsNullOrEmpty(requested) && !string.Equals(requested, "auto", StringComparison.OrdinalIgnoreCase))
-                return FindAvailable(requested, available) ?? FindAvailable(LocaleCode.English, available) ?? FirstAvailable(available);
-
-            string gameLocale = LocaleCode.FromLanguageCode(gameLanguageCode);
-            bool gameKnown = LocaleCode.IsKnownGameLanguage(gameLocale);
-            if (gameKnown)
+            string requested = requestedLocale?.Trim();
+            if (!string.IsNullOrEmpty(requested) && !string.Equals(requested, "Auto", StringComparison.OrdinalIgnoreCase))
             {
-                string gameMatch = FindAvailable(gameLocale, available);
-                if (gameMatch != null) return gameMatch;
-                if (gameLocale.StartsWith("zh-TW", StringComparison.Ordinal))
-                {
-                    string simplified = FindAvailable(LocaleCode.SimplifiedChinese, available);
-                    if (simplified != null) return simplified;
-                }
-                return FindAvailable(LocaleCode.English, available) ?? FirstAvailable(available);
+                string match = FindLanguage(LocaleCode.NormalizeTag(requested), available);
+                if (match != null) return match;
             }
-
-            string systemLocale = LocaleCode.FromLanguageCode(systemLanguageCode) ?? LocaleCode.NormalizeTag(systemLanguageCode);
-            string systemMatch = FindAvailable(systemLocale, available);
-            if (systemMatch != null) return systemMatch;
+            else if (automaticLanguageCodes != null)
+            {
+                foreach (string code in automaticLanguageCodes)
+                {
+                    string match = FindLanguage(LocaleCode.FromLanguageCode(code), available);
+                    if (match != null) return match;
+                }
+            }
             return FindAvailable(LocaleCode.English, available) ?? FirstAvailable(available);
+        }
+
+        private static string FindLanguage(string locale, HashSet<string> available)
+        {
+            string match = FindAvailable(locale, available);
+            if (match != null || !LocaleCode.IsNeutral(locale)) return match;
+
+            // Steam and Unity often report only the language, e.g. "fr" for fr-FR.
+            string prefix = locale + "-";
+            return available.Where(tag => tag.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                .OrderBy(tag => tag, StringComparer.OrdinalIgnoreCase).FirstOrDefault();
         }
 
         public string Get(string key, string locale, params object[] args)

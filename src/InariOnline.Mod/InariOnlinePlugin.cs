@@ -35,6 +35,7 @@ namespace InariOnline.Mod
             Instance = this;
             Log = Logger;
             Cfg = new OnlineConfig(Config);
+            Localization.Reload();
             CoopLog.Info = msg => Log.LogInfo(msg);
             CoopLog.Warning = msg => Log.LogWarning(msg);
             CoopLog.Error = msg => Log.LogError(msg);
@@ -79,6 +80,11 @@ namespace InariOnline.Mod
                 gameObject.AddComponent<NetRunner>();
             }
             Log.LogInfo("INARI Online loaded.");
+        }
+
+        private void Update()
+        {
+            if (Cfg.Enabled.Value) Localization.Poll();
         }
 
         private void OnDestroy()

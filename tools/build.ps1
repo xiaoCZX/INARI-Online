@@ -69,10 +69,11 @@ try {
   $stage = New-ReleaseStage $OutputDir
   $stagePlugin = Join-Path $stage $releasePluginPath
   Copy-ReleaseFiles $compilerOutput $stagePlugin $releaseDlls
-  $fontSource = Get-ReleaseDirectoryPath (Join-Path $root 'assets/fonts')
+  $fontSource = Get-ReleaseDirectoryPath (Join-Path $releaseAssets 'fonts')
   Copy-ReleaseFiles $fontSource $stagePlugin $releaseZpixAssets
   $fontNotice = Get-ReleaseFile (Join-Path $fontSource 'README.md')
   Copy-Item -LiteralPath $fontNotice.FullName -Destination (Join-Path $stagePlugin $releaseZpixNotice)
+  Copy-ReleaseFiles $releaseAssets $stagePlugin $releaseLanguagePaths
   New-PluginManifest $stagePlugin
   Assert-PluginManifest $stagePlugin
   Assert-ReleasePaths -Expected ($releasePluginDirs + $releasePluginPaths) -Actual @(Get-ReleaseTreePaths $stage)
