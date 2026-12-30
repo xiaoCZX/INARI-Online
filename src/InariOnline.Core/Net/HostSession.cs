@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using InariOnline.Core.GameBuild;
 using InariOnline.Core.Protocol;
+using InariOnline.Core.Rules;
 
 namespace InariOnline.Core.Net
 {
@@ -711,15 +712,17 @@ namespace InariOnline.Core.Net
             var entities = new List<EntitySnapshot>(64);
             _game.CollectEntities(entities, 64);
             // 按预算裁剪实体
-            int used = 0;
-            int take = 0;
-            for (; take < entities.Count; take++)
+            var candidates = new List<EntitySelectionCandidate>(entities.Count);
+            for (int i = 0; i < entities.Count; i++)
             {
-                int sz = Snapshot.EstimateEntityBytes(entities[take]);
-                if (used + sz > headroom) break;
-                used += sz;
+                var entity = entities[i];
+                candidates.Add(new EntitySelectionCandidate(
+                    entity.EntityId, entity.Archetype, Snapshot.EstimateEntityBytes(entity), entity.Archetype == 20));
             }
-            if (take < entities.Count) entities.RemoveRange(take, entities.Count - take);
+            var selected = CoopEntityBalancePolicy.SelectEntityIndices(candidates, entities.Count, headroom);
+            var trimmed = new List<EntitySnapshot>(selected.Length);
+            for (int i = 0; i < selected.Length; i++) trimmed.Add(entities[selected[i]]);
+            entities = trimmed;
 
             _snapshotSeq++;
             foreach (var p in _peers.Values)

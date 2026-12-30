@@ -1,0 +1,89 @@
+using System;
+using System.Collections.Generic;
+
+namespace InariOnline.Core.Rules
+{
+    /// <summary>实体同步与联机平衡使用的纯逻辑策略。Unity 层只负责把游戏对象映射到这些值。</summary>
+    public readonly struct EntitySelectionCandidate
+    {
+        public uint EntityId { get; }
+        public ushort Archetype { get; }
+        public int EstimatedBytes { get; }
+        public bool IsBoss { get; }
+
+        public EntitySelectionCandidate(uint entityId, ushort archetype, int estimatedBytes, bool isBoss)
+        {
+            EntityId = entityId;
+            Archetype = archetype;
+            EstimatedBytes = estimatedBytes;
+            IsBoss = isBoss;
+        }
+    }
+
+    public static class CoopEntityBalancePolicy
+    {
+        public static bool SameScene(uint localSceneHash, uint snapshotSceneHash)
+        {
+            return localSceneHash != 0u && snapshotSceneHash != 0u && localSceneHash == snapshotSceneHash;
+        }
+
+        /// <summary>返回要放入快照的候选索引。BOSS 先选，同类保持采集顺序，预算不足时跳过当前实体继续寻找后续关键实体。</summary>
+        public static int[] SelectEntityIndices(IList<EntitySelectionCandidate> candidates, int maxEntities, int maxBytes)
+        {
+            if (candidates == null || candidates.Count == 0 || maxEntities <= 0 || maxBytes < 0) return Array.Empty<int>();
+
+            var selected = new List<int>(Math.Min(maxEntities, candidates.Count));
+            int used = 0;
+            SelectPass(candidates, true, maxEntities, maxBytes, selected, ref used);
+            SelectPass(candidates, false, maxEntities, maxBytes, selected, ref used);
+            return selected.ToArray();
+        }
+
+        private static void SelectPass(IList<EntitySelectionCandidate> candidates, bool bosses, int maxEntities, int maxBytes, List<int> selected, ref int used)
+        {
+            for (int i = 0; i < candidates.Count && selected.Count < maxEntities; i++)
+            {
+                var candidate = candidates[i];
+                if (candidate.IsBoss != bosses || selected.Contains(i)) continue;
+                int size = Math.Max(0, candidate.EstimatedBytes);
+                if (size > maxBytes - used) continue;
+                selected.Add(i);
+                used += size;
+            }
+        }
+
+        public static int AuthoritativePlayerCount(int presentGuestCount)
+        {
+            return Math.Max(1, presentGuestCount + 1);
+        }
+
+        public static bool ShouldDespawn(bool collectionComplete, bool observedThisCollection)
+        {
+            return collectionComplete && !observedThisCollection;
+        }
+
+        public static bool MatchesEntityIdentity(ushort expectedArchetype, ushort actualArchetype,
+            uint expectedPrototypeId, uint actualPrototypeId, float distanceSquared, float maxDistanceSquared)
+        {
+            if (expectedArchetype != actualArchetype) return false;
+            if (expectedPrototypeId != 0u && actualPrototypeId != expectedPrototypeId) return false;
+            return distanceSquared >= 0f && distanceSquared <= maxDistanceSquared;
+        }
+
+        /// <summary>按当前血量比例调整存活实体。死亡或零血量实体始终保持零血量。</summary>
+        public static float AdjustCurrentHealth(float currentHealth, float currentMaxHealth, float targetMaxHealth, bool isDead)
+        {
+            if (isDead || currentHealth <= 0f || targetMaxHealth <= 0f) return 0f;
+            if (currentMaxHealth <= 0f) return Math.Min(currentHealth, targetMaxHealth);
+            float ratio = currentHealth / currentMaxHealth;
+            if (ratio < 0f) ratio = 0f;
+            if (ratio > 1f) ratio = 1f;
+            return Math.Min(targetMaxHealth, targetMaxHealth * ratio);
+        }
+
+        public static float RestoreCurrentHealth(float currentHealth, float currentMaxHealth, float originalMaxHealth, bool isDead)
+        {
+            return AdjustCurrentHealth(currentHealth, currentMaxHealth, originalMaxHealth, isDead);
+        }
+    }
+}

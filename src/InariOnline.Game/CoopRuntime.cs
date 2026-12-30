@@ -33,6 +33,8 @@ namespace InariOnline.Game
 
         public static void ResetSession()
         {
+            try { Coop.EntitySyncRuntime.Clear(); } catch (Exception) { }
+            try { Coop.CoopBalanceRuntime.RestoreAll(); } catch (Exception) { }
             Marks.Clear();
             Kunai.Clear();
             Players.Clear();
