@@ -1236,6 +1236,11 @@ namespace InariOnline.Mod
                     status = Teal("房主已经开始游戏，你还在标题页");
                     sub = Muted("点击上方“进入游戏”即可回到房主的游戏中。");
                 }
+                else if (OnlineRuntime.GuestSaveEntryNotice is string notice)
+                {
+                    status = Teal("已加入房间，当前仍在普通存档");
+                    sub = Muted(notice);
+                }
                 else if (OnlineRuntime.ClientInGame)
                 {
                     status = Success("已进入游戏：你的操作正在同步给房主");
@@ -1534,9 +1539,10 @@ namespace InariOnline.Mod
             }
             else
             {
-                if (ChoiceRow(0f, ref y, W, $"语音（Steam Voice）：{(cfg.VoiceEnabled.Value ? "开（按住说话）" : "关")} 点击切换", step))
+                if (ChoiceRow(0f, ref y, W, $"语音收发（Steam Voice）：{(cfg.VoiceEnabled.Value ? "开（按住说话）" : "关")} 点击切换", step))
                 {
                     cfg.VoiceEnabled.Value = !cfg.VoiceEnabled.Value;
+                    VoiceEngine.RefreshEnabled();
                     SaveSettings();
                 }
                 if (ChoiceRow(0f, ref y, W, $"按键说话：当前 {cfg.VoicePushToTalkKey.Value}（点击切换 V→B→N→G）", step))
@@ -1560,7 +1566,7 @@ namespace InariOnline.Mod
                 OnlineRuntime.GetVoicePeerCandidates(_voicePeerScratch);
                 if (_voicePeerScratch.Count == 0)
                 {
-                    Label(0f, ref y, W, Muted("进入联机游戏并听到队友语音后，可在这里单独调节每位队友的静音与音量（按 SteamID 保存到 inari.online.voice.json）。"), PanelScale, null, 4f);
+                    Label(0f, ref y, W, Muted("进入联机游戏后，可在这里调节队友的静音与音量。"), PanelScale, null, 4f);
                 }
                 else
                 {
@@ -1568,7 +1574,7 @@ namespace InariOnline.Mod
                     {
                         byte vpid = _voicePeerScratch[pi];
                         bool vmuted = VoiceEngine.IsSenderMuted(vpid);
-                        string vname = OnlineRuntime.GetPlayerDisplayName(vpid);
+                        string vname = OnlineRuntime.GetVoicePeerDisplayName(vpid);
                         if (ChoiceRow(0f, ref y, W, $"P{vpid} {vname}：{(vmuted ? "已静音" : "正常")} 点击切换静音", step))
                             VoiceEngine.SetSenderMuted(vpid, !vmuted);
                         int vpct = Mathf.RoundToInt(VoiceEngine.GetSenderVolume(vpid) * 100f);
@@ -1577,7 +1583,7 @@ namespace InariOnline.Mod
                             () => VoiceEngine.SetSenderVolume(vpid, VoiceEngine.GetSenderVolume(vpid) + 0.1f));
                     }
                 }
-                Label(0f, ref y, W, Muted("说明：语音使用系统默认麦克风（Steam Voice 采集/压缩），仅在联机进入游戏后且开启语音时才占用麦克风；同一联机隧道独立语音通道不可靠传输，房主负责转发。默认关闭。"), PanelScale, null, 6f);
+                Label(0f, ref y, W, Muted("收发开关只影响本机，房主仍会为其他客人转发。语音使用系统默认麦克风。队友偏好按 SteamID 保存。"), PanelScale, null, 6f);
             }
 
             Label(0f, ref y, W, Muted("提示：字号、剧情开关为个人设置；其余为房间规则，以房主设置为准。"), PanelScale, null, 6f);

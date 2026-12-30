@@ -56,7 +56,7 @@ namespace InariOnline.Mod
                 string tsv = Path.Combine(dir, "zpix-atlas.tsv");
                 if (!File.Exists(png) || !File.Exists(tsv))
                 {
-                    Status = "使用系统字体";
+                    Status = "缺少 Zpix 位图图集，回退系统字体";
                     return;
                 }
                 var tex = new Texture2D(2, 2, TextureFormat.RGBA32, false)

@@ -22,8 +22,8 @@
 
 ## 三步开始合作
 
-1. **准备游戏**　Steam 安装已登记的 INARI Playtest，确保双方都有 BepInEx 5 模组环境。
-2. **安装模组**　下载发布包，解压到游戏目录，跟随 Steam 安装说明完成安装。
+1. **准备游戏**　双方通过 Steam 安装受支持的 INARI Playtest 游戏构建。
+2. **安装模组**　将完整测试包（协议 v19）解压到游戏目录。包内附带 BepInEx 5.4.23.5 x64、模组插件和 Zpix 位图图集。
 3. **邀请好友**　从 Steam 启动游戏，按 `F8` 建房、邀请好友或输入加入码，随后一起进入冒险。
 
 <p align="center">
@@ -116,11 +116,12 @@
 - 这是玩家社区制作的 **Alpha / Playtest 联机模组**。请先确认游戏构建已登记且受支持，当前确认的目标环境为 Unity `6000.3.9f1` 与 BepInEx 5。
 - 部分合作表现仍在 Playtest 中测试与打磨。双方安装的游戏构建和模组版本需要匹配。
 - 当前不提供 PvP、专用服务器或云存档同步。
-- 界面使用 Zpix 字体。若用于商业项目，需要先取得字体作者的商业授权。
 
 ## 社区与许可
 
 INARI Online 是《INARI: The Seven Daughters》的非官方粉丝社区模组，与 **1HP STUDIO、Devolver Digital 或 Valve 均无隶属关系**。项目不包含游戏文件或 Valve 原生库。
+
+Zpix v3.3.0 位图图集和授权说明随测试包附带。个人和教育项目可免费使用 Zpix，商业使用需作者授权。发布预烘焙图集前须另行取得作者对转换和分发的许可。[Zpix 字体说明](assets/fonts/README.md)
 
 第三方组件和各自许可见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。项目会使用 Steam 提供的联机与语音功能，收集和保存的信息见 [PRIVACY.md](PRIVACY.md)。
 

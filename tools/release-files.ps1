@@ -3,7 +3,10 @@ $releaseDlls = @(
   'InariOnline.Mod.dll', 'InariOnline.Core.dll', 'InariOnline.Transport.dll',
   'InariOnline.Steam.dll', 'InariOnline.Game.dll', 'LiteNetLib.dll'
 )
-$releasePluginFiles = $releaseDlls + 'manifest.json'
+$releaseZpixAssets = @('zpix-atlas.png', 'zpix-atlas.tsv')
+$releaseZpixNotice = 'zpix-LICENSE-NOTICE.md'
+$releasePluginPayload = $releaseDlls + $releaseZpixAssets + $releaseZpixNotice
+$releasePluginFiles = $releasePluginPayload + 'manifest.json'
 $releasePluginPaths = @($releasePluginFiles | ForEach-Object { "$releasePluginPath/$_" })
 $releasePluginDirs = @('BepInEx/', 'BepInEx/plugins/', "$releasePluginPath/")
 
@@ -88,7 +91,7 @@ function Copy-ReleaseFiles([string]$Source, [string]$Destination, [string[]]$Pat
 }
 
 function New-PluginManifest([string]$Directory) {
-  $files = foreach ($path in $releaseDlls) {
+  $files = foreach ($path in $releasePluginPayload) {
     $file = Get-ReleaseFile (Join-Path $Directory $path)
     [ordered]@{ path = $path; size = $file.Length; sha256 = Get-ReleaseFileHash $file.FullName }
   }
@@ -102,7 +105,7 @@ function Assert-PluginManifest([string]$Directory) {
   $manifestFile = Get-ReleaseFile (Join-Path $Directory 'manifest.json')
   $manifest = Get-Content -LiteralPath $manifestFile.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
   if ($manifest.schema -ne 1) { throw "Unsupported plugin manifest schema: $($manifestFile.FullName)" }
-  Assert-ReleasePaths -Expected $releaseDlls -Actual @($manifest.files | ForEach-Object { $_.path })
+  Assert-ReleasePaths -Expected $releasePluginPayload -Actual @($manifest.files | ForEach-Object { $_.path })
   foreach ($entry in $manifest.files) {
     $file = Get-ReleaseFile (Join-Path $Directory $entry.path)
     if ($file.Length -ne $entry.size -or (Get-ReleaseFileHash $file.FullName) -ne $entry.sha256) {

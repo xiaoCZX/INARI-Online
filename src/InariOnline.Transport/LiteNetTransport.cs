@@ -1,6 +1,7 @@
 using System;
 using System.Net;
 using System.Net.Sockets;
+using InariOnline.Core.Protocol;
 using LiteNetLib;
 using LiteNetLib.Utils;
 
@@ -137,6 +138,9 @@ namespace InariOnline.Transport
             if ((byte)channel >= ChannelCount) throw new ArgumentOutOfRangeException(nameof(channel));
             if (data == null) throw new ArgumentNullException(nameof(data));
             if (offset < 0 || length < 0 || offset + length > data.Length) throw new ArgumentOutOfRangeException(nameof(length));
+            // 可靠发送窗口之外只保留少量待发语音分片，弱网下由接收端丢弃未完成的帧。
+            if (channel == TransportChannel.Voice && delivery == TransportDelivery.ReliableUnordered &&
+                peer.GetPacketsCountInReliableQueue((byte)channel, ordered: false) >= VoiceConstants.MaxFragments) return;
             peer.Send(data, offset, length, (byte)channel, ToDeliveryMethod(delivery));
             PacketsSent++;
             BytesSent += length;

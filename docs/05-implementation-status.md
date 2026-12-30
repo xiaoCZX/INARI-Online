@@ -454,7 +454,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/build.ps1 -DotnetPath 
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/pack-test.ps1 -BepInExDir $bepinex -OutputDir dist/release-audit
 ```
 
-`build.ps1` 先检查游戏及加载器引用，运行单元测试和构建，再从编译输出暂存五个插件 DLL 与 `LiteNetLib.dll`。`InariOnline/BepInEx/plugins/InariOnline/manifest.json` 记录各文件的字节数与 SHA-256。`pack-test.ps1` 用同一目录作为输入，校验清单、白名单、加载器和说明文件，校验 ZIP 后输出大小与 SHA-256。默认输出目录是 `dist/`。Windows 测试包附带 BepInEx 5.4.23.5 x64 和 Doorstop 4.5.0，分发时请同时提供 [对应 Doorstop 源码](../THIRD-PARTY-NOTICES.md)。
+`build.ps1` 检查游戏及加载器引用，运行单元测试并构建插件。暂存五个插件 DLL、`LiteNetLib.dll`、两份 Zpix 图集文件与 `zpix-LICENSE-NOTICE.md`。`InariOnline/BepInEx/plugins/InariOnline/manifest.json` 记录这些文件的字节数与 SHA-256。`pack-test.ps1` 用同一目录作为输入，校验清单、白名单、加载器和说明文件，校验 ZIP 后输出大小与 SHA-256。默认输出目录是 `dist/`。Windows 测试包使用协议 v19，附带 BepInEx 5.4.23.5 x64 和 Doorstop 4.5.0，分发时请同时提供对应 Doorstop 源码并遵循 Zpix 图集授权条款。[第三方组件与许可](../THIRD-PARTY-NOTICES.md)
 
 需要部署时，向 `build.ps1` 传入 `-DeployTestCopy`，选择当前工作区的 `.tools/game-run`。部署到其他已经存在的游戏目录时，使用 `-DeployGameDir <游戏根目录> -ConfirmGameDeploy`。脚本校验暂存文件后只替换 `BepInEx/plugins/InariOnline/`。先退出目标游戏，以免模组文件被占用。
 
@@ -661,7 +661,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/run-test-game.ps1
 - 单测 118 通过 / 0 失败。
 - 协议升至 **v17**（Pump 协议 **v2**，两端必须同时更新）。
 
-## 3.54 普通攻击挥刀动画同步 / 投掷苦无与苦无闪现特效同步（2026-12-30，协议 v18）
+## 3.54 普通攻击挥刀动画同步 / 投掷苦无与苦无闪现特效同步（2026-12-30）
 
 - **其他端看不到平地上的挥刀动作**：
   - 根因：普通攻击动画由 `PlayerAttackPattern` 用 `CustomAnimator.SetInt(NormalAttack, attackIndex)` 驱动，而代理/镜像的 `PlayerAvatarAnimator` 只调用了 `SetTrigger(NormalAttack)`，且同状态挥刀（连击）因为 `state == lastState` 被直接跳过。
@@ -673,4 +673,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/run-test-game.ps1
   - 同时加固客人原生攻击转发：只转发 `IHitShapeQuery` 形状判定器（Box/Circle/Ray/BoxCast/MultiBox），忽略 TriggerSink/SingleTarget 判定器，避免纯视觉苦无被误当成本地攻击发给房主。
 - 补丁登记新增 `CreateShuriken coop fx` 与 `ShurikenTeleport coop fx`（`PatchRegistry` 共 27 项）。
 - 单测 119 通过 / 0 失败（新增 ShurikenFxMsg 编解码/截断/会话路由与房主重写 Owner 测试）。
-- 协议升至 **v18**（两端必须同时更新）。
+- 当前测试包使用协议 **v19**，两端须同时更新。

@@ -27,6 +27,7 @@ namespace InariOnline.Tests
         private readonly Queue<Packet> _queue = new Queue<Packet>();
         private readonly Dictionary<byte, ClientEndpoint> _clients = new Dictionary<byte, ClientEndpoint>();
         public HostEndpoint Host { get; }
+        internal List<PacketDelivery> VoiceDeliveries { get; } = new List<PacketDelivery>();
 
         public InMemoryPacketNetwork()
         {
@@ -42,8 +43,11 @@ namespace InariOnline.Tests
             return c;
         }
 
-        internal void Enqueue(byte from, byte to, PacketChannel channel, PacketDelivery delivery, byte[] data) =>
+        internal void Enqueue(byte from, byte to, PacketChannel channel, PacketDelivery delivery, byte[] data)
+        {
+            if (channel == PacketChannel.Voice) VoiceDeliveries.Add(delivery);
             _queue.Enqueue(new Packet { From = from, To = to, Channel = channel, Delivery = delivery, Data = data });
+        }
 
         public int DeliverAll()
         {

@@ -1,12 +1,12 @@
 # Zpix（最像素）字体
 
-- 文件：`zpix.ttf`（v3.3.0，字族名 `Zpix`，4,681,088 字节）
-- 来源：https://github.com/SolidZORO/zpix-pixel-font （Release v3.3.0）
-- 历史用途：`tools/bake_zpix_atlas.py` 将 TTF 生成为 `zpix-atlas.png` 和 `zpix-atlas.tsv`（7544 个 12px 字形），供 `ZpixBitmapFont` 绘制界面。现行测试包使用系统字体。TTF 和预烘焙图集均为仓库内的历史资产。
+- 字体由 SolidZORO 创作，仓库中的 `zpix.ttf` 为 v3.3.0。[Zpix v3.3.0](https://github.com/SolidZORO/zpix-pixel-font/tree/v3.3.0)
+- `tools/bake_zpix_atlas.py` 从 TTF 预烘焙了 7544 个 12px 字形。中文像素风界面通过 `ZpixBitmapFont` 从插件目录加载 `zpix-atlas.png` 和 `zpix-atlas.tsv`。
+- 测试包随附两份图集文件，并将本说明放在同一目录，文件名为 `zpix-LICENSE-NOTICE.md`。TTF 保留在仓库供烘焙使用。
 
 ## 授权（重要）
 
-根据作者 README 的 "License and Pricing / 授权与价格"：
+上游按项目用途提供以下授权。
 
 | 用途 | 费用 |
 |---|---|
@@ -15,4 +15,4 @@
 | 单个商业产品 | USD $1000 / RMB ¥7000 |
 | 多个商业产品 | 联系作者 `solidzoro@live.com` |
 
-上游条款还限制修改、转换和分发字体衍生物。个人及教育项目的免费使用属于使用授权。需要发布预烘焙的图集时，应先取得作者对转换及分发的授权。参见 [Zpix 上游授权](https://github.com/SolidZORO/zpix-pixel-font/blob/main/README.md#license-and-pricing)。
+商业使用需取得作者的商业授权。上游版权声明限制修改、转换和传播字体。免费使用条款和随包说明均不授予图集的转换及分发权，发布预烘焙图集前须另行取得作者的明确许可。[Zpix v3.3.0 授权与版权声明](https://github.com/SolidZORO/zpix-pixel-font/blob/v3.3.0/README.md#license-and-pricing)

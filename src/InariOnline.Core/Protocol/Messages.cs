@@ -6,7 +6,7 @@ namespace InariOnline.Core.Protocol
 {
     public static class ProtocolConstants
     {
-        public const byte Version = 1;
+        public const byte Version = GameBuild.GameBuildCatalog.ProtocolVersion;
         public const int MaxPlayers = 4;
         public const int MaxStringBytes = 64;
         public const int MaxEntityCount = 128;
@@ -68,6 +68,7 @@ namespace InariOnline.Core.Protocol
         HostMigrating = 0x75,
         TeamRespawn = 0x76,
         ShurikenFx = 0x77,
+        VoiceRoster = 0x78,
         RejoinRequest = 0x50,
         RejoinAccepted = 0x51,
         RejoinRejected = 0x52
