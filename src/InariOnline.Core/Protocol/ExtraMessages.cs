@@ -279,6 +279,32 @@ namespace InariOnline.Core.Protocol
         }
     }
 
+    /// <summary>
+    /// 苦无/苦无闪现视觉特效同步（供其他玩家看到）：Kind=0 投掷苦无（X/Y 起点, Angle 角度, Speed 速度, Range 射程），
+    /// Kind=1 苦无闪现（X/Y 起点, EndX/EndY 终点）。Owner 由房主按连接身份重写。
+    /// </summary>
+    public sealed class ShurikenFxMsg
+    {
+        public byte Owner, Kind;
+        public float X, Y, Angle, Speed, Range, EndX, EndY;
+        public byte[] Encode()
+        {
+            var w = new PacketWriter(48);
+            w.WriteByte((byte)MsgId.ShurikenFx); w.WriteByte(Owner); w.WriteByte(Kind);
+            w.WriteFloat(X); w.WriteFloat(Y); w.WriteFloat(Angle); w.WriteFloat(Speed); w.WriteFloat(Range); w.WriteFloat(EndX); w.WriteFloat(EndY);
+            return w.ToArray();
+        }
+        public static bool TryDecode(PacketReader r, out ShurikenFxMsg m)
+        {
+            m = null;
+            if (!r.TryReadByte(out var owner) || !r.TryReadByte(out var kind) || !r.TryReadFloat(out var x) || !r.TryReadFloat(out var y) ||
+                !r.TryReadFloat(out var angle) || !r.TryReadFloat(out var speed) || !r.TryReadFloat(out var range) ||
+                !r.TryReadFloat(out var ex) || !r.TryReadFloat(out var ey) || !r.IsAtEnd) return false;
+            m = new ShurikenFxMsg { Owner = owner, Kind = kind, X = x, Y = y, Angle = angle, Speed = speed, Range = range, EndX = ex, EndY = ey };
+            return true;
+        }
+    }
+
     public static class SimpleExtraMessages
     {
         public static byte[] GatherRequest() => new[] { (byte)MsgId.GatherRequest };

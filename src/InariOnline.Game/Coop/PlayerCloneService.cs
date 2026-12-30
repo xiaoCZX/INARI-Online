@@ -20,6 +20,7 @@ namespace InariOnline.Game.Coop
         public RemoteAvatarSmoother Smoother;
         public int LastState = -1;
         public int LastClimbMode = -1;
+        public int LastActionSeq = -1;
         public AvatarStateMsg LastAvatar;
         public uint SceneHash;
         public byte AvatarFlags;
@@ -261,9 +262,11 @@ namespace InariOnline.Game.Coop
                 if (h.Sprite != null) h.Sprite.flipX = msg.Facing == 0;
                 int lastState = h.LastState;
                 int lastClimb = h.LastClimbMode;
-                PlayerAvatarAnimator.Apply(h.Animator, msg.State, msg.ClimbMode, msg.VelY, ref lastState, ref lastClimb);
+                int lastAction = h.LastActionSeq;
+                PlayerAvatarAnimator.Apply(h.Animator, msg.State, msg.ClimbMode, msg.VelY, msg.ActionSeq, ref lastState, ref lastClimb, ref lastAction);
                 h.LastState = lastState;
                 h.LastClimbMode = lastClimb;
+                h.LastActionSeq = lastAction;
                 bool vis = (msg.Flags & AvatarStateUtil.FlagVisible) != 0 && msg.SceneHash != 0 &&
                            msg.SceneHash == AvatarStateUtil.GetLocalSceneHash(Singleton<GameManager>.Instance);
                 SetProxyVisible(h, vis);

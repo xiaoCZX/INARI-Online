@@ -24,6 +24,48 @@ namespace InariOnline.Tests
         }
 
         [Fact]
+        public void ShurikenFxMsg_Codec_Truncation_And_Session_Routing()
+        {
+            var msg = new ShurikenFxMsg { Owner = 1, Kind = 0, X = 1.5f, Y = -2.5f, Angle = 45f, Speed = 25f, Range = 30f, EndX = 3f, EndY = 4f };
+            var bytes = msg.Encode();
+            Assert.Equal((byte)MsgId.ShurikenFx, bytes[0]);
+            Assert.True(ShurikenFxMsg.TryDecode(new PacketReader(bytes, 1, bytes.Length - 1), out var d));
+            Assert.Equal((byte)1, d.Owner);
+            Assert.Equal((byte)0, d.Kind);
+            Assert.Equal(45f, d.Angle);
+            Assert.Equal(25f, d.Speed);
+            Assert.Equal(30f, d.Range);
+            Assert.Equal(3f, d.EndX);
+            Assert.Equal(4f, d.EndY);
+            for (int cut = 0; cut < bytes.Length - 1; cut++)
+            {
+                var slice = bytes.Take(cut + 1).ToArray();
+                Assert.False(ShurikenFxMsg.TryDecode(new PacketReader(slice, 1, slice.Length - 1), out _), $"truncated {cut} must fail");
+            }
+
+            using var h = new SessionHarness(maxPlayers: 2);
+            var c = h.AddClient(1);
+            c.Session.SetReady(true);
+            h.Network.DeliverAll();
+            h.StartGame("FxScene");
+            ShurikenFxMsg hostGot = null; byte hostPid = 255;
+            h.Host.ShurikenFxReceived += (pid, m) => { hostPid = pid; hostGot = m; };
+            c.Session.SendControl(new ShurikenFxMsg { Owner = 3, Kind = 0, X = 0f, Y = 0f, Angle = 0f, Speed = 20f, Range = 20f }.Encode());
+            h.Network.DeliverAll();
+            Assert.NotNull(hostGot);
+            Assert.Equal((byte)1, hostPid);
+            Assert.Equal((byte)1, hostGot.Owner); // 房主按连接身份重写 Owner
+
+            ShurikenFxMsg clientGot = null;
+            c.Session.ShurikenFxReceived += m => clientGot = m;
+            h.Host.SendControl(1, new ShurikenFxMsg { Owner = 0, Kind = 1, X = 1f, Y = 2f, EndX = 5f, EndY = 6f }.Encode());
+            h.Network.DeliverAll();
+            Assert.NotNull(clientGot);
+            Assert.Equal((byte)1, clientGot.Kind);
+            Assert.Equal(5f, clientGot.EndX);
+        }
+
+        [Fact]
         public void Host_BroadcastTeamRespawn_Reaches_All_Guests()
         {
             using var h = new SessionHarness(maxPlayers: 3);

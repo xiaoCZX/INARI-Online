@@ -76,6 +76,8 @@ namespace InariOnline.Game.Patches
             new Descriptor { Name = "InlineLifetime.TryTick combat hurt probe (optional)", PatchType = typeof(Patch_InlineLifetime_TryTick_CoopCombat), Required = false },
             new Descriptor { Name = "HitInstance.Tick monster-hits-guest (optional)", PatchType = typeof(Patch_HitInstance_Tick_CoopCombat), Required = false },
             new Descriptor { Name = "UIManager.CanOpenPauseMenu coop spectate pause (optional)", PatchType = typeof(Patch_UIManager_CanOpenPauseMenu_CoopSpectate), Required = false },
+            new Descriptor { Name = "PlayerShurikenModule.CreateShuriken coop fx (optional)", PatchType = typeof(Patch_PlayerShurikenModule_CreateShuriken_CoopFx), Required = false },
+            new Descriptor { Name = "PlayerShurikenModule.ShurikenTeleport coop fx (optional)", PatchType = typeof(Patch_PlayerShurikenModule_ShurikenTeleport_CoopFx), Required = false },
         };
 
         public static PatchReport ApplyAll(Harmony harmony)

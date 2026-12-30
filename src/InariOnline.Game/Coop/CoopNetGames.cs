@@ -170,6 +170,7 @@ namespace InariOnline.Game.Coop
                 Facing = facing,
                 State = state,
                 ClimbMode = climbMode,
+                ActionSeq = AvatarActionUtil.CaptureAttackIndex(machine),
                 Hp = 100,
                 Stamina = 100
             };
@@ -496,6 +497,7 @@ namespace InariOnline.Game.Coop
                 msg.SceneName = AvatarStateUtil.GetCurrentSceneName(gm) ?? string.Empty;
                 msg.PosX = px; msg.PosY = py; msg.VelX = vx; msg.VelY = vy;
                 msg.Facing = facing; msg.State = state; msg.ClimbMode = climbMode;
+                try { msg.ActionSeq = AvatarActionUtil.CaptureAttackIndex(machine); } catch (Exception) { msg.ActionSeq = 0; }
                 try
                 {
                     // 真实上报本地血量（房主据此跳过已死亡/不可受击的客人，避免对尸体重复下发受击）

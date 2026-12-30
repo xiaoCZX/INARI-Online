@@ -2585,6 +2585,29 @@ namespace InariOnline.Mod
             _hostSession.CatchUpRequested += pid => HostHandleCatchUpRequest(pid);
             _hostSession.CombatAttackReceived += (pid, msg) => InariOnline.Game.Coop.CombatSyncRuntime.ApplyGuestAttack(pid, msg);
             _hostSession.VoicePacketReceived += (pid, data) => VoiceEngine.OnHostVoiceFromGuest(pid, data);
+            _hostSession.ShurikenFxReceived += (pid, msg) =>
+            {
+                try { InariOnline.Game.Coop.ShurikenFxRuntime.ApplyRemoteFx(msg); } catch (Exception) { }
+                try
+                {
+                    var bytes = msg.Encode();
+                    _hostSession.GetJoinedPlayerIds(_joinedScratch);
+                    for (int i = 0; i < _joinedScratch.Count; i++)
+                        if (_joinedScratch[i] != pid) _hostSession.SendControl(_joinedScratch[i], bytes);
+                }
+                catch (Exception) { }
+            };
+            InariOnline.Game.Coop.ShurikenFxRuntime.OnLocalFx = msg =>
+            {
+                try
+                {
+                    msg.Owner = 0;
+                    var bytes = msg.Encode();
+                    _hostSession.GetJoinedPlayerIds(_joinedScratch);
+                    for (int i = 0; i < _joinedScratch.Count; i++) _hostSession.SendControl(_joinedScratch[i], bytes);
+                }
+                catch (Exception) { }
+            };
             VoiceEngine.SetHooks(null, (skip, data, len) =>
             {
                 try { _hostSession?.BroadcastVoiceExcept(skip, data, 0, len); } catch (Exception) { }
@@ -2843,6 +2866,22 @@ namespace InariOnline.Mod
             };
             _clientSession.PlayerHurtReceived += msg => InariOnline.Game.Coop.CombatSyncRuntime.ApplyGuestHurt(msg);
             _clientSession.TeamRespawnReceived += () => InariOnline.Game.Coop.RespawnRuleRuntime.OnTeamWipeRespawn();
+            _clientSession.ShurikenFxReceived += msg =>
+            {
+                if (msg == null || _clientSession == null) return;
+                if (msg.Owner == _clientSession.LocalPlayerId) return;
+                try { InariOnline.Game.Coop.ShurikenFxRuntime.ApplyRemoteFx(msg); } catch (Exception) { }
+            };
+            InariOnline.Game.Coop.ShurikenFxRuntime.OnLocalFx = msg =>
+            {
+                try
+                {
+                    if (_clientSession == null) return;
+                    msg.Owner = _clientSession.LocalPlayerId;
+                    _clientSession.SendControl(msg.Encode());
+                }
+                catch (Exception) { }
+            };
             _clientSession.VoiceReceived += data => VoiceEngine.OnClientVoice(data);
             VoiceEngine.SetHooks((data, len) =>
             {
@@ -3056,6 +3095,7 @@ namespace InariOnline.Mod
             VoiceEngine.ClearHooks();
             VoiceEngine.Reset();
             InariOnline.Game.Coop.CombatSyncRuntime.OnHostSendHurt = null;
+            InariOnline.Game.Coop.ShurikenFxRuntime.OnLocalFx = null;
             CutsceneSync.LocalCutscenePlayed = null;
             try { _hostSession?.Dispose(); } catch { }
             _hostSession = null;
@@ -3076,6 +3116,7 @@ namespace InariOnline.Mod
             VoiceEngine.ClearHooks();
             VoiceEngine.Reset();
             InariOnline.Game.Coop.CombatSyncRuntime.OnGuestAttack = null;
+            InariOnline.Game.Coop.ShurikenFxRuntime.OnLocalFx = null;
             CutsceneSync.LocalCutscenePlayed = null;
             try { _clientSession?.Dispose(); } catch { }
             _clientSession = null;

@@ -90,6 +90,7 @@ namespace InariOnline.Core.Net
         public event Action<PlayerHurtMsg> PlayerHurtReceived;
         public event Action<HostMigratingMsg> HostMigratingReceived;
         public event Action TeamRespawnReceived;
+        public event Action<ShurikenFxMsg> ShurikenFxReceived;
         public event Action<byte[]> VoiceReceived;
         public long VoicePacketsSent { get; private set; }
 
@@ -268,6 +269,14 @@ namespace InariOnline.Core.Net
                     break;
                 case MsgId.TeamRespawn:
                     TeamRespawnReceived?.Invoke();
+                    break;
+                case MsgId.ShurikenFx:
+                    if (ShurikenFxMsg.TryDecode(r, out var sfx))
+                    {
+                        if (sfx.Kind > 1 || !ProtocolValidation.AllFinite(sfx.X, sfx.Y, sfx.Angle, sfx.Speed, sfx.Range, sfx.EndX, sfx.EndY)) { InvalidPackets++; break; }
+                        ShurikenFxReceived?.Invoke(sfx);
+                    }
+                    else InvalidPackets++;
                     break;
                 case MsgId.Pong:
                     if (!PingMsg.TryDecodePong(r, out var clientTime, out _)) { InvalidPackets++; break; }

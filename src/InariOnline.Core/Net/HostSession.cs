@@ -103,6 +103,7 @@ namespace InariOnline.Core.Net
         public event Action<byte, RespawnActivatedMsg> RespawnPointActivatedReceived;
         public event Action<byte> CatchUpRequested;
         public event Action<byte, CombatAttackMsg> CombatAttackReceived;
+        public event Action<byte, ShurikenFxMsg> ShurikenFxReceived;
         /// <summary>房主端：收到某客人发来的语音包（尚未校验/重写 sender；由 VoiceRouter 处理）。</summary>
         public event Action<byte, byte[]> VoicePacketReceived;
         public long VoicePacketsSent { get; private set; }
@@ -314,6 +315,15 @@ namespace InariOnline.Core.Net
                     {
                         if (!ProtocolValidation.ValidateAndClampCombatAttack(ref ca)) { InvalidPackets++; break; }
                         if (_peers.TryGetValue(peerId, out var pca) && pca.Joined) CombatAttackReceived?.Invoke(peerId, ca);
+                    }
+                    else InvalidPackets++;
+                    break;
+                case MsgId.ShurikenFx:
+                    if (ShurikenFxMsg.TryDecode(r, out var sfx))
+                    {
+                        if (sfx.Kind > 1 || !ProtocolValidation.AllFinite(sfx.X, sfx.Y, sfx.Angle, sfx.Speed, sfx.Range, sfx.EndX, sfx.EndY)) { InvalidPackets++; break; }
+                        sfx.Owner = peerId;
+                        if (_peers.TryGetValue(peerId, out var psf) && psf.Joined) ShurikenFxReceived?.Invoke(peerId, sfx);
                     }
                     else InvalidPackets++;
                     break;

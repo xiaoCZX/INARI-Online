@@ -19,6 +19,7 @@ namespace InariOnline.Game.Coop
         private static CustomAnimator _customAnimator;
         private static int _lastState = -1;
         private static int _lastClimbMode = -1;
+        private static int _lastActionSeq = -1;
         private static bool _visible = true;
         private static readonly RemoteAvatarSmoother _smoother = new RemoteAvatarSmoother();
 
@@ -44,7 +45,7 @@ namespace InariOnline.Game.Coop
                 _visible = true;
                 _smoother.Push(Time.unscaledTime, new Vector2(host.PosX, host.PosY), 2.0f);
                 if (_sprite != null) _sprite.flipX = host.Facing == 0;
-                PlayerAvatarAnimator.Apply(_customAnimator, host.State, host.ClimbMode, host.VelY, ref _lastState, ref _lastClimbMode);
+                PlayerAvatarAnimator.Apply(_customAnimator, host.State, host.ClimbMode, host.VelY, host.ActionSeq, ref _lastState, ref _lastClimbMode, ref _lastActionSeq);
             }
             catch (Exception) { }
         }
@@ -78,6 +79,7 @@ namespace InariOnline.Game.Coop
                 _customAnimator = AvatarProxyUtil.Prepare(root, out _sprite);
                 _lastState = -1;
                 _lastClimbMode = -1;
+                _lastActionSeq = -1;
                 _visible = true;
                 _root = root;
                 HostTransform = root.transform;
@@ -101,6 +103,7 @@ namespace InariOnline.Game.Coop
             _customAnimator = null;
             _lastState = -1;
             _lastClimbMode = -1;
+            _lastActionSeq = -1;
             _visible = true;
             _smoother.Clear();
         }

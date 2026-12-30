@@ -246,6 +246,9 @@ namespace InariOnline.Game.Coop
             if (gm == null || gm.PlayMode != PlayMode.GameMode || gm.PlayerStateMachine == null) return;
             var localEntity = gm.PlayerStateMachine.Entity;
             if (localEntity == null || inst.Source == null || inst.Source != localEntity) return;
+            // 只转发真正的攻击判定框（Box/Circle/Ray/BoxCast/MultiBox）；忽略投射物 TriggerSink/SingleTarget 判定器，
+            // 否则远处同步的纯视觉苦无（Source 也挂在本地主角上）会被误当成玩家攻击转发给房主。
+            if (!(inst.Lifetime?.Detector is IHitShapeQuery)) return;
 
             state.AttackSent = true;
             if (!TryBuildNativeAttack(inst, gm.PlayerStateMachine, out var msg)) return;

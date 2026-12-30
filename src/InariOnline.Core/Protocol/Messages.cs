@@ -67,6 +67,7 @@ namespace InariOnline.Core.Protocol
         PlayerHurt = 0x74,
         HostMigrating = 0x75,
         TeamRespawn = 0x76,
+        ShurikenFx = 0x77,
         RejoinRequest = 0x50,
         RejoinAccepted = 0x51,
         RejoinRejected = 0x52

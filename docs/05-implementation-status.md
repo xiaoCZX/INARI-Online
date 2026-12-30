@@ -662,3 +662,17 @@ Start-Process "D:\project\INARI-Online\.tools\game-run\Inari.exe" -WorkingDirect
 - **死亡模式1 卡死修正**：`HostPollTeamWipe` 不再要求房主会话必须为 `InGame`（房主单独进入存档时 HostSession 可能仍为 Lobby），房内无客人或客人未进入游戏时房主阵亡也判定全体阵亡并立即在上一重生点复活；客人加入后 `_hostBeginLoadPending` 使用 `IsHostInGameScene` 判断。
 - 单测 118 通过 / 0 失败。
 - 协议升至 **v17**（Pump 协议 **v2**，两端必须同时更新）。
+
+## 3.54 普通攻击挥刀动画同步 / 投掷苦无与苦无闪现特效同步（2026-12-30，协议 v18）
+
+- **其他端看不到平地上的挥刀动作**：
+  - 根因：普通攻击动画由 `PlayerAttackPattern` 用 `CustomAnimator.SetInt(NormalAttack, attackIndex)` 驱动，而代理/镜像的 `PlayerAvatarAnimator` 只调用了 `SetTrigger(NormalAttack)`，且同状态挥刀（连击）因为 `state == lastState` 被直接跳过。
+  - 修复：`AvatarStateMsg.ActionSeq / PlayerSnapshot.ActionSeq` 现携带本地普通攻击连段索引（`AvatarActionUtil.CaptureAttackIndex` 读取 `PlayerAttackPattern.AttackIndex`）；`PlayerAvatarAnimator.Apply` 增加 `actionSeq/lastActionSeq`，进入或连击变化时用 `SetInt(NormalAttack, index)` 驱动攻击动画；`PlayerCloneService`/`CoopRemotePlayerView` 同步记录 `LastActionSeq`。
+- **其他玩家看不到投掷苦无 / 苦无闪现特效**：
+  - 新增 `ShurikenFx(0x77)` 消息（Owner/Kind/坐标/角度/速度/射程/终点），房主按连接身份重写 Owner 并转发其他客人；`HostSession.ShurikenFxReceived`、`ClientSession.ShurikenFxReceived` 路由。
+  - 新增 `ShurikenFxRuntime` + `ShurikenFxPatches`：本地主角 `CreateShuriken` 后上报投掷事件；`ShurikenTeleport` 前后记录起止点上报闪现事件。
+  - 远端收到后纯视觉复现：投掷苦无从 `ProjectilePoolingManager.Pop("Shuriken")` 取出、禁用所有 Collider、`Shoot(0, speed, 本地主角)` 后由 `RemoteShurikenVisual` 按射程/速度定时安静回收（不结算伤害、不影响本地玩家苦无/连击状态）；闪现特效调用游戏原生 `PlayerRunTimeEffectManager.CreateRange(start,end)` 与 `BackgroundDecalManager.SpreadShurikenTrail(start,end)`。
+  - 同时加固客人原生攻击转发：只转发 `IHitShapeQuery` 形状判定器（Box/Circle/Ray/BoxCast/MultiBox），忽略 TriggerSink/SingleTarget 判定器，避免纯视觉苦无被误当成本地攻击发给房主。
+- 补丁登记新增 `CreateShuriken coop fx` 与 `ShurikenTeleport coop fx`（`PatchRegistry` 共 27 项）。
+- 单测 119 通过 / 0 失败（新增 ShurikenFxMsg 编解码/截断/会话路由与房主重写 Owner 测试）。
+- 协议升至 **v18**（两端必须同时更新）。

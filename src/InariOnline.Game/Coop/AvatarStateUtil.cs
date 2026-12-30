@@ -123,9 +123,25 @@ namespace InariOnline.Game.Coop
     }
 
     /// <summary>按状态+爬墙子状态驱动只做显示的角色 CustomAnimator（客人端房主镜像、房主端客人代理共用）。</summary>
+    public static class AvatarActionUtil
+    {
+        /// <summary>当前普通攻击连段索引（0..2），用于其他端复现普通攻击挥刀动画。</summary>
+        public static ushort CaptureAttackIndex(PlayerStateMachine machine)
+        {
+            try
+            {
+                if (machine == null) return 0;
+                var st = machine.GetState<PlayerAttackState>(PlayerStateType.Attack);
+                if (st != null && st.Pattern is PlayerAttackPattern p) return (ushort)Mathf.Clamp(p.AttackIndex, 0, 15);
+            }
+            catch (Exception) { }
+            return 0;
+        }
+    }
+
     public static class PlayerAvatarAnimator
     {
-        public static void Apply(CustomAnimator animator, int state, int climbMode, float velY, ref int lastState, ref int lastClimbMode)
+        public static void Apply(CustomAnimator animator, int state, int climbMode, float velY, int actionSeq, ref int lastState, ref int lastClimbMode, ref int lastActionSeq)
         {
             if (animator == null) { lastState = state; return; }
             try
@@ -152,8 +168,17 @@ namespace InariOnline.Game.Coop
                     return;
                 }
                 lastClimbMode = -1;
-                if (state == lastState) return;
+                if (state == lastState && actionSeq == lastActionSeq) return;
+                bool sameState = state == lastState;
                 lastState = state;
+                lastActionSeq = actionSeq;
+                if ((PlayerStateType)state == PlayerStateType.Attack)
+                {
+                    // 普通攻击使用 SetInt(NormalAttack, 连段序号) 驱动动画（不能只 SetTrigger，否则代理/镜像看不到挥刀动作）
+                    animator.SetInt(AnimationParameter.NormalAttack, Mathf.Clamp(actionSeq, 0, 2));
+                    return;
+                }
+                if (sameState) return;
                 switch ((PlayerStateType)state)
                 {
                     case PlayerStateType.Idle: animator.SetTrigger(AnimationParameter.Idle); break;
@@ -166,7 +191,6 @@ namespace InariOnline.Game.Coop
                     case PlayerStateType.Landing: animator.SetTrigger(AnimationParameter.Land); break;
                     case PlayerStateType.Dash: animator.SetTrigger(AnimationParameter.Dash); break;
                     case PlayerStateType.DashAttack: animator.SetTrigger(AnimationParameter.Dash); break;
-                    case PlayerStateType.Attack: animator.SetTrigger(AnimationParameter.NormalAttack); break;
                     case PlayerStateType.JumpAttack: animator.SetTrigger(AnimationParameter.JumpAttack); break;
                     case PlayerStateType.Throw: animator.SetTrigger(AnimationParameter.ThrowStand); break;
                     case PlayerStateType.ShurikenDash: animator.SetTrigger(AnimationParameter.ShurikenDash); break;
@@ -182,10 +206,11 @@ namespace InariOnline.Game.Coop
             catch (Exception) { }
         }
 
-        public static void Reset(ref int lastState, ref int lastClimbMode)
+        public static void Reset(ref int lastState, ref int lastClimbMode, ref int lastActionSeq)
         {
             lastState = -1;
             lastClimbMode = -1;
+            lastActionSeq = -1;
         }
     }
 }

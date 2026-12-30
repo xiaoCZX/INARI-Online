@@ -35,3 +35,5 @@ docs/recon/evidence/*.mp4
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+.worktrees/
