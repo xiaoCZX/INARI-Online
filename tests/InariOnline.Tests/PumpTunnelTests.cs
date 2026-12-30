@@ -21,7 +21,8 @@ namespace InariOnline.Tests
                 SessionNonce = 0xAABBCCDDEEFF0011UL,
                 ClientNonce = 42,
                 GameFingerprintTag = PumpHello.TagFromHex("242d918f09f6c2ed"),
-                ModVersion = "0.1.0"
+                ModVersion = "0.1.0",
+                PasswordProof = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 }
             };
             var bytes = PumpCodec.EncodeHello(hello);
             Assert.True(PumpCodec.TryDecodeHello(bytes, 0, bytes.Length, out var decoded));
@@ -30,6 +31,7 @@ namespace InariOnline.Tests
             Assert.Equal(hello.ClientNonce, decoded.ClientNonce);
             Assert.Equal(hello.GameFingerprintTag, decoded.GameFingerprintTag);
             Assert.Equal(hello.ModVersion, decoded.ModVersion);
+            Assert.Equal(hello.PasswordProof, decoded.PasswordProof);
             Assert.Equal(PumpProtocol.Version, decoded.PumpVersion);
         }
 

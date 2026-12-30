@@ -16,11 +16,12 @@ namespace InariOnline.Transport
         bool IsConnected { get; }
         /// <summary>连接是否已经明确关闭/失败（与“仍在 Connecting/FindingRoute 建立中”区分）。</summary>
         bool IsClosed { get; }
+        int RemoteCloseReason { get; }
         /// <summary>发送一条有边界的消息。reliable=false 时应使用 Unreliable|NoNagle|NoDelay。</summary>
         bool Send(byte[] data, int length, bool reliable);
-        /// <summary>非阻塞取出一条消息；返回 0 表示当前没有消息。lane 为 SNS 泳道号（0=隧道，1=语音）。</summary>
+        /// <summary>非阻塞取出一条消息。0 表示没有消息，-1 表示消息超过上限并已丢弃。</summary>
         int Receive(byte[] buffer, out bool reliable, out int lane);
-        void Close(int reason, string debug);
+        void Close(int reason, string debug, bool linger = false);
     }
 
     /// <summary>监听端抽象：房主侧接受新连接并把连接交给 HostPump。</summary>
@@ -36,6 +37,7 @@ namespace InariOnline.Transport
         public ulong RemoteSteamId { get; set; }
         public int CurrentGuestCount { get; set; }
         public int MaxPlayers { get; set; }
+        public PlayerIdValue FreePlayerId { get; set; }
     }
 
     public sealed class PumpValidationResult
@@ -75,6 +77,11 @@ namespace InariOnline.Transport
         public long DropTooLarge;
         public long DropUnexpectedSource;
         public long DropNotOpen;
+    }
+
+    public static class SnsMessageLimits
+    {
+        public static bool Fits(int length, int bufferLength) => length > 0 && length <= PumpProtocol.MaxDatagramBytes && length <= bufferLength;
     }
 
     /// <summary>
@@ -162,10 +169,12 @@ namespace InariOnline.Transport
         public ulong ConnectionId { get; }
         public ulong RemoteSteamId { get; }
         public ulong LocalSteamId { get; }
+        public int RemoteCloseReason { get; private set; }
         internal bool Connected;
 
         /// <summary>测试开关：模拟 SNS 发送队列满时丢弃不可靠消息。</summary>
         public bool DropUnreliable { get; set; }
+        public bool FailReliableSend { get; set; }
 
         internal InMemorySnsLink(InMemorySnsNetwork network, ulong localSteamId, ulong remoteSteamId, ulong connectionId)
         {
@@ -188,6 +197,7 @@ namespace InariOnline.Transport
             if (data == null || length <= 0 || length > data.Length) return false;
             if (!IsConnected) return false;
             if (!reliable && DropUnreliable) return false;
+            if (reliable && FailReliableSend) return false;
             var peer = Peer;
             var copy = new byte[length];
             Buffer.BlockCopy(data, 0, copy, 0, length);
@@ -207,23 +217,28 @@ namespace InariOnline.Transport
             {
                 if (_inbox.Count == 0) return 0;
                 var msg = _inbox.Dequeue();
-                if (msg.Data.Length > buffer.Length)
-                {
-                    // 模拟真实环境：缓冲区不够时消息被截断/丢弃；调用方应使用 >= MaxDatagramBytes 的缓冲
-                    return 0;
-                }
+                if (!SnsMessageLimits.Fits(msg.Data.Length, buffer.Length)) return -1;
                 Buffer.BlockCopy(msg.Data, 0, buffer, 0, msg.Data.Length);
                 reliable = msg.Reliable;
                 return msg.Data.Length;
             }
         }
 
-        public void Close(int reason, string debug)
+        public void Close(int reason, string debug, bool linger = false)
         {
-            lock (_gate) _closed = true;
+            lock (_gate)
+            {
+                if (_closed) return;
+                _closed = true;
+                _inbox.Clear();
+            }
             Connected = false;
             var p = Peer;
-            if (p != null) p.Connected = false;
+            if (p != null)
+            {
+                p.RemoteCloseReason = reason;
+                p.Connected = false;
+            }
         }
 
         /// <summary>模拟底层连接中断（拔线/对端关闭）。</summary>

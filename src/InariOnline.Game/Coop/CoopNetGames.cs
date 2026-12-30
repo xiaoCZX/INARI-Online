@@ -28,13 +28,18 @@ namespace InariOnline.Game.Coop
         private bool _inGame;
         private readonly Dictionary<byte, Vector3> _lastPos = new Dictionary<byte, Vector3>();
         private readonly Dictionary<byte, Vector3> _lastVel = new Dictionary<byte, Vector3>();
-        private readonly Dictionary<byte, Vector3> _lastKnownPos = new Dictionary<byte, Vector3>(); // 客人断线瞬间的位置（重连后在其附近恢复克隆）
+        private readonly Dictionary<ulong, (Vector3 Position, string Scene)> _lastKnownPos = new Dictionary<ulong, (Vector3, string)>();
+        private readonly Func<byte, ulong> _steamIdForSlot;
         private readonly Dictionary<byte, float> _nextSpawnTry = new Dictionary<byte, float>();
         private float _lastCollectTime = -1f;
         private string _sceneName = string.Empty;
         public SessionRules Rules { get; private set; } = new SessionRules();
         public long InputsApplied { get; private set; }
         public int SpawnedClones => _spawned.Count;
+
+        public CoopHostGame(Func<byte, ulong> steamIdForSlot) => _steamIdForSlot = steamIdForSlot;
+
+        public void ForgetReconnectPosition(ulong steamId) => _lastKnownPos.Remove(steamId);
 
         public void OnPlayerJoined(byte playerId)
         {
@@ -49,25 +54,22 @@ namespace InariOnline.Game.Coop
             _joined.Remove(playerId);
             _present.Remove(playerId);
             UpdateAuthoritativePlayerCount();
-            bool transient = reason == DisconnectReasonCode.Timeout || reason == DisconnectReasonCode.TransportClosed;
+            ulong steamId = _steamIdForSlot(playerId);
+            bool transient = steamId != 0 && (reason == DisconnectReasonCode.Timeout || reason == DisconnectReasonCode.TransportClosed);
             var clone = PlayerCloneService.Find(playerId);
-            if (clone != null)
+            if (transient && clone != null)
             {
-                if (transient)
-                {
-                    if (clone.LastAvatar != null) _lastKnownPos[playerId] = new Vector3(clone.LastAvatar.PosX, clone.LastAvatar.PosY, 0f);
-                    else if (clone.Machine != null) _lastKnownPos[playerId] = clone.Machine.transform.position;
-                }
-                else
-                {
-                    _lastKnownPos.Remove(playerId);
-                    PlayerCloneService.ForgetAvatarState(playerId);
-                }
+                string scene = SceneManager.GetActiveScene().name;
+                if (clone.LastAvatar != null) _lastKnownPos[steamId] = (new Vector3(clone.LastAvatar.PosX, clone.LastAvatar.PosY, 0f), clone.LastAvatar.SceneName);
+                else if (clone.Machine != null) _lastKnownPos[steamId] = (clone.Machine.transform.position, scene);
             }
+            else if (!transient) ForgetReconnectPosition(steamId);
+            PlayerCloneService.ForgetAvatarState(playerId);
+            _nextSpawnTry.Remove(playerId);
+            _lastPos.Remove(playerId);
+            _lastVel.Remove(playerId);
             if (_spawned.Remove(playerId))
             {
-                _lastPos.Remove(playerId);
-                _lastVel.Remove(playerId);
                 PlayerCloneService.Despawn(playerId);
                 CoopLog.I($"[NetGame] 客人 P{playerId} 离开（{reason}），已移除克隆角色{(transient ? "（保留位置，等待自动重连）" : string.Empty)}");
             }
@@ -296,7 +298,7 @@ namespace InariOnline.Game.Coop
             else
             {
                 _present.Remove(playerId);
-                _lastKnownPos.Remove(playerId);
+                ForgetReconnectPosition(_steamIdForSlot(playerId));
                 PlayerCloneService.ForgetAvatarState(playerId);
                 if (_spawned.Remove(playerId))
                 {
@@ -320,11 +322,11 @@ namespace InariOnline.Game.Coop
             var offset = new Vector3(1.5f * p, 0f, 0f);
             CloneHandle h;
             string error;
-            if (_lastKnownPos.TryGetValue(p, out var restored))
+            ulong steamId = _steamIdForSlot(p);
+            if (_lastKnownPos.Remove(steamId, out var restored) && restored.Scene == SceneManager.GetActiveScene().name)
             {
-                _lastKnownPos.Remove(p);
-                h = PlayerCloneService.SpawnProxyAt(p, restored, out error);
-                if (h != null) CoopLog.I($"[NetGame] 客人 P{p} 断线重连：按断线前位置 ({restored.x:0.0},{restored.y:0.0}) 恢复显示代理");
+                h = PlayerCloneService.SpawnProxyAt(p, restored.Position, out error);
+                if (h != null) CoopLog.I($"[NetGame] 客人 P{p} 断线重连：按断线前位置 ({restored.Position.x:0.0},{restored.Position.y:0.0}) 恢复显示代理");
             }
             else h = PlayerCloneService.SpawnProxy(p, offset, out error);
             if (h != null) _spawned.Add(p);

@@ -59,7 +59,7 @@ namespace InariOnline.Steam
 
         public SteamSnsLink ConnectClient(ulong hostSteamId)
         {
-            var link = new SteamSnsLink(this, hostSteamId, outbound: true, forceRelay: _forceRelay);
+            var link = new SteamSnsLink(this, hostSteamId);
             link.StartConnect(hostSteamId);
             return link;
         }
@@ -70,79 +70,50 @@ namespace InariOnline.Steam
             _links[link.ConnectionId] = link;
         }
 
-        internal void Unregister(ulong connectionId)
+        internal void Unregister(SteamSnsLink link)
         {
-            _links.Remove(connectionId);
-        }
-
-        internal void MarkPending(SteamSnsLink link)
-        {
-            _pending.Enqueue(link);
+            if (_links.TryGetValue(link.ConnectionId, out var current) && ReferenceEquals(link, current)) _links.Remove(link.ConnectionId);
         }
 
         private void OnConnectionStatusChanged(SteamNetConnectionStatusChangedCallback_t data)
         {
             if (_disposed) return;
             uint connId = data.m_hConn.m_HSteamNetConnection;
-            bool fromListenSocket = data.m_info.m_hListenSocket.m_HSteamListenSocket != 0;
+            bool inbound = IsListening && data.m_info.m_hListenSocket.m_HSteamListenSocket == _listenSocket.m_HSteamListenSocket;
             var state = data.m_info.m_eState;
             ulong remote = data.m_info.m_identityRemote.GetSteamID64();
 
-            if (fromListenSocket)
+            if (inbound && state == ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_Connecting)
             {
-                if (state == ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_Connecting)
+                if (_links.ContainsKey(connId)) return;
+                if (_links.Count >= PumpProtocol.MaxPendingLinks + 3)
                 {
-                    var result = SteamNetworkingSockets.AcceptConnection(data.m_hConn);
-                    if (result != EResult.k_EResultOK)
-                    {
-                        SteamGateway.Log($"[SNS] AcceptConnection 失败 conn={connId} result={result}");
-                        SteamNetworkingSockets.CloseConnection(data.m_hConn, 0, "accept failed", false);
-                    }
+                    SteamNetworkingSockets.CloseConnection(data.m_hConn, 0, "too many connections", false);
                     return;
                 }
-                if (state == ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_Connected)
-                {
-                    if (!_links.ContainsKey(connId))
-                    {
-                        var link = new SteamSnsLink(this, remote, outbound: false, forceRelay: _forceRelay, connectionId: connId);
-                        _links[connId] = link;
-                        link.OnStateChanged(state, remote);
-                        _pending.Enqueue(link);
-                    }
-                    return;
-                }
-                if (state == ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_ClosedByPeer ||
-                    state == ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_ProblemDetectedLocally)
-                {
-                    if (_links.TryGetValue(connId, out var link))
-                    {
-                        link.OnStateChanged(state, remote);
-                        _links.Remove(connId);
-                    }
-                    else
-                    {
-                        SteamNetworkingSockets.CloseConnection(data.m_hConn, 0, "closed", false);
-                    }
-                    return;
-                }
+                var accepted = new SteamSnsLink(this, remote, connId);
+                accepted.OnStateChanged(state, remote, 0);
+                Register(accepted);
+                var result = SteamNetworkingSockets.AcceptConnection(data.m_hConn);
+                if (result != EResult.k_EResultOK) accepted.Close(0, "accept failed");
                 return;
             }
 
-            // 本端主动 ConnectP2P 建立的连接
-            if (_links.TryGetValue(connId, out var outboundLink))
-            {
-                outboundLink.OnStateChanged(state, remote);
-                if (state == ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_ClosedByPeer ||
-                    state == ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_ProblemDetectedLocally)
-                {
-                    _links.Remove(connId);
-                }
-            }
+            if (!_links.TryGetValue(connId, out var link)) return;
+            bool wasConnected = link.IsConnected;
+            link.OnStateChanged(state, remote, data.m_info.m_eEndReason);
+            if (inbound && link.IsConnected && !wasConnected) _pending.Enqueue(link);
         }
 
         public void Poll()
         {
-            // Steam 回调由上层每帧调用 SteamGateway.Pump()（SteamAPI.RunCallbacks）驱动
+            if (_disposed || !IsListening) return;
+            List<SteamSnsLink> expired = null;
+            foreach (var link in _links.Values)
+                if (!link.IsConnected && Environment.TickCount - link.CreatedAt >= PumpProtocol.JoinTimeoutSeconds * 1000)
+                    (expired ??= new List<SteamSnsLink>()).Add(link);
+            if (expired != null)
+                foreach (var link in expired) link.Close(0, "SNS connection timed out");
         }
 
         public ISnsLink AcceptPending()
@@ -182,7 +153,7 @@ namespace InariOnline.Steam
         {
             if (_disposed) return;
             _disposed = true;
-            foreach (var link in _links.Values)
+            foreach (var link in new List<SteamSnsLink>(_links.Values))
             {
                 try { link.Close(0, "listener disposed"); } catch { /* ignore */ }
             }
@@ -199,6 +170,8 @@ namespace InariOnline.Steam
 
     public sealed class SteamSnsLink : ISnsLink
     {
+        // Steam reserves 1000–1999 for application-defined connection end reasons.
+        private const int AppReasonBase = 1000;
         private struct Received
         {
             public byte[] Data;
@@ -207,32 +180,29 @@ namespace InariOnline.Steam
         }
 
         private readonly SteamSnsListener _listener;
-        private readonly bool _outbound;
-        private readonly bool _forceRelay;
         private readonly Queue<Received> _inbox = new Queue<Received>();
         private readonly IntPtr[] _ptrs = new IntPtr[16];
         private HSteamNetConnection _conn = HSteamNetConnection.Invalid;
         private ESteamNetworkingConnectionState _state = ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_None;
         private ulong _remoteSteamId;
         private uint _connectionId;
-        private bool _registered;
+
+        internal int CreatedAt { get; } = Environment.TickCount;
 
         public ulong ConnectionId => _connectionId;
         public ulong RemoteSteamId => _remoteSteamId;
+        public int RemoteCloseReason { get; private set; }
         public bool IsConnected => _state == ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_Connected;
         public bool IsClosed => _state == ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_ClosedByPeer ||
                                 _state == ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_ProblemDetectedLocally ||
-                                (_connectionId == 0);
+                                (_conn.m_HSteamNetConnection == 0);
         public ESteamNetworkingConnectionState State => _state;
 
-        internal SteamSnsLink(SteamSnsListener listener, ulong remoteSteamId, bool outbound, bool forceRelay, uint connectionId = 0)
+        internal SteamSnsLink(SteamSnsListener listener, ulong remoteSteamId, uint connectionId = 0)
         {
             _listener = listener;
             _remoteSteamId = remoteSteamId;
-            _outbound = outbound;
-            _forceRelay = forceRelay;
             _connectionId = connectionId;
-            _registered = connectionId != 0;
             _conn = new HSteamNetConnection(connectionId);
         }
 
@@ -240,25 +210,21 @@ namespace InariOnline.Steam
         {
             var identity = new SteamNetworkingIdentity();
             identity.SetSteamID64(hostSteamId);
-            var options = SteamSnsListener.BuildOptions(_forceRelay);
+            var options = SteamSnsListener.BuildOptions(_listener.ForceRelay);
             _conn = SteamNetworkingSockets.ConnectP2P(ref identity, 0, options.Length, options);
             _connectionId = _conn.m_HSteamNetConnection;
             _state = _connectionId == 0
                 ? ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_ProblemDetectedLocally
                 : ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_Connecting;
-            if (_connectionId != 0 && !_registered)
-            {
-                _registered = true;
-                _listener.Register(this);
-            }
-            SteamGateway.Log($"[SNS] ConnectP2P -> host={hostSteamId} conn={_connectionId} forceRelay={_forceRelay}");
+            if (_connectionId != 0) _listener.Register(this);
+            SteamGateway.Log($"[SNS] ConnectP2P -> host={hostSteamId} conn={_connectionId} forceRelay={_listener.ForceRelay}");
             if (_connectionId == 0)
             {
                 SteamGateway.Log("[SNS] ConnectP2P 返回无效连接句柄（Steam 未就绪或主机 ID 无效）");
             }
         }
 
-        internal void OnStateChanged(ESteamNetworkingConnectionState state, ulong remoteSteamId)
+        internal void OnStateChanged(ESteamNetworkingConnectionState state, ulong remoteSteamId, int endReason)
         {
             var prev = _state;
             _state = state;
@@ -269,11 +235,20 @@ namespace InariOnline.Steam
             {
                 SteamGateway.Log($"[SNS] conn={_connectionId} remote={_remoteSteamId} state {prev} -> {state}");
             }
+            if (state == ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_ClosedByPeer ||
+                state == ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_ProblemDetectedLocally)
+            {
+                if (state == ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_ClosedByPeer &&
+                    endReason > AppReasonBase && endReason <= AppReasonBase + byte.MaxValue)
+                    RemoteCloseReason = endReason - AppReasonBase;
+                try { if (_inbox.Count == 0) PumpIncoming(); }
+                finally { ReleaseHandle(0, "peer disconnected", false); }
+            }
         }
 
         public bool Send(byte[] data, int length, bool reliable)
         {
-            if (!IsConnected || data == null || length <= 0 || length > data.Length) return false;
+            if (!IsConnected || data == null || !SnsMessageLimits.Fits(length, data.Length)) return false;
             IntPtr native = Marshal.AllocHGlobal(length);
             try
             {
@@ -300,31 +275,23 @@ namespace InariOnline.Steam
         private void PumpIncoming()
         {
             if (_conn.m_HSteamNetConnection == 0) return;
-            int guard = 0;
-            while (guard++ < 8)
+            int count = SteamNetworkingSockets.ReceiveMessagesOnConnection(_conn, _ptrs, _ptrs.Length);
+            for (int i = 0; i < count; i++)
             {
-                int count = SteamNetworkingSockets.ReceiveMessagesOnConnection(_conn, _ptrs, _ptrs.Length);
-                if (count <= 0) break;
-                for (int i = 0; i < count; i++)
+                IntPtr ptr = _ptrs[i];
+                try
                 {
-                    IntPtr ptr = _ptrs[i];
                     var msg = SteamNetworkingMessage_t.FromIntPtr(ptr);
-                    try
+                    byte[] bytes = null;
+                    if (SnsMessageLimits.Fits(msg.m_cbSize, PumpProtocol.MaxDatagramBytes) && msg.m_pData != IntPtr.Zero)
                     {
-                        if (msg.m_cbSize > 0 && msg.m_pData != IntPtr.Zero)
-                        {
-                            var bytes = new byte[msg.m_cbSize];
-                            Marshal.Copy(msg.m_pData, bytes, 0, msg.m_cbSize);
-                            bool reliable = (msg.m_nFlags & Constants.k_nSteamNetworkingSend_Reliable) != 0;
-                            _inbox.Enqueue(new Received { Data = bytes, Reliable = reliable, Lane = msg.m_idxLane });
-                        }
+                        bytes = new byte[msg.m_cbSize];
+                        Marshal.Copy(msg.m_pData, bytes, 0, msg.m_cbSize);
                     }
-                    finally
-                    {
-                        SteamNetworkingMessage_t.Release(ptr);
-                    }
+                    bool reliable = (msg.m_nFlags & Constants.k_nSteamNetworkingSend_Reliable) != 0;
+                    _inbox.Enqueue(new Received { Data = bytes, Reliable = reliable, Lane = msg.m_idxLane });
                 }
-                if (count < _ptrs.Length) break;
+                finally { SteamNetworkingMessage_t.Release(ptr); }
             }
         }
 
@@ -336,20 +303,29 @@ namespace InariOnline.Steam
             if (_inbox.Count == 0) PumpIncoming();
             if (_inbox.Count == 0) return 0;
             var msg = _inbox.Dequeue();
-            int n = Math.Min(msg.Data.Length, buffer.Length);
-            Buffer.BlockCopy(msg.Data, 0, buffer, 0, n);
+            if (msg.Data == null || msg.Data.Length > buffer.Length) return -1;
+            Buffer.BlockCopy(msg.Data, 0, buffer, 0, msg.Data.Length);
             reliable = msg.Reliable;
             lane = msg.Lane;
-            return n;
+            return msg.Data.Length;
         }
 
-        public void Close(int reason, string debug)
+        public void Close(int reason, string debug, bool linger = false)
         {
-            if (_conn.m_HSteamNetConnection != 0 && _state != ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_ClosedByPeer)
-            {
-                try { SteamNetworkingSockets.CloseConnection(_conn, reason, debug ?? string.Empty, false); } catch { /* ignore */ }
-            }
+            _inbox.Clear();
             _state = ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_ClosedByPeer;
+            ReleaseHandle(reason, debug, linger);
+        }
+
+        private void ReleaseHandle(int reason, string debug, bool linger)
+        {
+            var handle = _conn;
+            _conn = HSteamNetConnection.Invalid;
+            _listener.Unregister(this);
+            if (handle.m_HSteamNetConnection == 0) return;
+            int steamReason = reason > 0 && reason <= byte.MaxValue ? AppReasonBase + reason : 0;
+            try { SteamNetworkingSockets.CloseConnection(handle, steamReason, debug ?? string.Empty, linger); }
+            catch (Exception ex) { SteamSnsListener.LogDropThrottled("[SNS] CloseConnection: " + ex.Message); }
         }
 
         public SnsQuality GetQuality()

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using InariOnline.Core.Net;
 using InariOnline.Core.Protocol;
 using InariOnline.Core.Rules;
 using InariOnline.Game;
@@ -38,6 +39,7 @@ namespace InariOnline.Mod
         private float WinW => ContentW + 2f * GroupX + 8f;
 
         private bool _showOverlay;
+        private JoinApproval _displayedJoinRequest;
         private int _f8Mode; // 0=隐藏 1=房间面板 2=留言板
         private bool _showFriendList;
         private bool _chatInputActive;
@@ -314,10 +316,10 @@ namespace InariOnline.Mod
                     // Q 快捷键：收到召集时 Q = 同意前往；自己在 BOSS 战中时 Q = 发起召集（F8 面板/设置页/聊天输入时无效）
                     if (kb.qKey.wasPressedThisFrame && _f8Mode != 1 && _f8Mode != 3) TryQuickGatherKey();
                     // 房主处理被踢客人加入申请：Y 同意 / N 拒绝（10 秒有效；聊天输入/弹窗时不触发）
-                    if (OnlineRuntime.HasPendingJoinRequest)
+                    if (_displayedJoinRequest != null)
                     {
-                        if (kb.yKey.wasPressedThisFrame) OnlineRuntime.RespondJoinRequestFromUi(true);
-                        else if (kb.nKey.wasPressedThisFrame) OnlineRuntime.RespondJoinRequestFromUi(false);
+                        if (kb.yKey.wasPressedThisFrame) OnlineRuntime.RespondJoinRequestFromUi(_displayedJoinRequest, true);
+                        else if (kb.nKey.wasPressedThisFrame) OnlineRuntime.RespondJoinRequestFromUi(_displayedJoinRequest, false);
                     }
                 }
             }
@@ -878,12 +880,14 @@ namespace InariOnline.Mod
 
         private void DrawJoinRequestHud()
         {
-            if (!OnlineRuntime.HasPendingJoinRequest) return;
+            if (Event.current.type == EventType.Repaint) _displayedJoinRequest = OnlineRuntime.PendingJoinRequest;
+            var request = _displayedJoinRequest;
+            if (request == null) return;
             var t = _theme;
             float u = U;
-            float rem = OnlineRuntime.PendingJoinRequestRemaining;
-            string name = OnlineRuntime.PendingJoinRequestName;
-            string prompt = $"{Gold("【加入申请】")}{name} 曾被踢出，请求重新加入房间（剩 {rem:0} 秒）\n按 <color=#{Hex(PixelTheme.ColGold)}>Y</color> 同意 / 按 <color=#{Hex(PixelTheme.ColDanger)}>N</color> 拒绝（同意后本次房间后续无需再申请）";
+            double rem = Math.Max(0, request.Deadline - Time.unscaledTime);
+            string name = SteamGateway.GetPersonaName(request.SteamId);
+            string prompt = $"{Gold("【加入申请】")}{name} 曾被踢出，请求重新加入房间（剩 {rem:0} 秒）\n按 <color=#{Hex(PixelTheme.ColGold)}>Y</color> 同意 / 按 <color=#{Hex(PixelTheme.ColDanger)}>N</color> 拒绝（成功加入后，本次房间后续无需再申请）";
             float w = Mathf.Min(620f * u, Mathf.Max(240f, Screen.width - 40f));
             float innerW = w - 24f * u;
             float th = t.Text.MeasureHeight(prompt, PanelScale, innerW);
@@ -903,8 +907,8 @@ namespace InariOnline.Mod
             var noRect = new Rect(okRect.xMax + 8f * u, by, noW, BtnH);
             _gatherHitRects.Add(okRect);
             _gatherHitRects.Add(noRect);
-            if (Button(okRect, "同意 (Y)")) OnlineRuntime.RespondJoinRequestFromUi(true);
-            if (Button(noRect, "拒绝 (N)", true, true)) OnlineRuntime.RespondJoinRequestFromUi(false);
+            if (Button(okRect, "同意 (Y)")) OnlineRuntime.RespondJoinRequestFromUi(request, true);
+            if (Button(noRect, "拒绝 (N)", true, true)) OnlineRuntime.RespondJoinRequestFromUi(request, false);
         }
 
         private static readonly List<byte> _voiceSpeakScratch = new List<byte>(4);
@@ -1506,7 +1510,8 @@ namespace InariOnline.Mod
                         () => { cfg.BalancePoisePerExtraPlayer.Value = Mathf.Max(0f, cfg.BalancePoisePerExtraPlayer.Value - 5f); SaveSettings(); },
                         () => { cfg.BalancePoisePerExtraPlayer.Value = Mathf.Min(1000f, cfg.BalancePoisePerExtraPlayer.Value + 5f); SaveSettings(); });
                 }
-                Label(0f, ref y, W, Muted("当前效果：" + cfg.BuildBalanceOptions().Describe(cfg.MaxPlayers.Value)), PanelScale, null, 6f);
+                var roomRules = OnlineRuntime.DisplayRoomRules;
+                Label(0f, ref y, W, Muted("当前效果：" + roomRules.ToBalance().Describe(roomRules.MaxPlayers)), PanelScale, null, 6f);
             }
             else if (_settingsTab == 3)
             {
@@ -1638,15 +1643,16 @@ namespace InariOnline.Mod
                 $"状态：{OnlineRuntime.Status}",
                 string.IsNullOrEmpty(OnlineRuntime.TunnelInfo) ? Dim(" ") : OnlineRuntime.TunnelInfo);
 
-            string penalty = cfg.DeathPenaltyEnabled.Value
-                ? $"惩罚 {cfg.DeathPenaltyBaseSeconds.Value:0.#}s 起每次 +{cfg.DeathPenaltyIncrementSeconds.Value:0.#}s 上限 {cfg.DeathPenaltyMaxSeconds.Value:0.#}s"
+            var roomRules = OnlineRuntime.DisplayRoomRules;
+            string penalty = roomRules.DeathPenaltyEnabled
+                ? $"惩罚 {roomRules.DeathPenaltyBaseSeconds:0.#}s 起每次 +{roomRules.DeathPenaltyIncrementSeconds:0.#}s 上限 {roomRules.DeathPenaltyMaxSeconds:0.#}s"
                 : "无惩罚";
-            string limit = cfg.CatchUpLimit.Value == CatchUpLimitMode.PerHour ? $"{cfg.CatchUpPerHourLimit.Value} 次/小时/人"
-                : cfg.CatchUpLimit.Value == CatchUpLimitMode.PerSave ? $"{cfg.CatchUpPerSaveLimit.Value} 次/存档/人" : "不限";
+            string limit = roomRules.CatchUpLimitMode == CatchUpLimitMode.PerHour ? $"{roomRules.CatchUpPerHourLimit} 次/小时/人"
+                : roomRules.CatchUpLimitMode == CatchUpLimitMode.PerSave ? $"{roomRules.CatchUpPerSaveLimit} 次/存档/人" : "不限";
             Box(0f, ref y, W,
-                $"{Gold("规则")} 死亡：模式 {(int)cfg.DeathMode.Value}（{penalty}）",
-                $"追赶传送：{(cfg.CatchUpEnabled.Value ? "开" : "关")}，相差 ≥ {cfg.CatchUpGapThreshold.Value} 点，限制 {limit}；强制 {(cfg.ForceTeleportEnabled.Value ? $"开（超过 {cfg.ForceTeleportGapThreshold.Value} 点，{cfg.ForceTeleportCountdownSeconds.Value:0.#}s）" : "关")}",
-                $"联机平衡：{cfg.BuildBalanceOptions().Describe(cfg.MaxPlayers.Value)}",
+                $"{Gold("规则")} 死亡：模式 {(int)roomRules.DeathMode}（{penalty}）",
+                $"追赶传送：{(roomRules.CatchUpEnabled ? "开" : "关")}，相差 ≥ {roomRules.CatchUpGapThreshold} 点，限制 {limit}；强制 {(roomRules.ForceTeleportEnabled ? $"开（超过 {roomRules.ForceTeleportGapThreshold} 点，{roomRules.ForceTeleportCountdownSeconds:0.#}s）" : "关")}",
+                $"联机平衡：{roomRules.ToBalance().Describe(roomRules.MaxPlayers)}",
                 $"剧情：与房主同步（仅加入时执行）={(cfg.SyncStoryWithHost.Value ? "开" : "关")}，全员共同剧情={(OnlineRuntime.RoomCoopCutscene ? "开" : "关")}（房主设置）",
                 $"记号归属：{(CoopRuntime.AuthoritativeMarkRules ? "已启用" : "未启用")} · 已登记 {CoopRuntime.Marks.GetAllOwners().Count} 个");
 

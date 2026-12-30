@@ -23,8 +23,8 @@ namespace InariOnline.Transport
     {
         private readonly ISnsLink _link;
         private readonly byte[] _helloBytes;
-        private readonly byte[] _snsBuffer = new byte[2048];
-        private readonly byte[] _loopBuffer = new byte[2048];
+        private readonly byte[] _snsBuffer = new byte[PumpProtocol.MaxDatagramBytes];
+        private readonly byte[] _loopBuffer = new byte[PumpProtocol.MaxDatagramBytes + 1];
         private Socket _loopback;
         private IPEndPoint _lnlEndPoint;
         private bool _helloSent;
@@ -50,14 +50,21 @@ namespace InariOnline.Transport
             if (hello == null) throw new ArgumentNullException(nameof(hello));
             _helloBytes = PumpCodec.EncodeHello(hello);
 
-            _loopback = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp)
+            _loopback = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp) { Blocking = false };
+            try
             {
-                Blocking = false,
-                SendBufferSize = 1 << 20,
-                ReceiveBufferSize = 1 << 20
-            };
-            _loopback.Bind(new IPEndPoint(IPAddress.Loopback, 0));
-            ListenPort = ((IPEndPoint)_loopback.LocalEndPoint).Port;
+                _loopback.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+                ListenPort = ((IPEndPoint)_loopback.LocalEndPoint).Port;
+            }
+            catch { ReleaseSocket(); throw; }
+        }
+
+        public void AttachLiteNet(IPEndPoint endpoint)
+        {
+            if (endpoint == null || !IPAddress.Loopback.Equals(endpoint.Address) || endpoint.Port == 0)
+                throw new ArgumentException("LiteNetLib endpoint must be IPv4 loopback", nameof(endpoint));
+            if (_lnlEndPoint != null && !_lnlEndPoint.Equals(endpoint)) throw new InvalidOperationException("LiteNetLib endpoint is already fixed");
+            _lnlEndPoint = new IPEndPoint(endpoint.Address, endpoint.Port);
         }
 
         public void Poll()
@@ -82,7 +89,7 @@ namespace InariOnline.Transport
 
             if (_link.IsClosed)
             {
-                TransitionClosed("sns-closed");
+                OnLinkClosed();
                 return;
             }
             if (!_link.IsConnected)
@@ -96,7 +103,7 @@ namespace InariOnline.Transport
                 if (_link.IsClosed || !_link.IsConnected)
                 {
                     if (DrainLinkMessages()) return;
-                    TransitionClosed("sns-closed");
+                    OnLinkClosed();
                 }
             }
         }
@@ -118,7 +125,8 @@ namespace InariOnline.Transport
                     TransitionClosed("sns-receive-error");
                     return true;
                 }
-                if (n <= 0) return false;
+                if (n == 0) return false;
+                if (!SnsMessageLimits.Fits(n, _snsBuffer.Length)) { Metrics.DropTooLarge++; continue; }
                 if (lane != 0) continue; // 泳道 1 是语音，客户端泵只处理泳道 0
                 HandleLinkMessage(reliable, n);
                 if (State == ClientPumpState.Rejected || State == ClientPumpState.Closed) return true;
@@ -128,16 +136,17 @@ namespace InariOnline.Transport
 
         private void HandleLinkMessage(bool reliable, int length)
         {
+            if (reliable && PumpCodec.TryDecodeReject(_snsBuffer, 0, length, out var reject))
+            {
+                Reject(reject.Reason, reject.Message);
+                return;
+            }
             if (State == ClientPumpState.Open)
             {
+                if (reliable) return;
                 if (_lnlEndPoint == null)
                 {
                     Metrics.DropNotOpen++; // 本地 LiteNetLib 还没发第一个包，不知道回发地址
-                    return;
-                }
-                if (length < 1 || length > PumpProtocol.MaxDatagramBytes)
-                {
-                    Metrics.DropTooLarge++;
                     return;
                 }
                 try
@@ -161,27 +170,31 @@ namespace InariOnline.Transport
             if (PumpCodec.TryDecodeWelcome(_snsBuffer, 0, length, out var welcome))
             {
                 PlayerId = welcome.PlayerId;
-                PumpToken = ToHex(welcome.PumpToken);
+                PumpToken = HostPump.ToHex(welcome.PumpToken);
                 State = ClientPumpState.Open;
                 Opened?.Invoke(PlayerId, PumpToken);
                 return;
             }
-            if (PumpCodec.TryDecodeReject(_snsBuffer, 0, length, out var reject))
-            {
-                RejectReason = reject.Reason;
-                RejectMessage = reject.Message;
-                State = ClientPumpState.Rejected;
-                try { _link.Close((int)reject.Reason, reject.Message); } catch { /* ignore */ }
-                Rejected?.Invoke(reject.Reason, reject.Message);
-                return;
-            }
+            Reject(PumpRejectReason.InvalidHandshake, "invalid handshake response");
+        }
 
-            // 未知/畸形消息：握手阶段直接关闭，避免被错误数据带入 Open
-            RejectReason = PumpRejectReason.InvalidHandshake;
-            RejectMessage = "invalid handshake response";
+        private void Reject(PumpRejectReason reason, string message)
+        {
+            RejectReason = reason;
+            RejectMessage = message;
             State = ClientPumpState.Rejected;
-            try { _link.Close((int)RejectReason, RejectMessage); } catch { /* ignore */ }
-            Rejected?.Invoke(RejectReason, RejectMessage);
+            ReleaseSocket();
+            try { _link.Close(0, message); } catch (Exception) { }
+            Rejected?.Invoke(reason, message);
+        }
+
+        private void OnLinkClosed()
+        {
+            int reason = _link.RemoteCloseReason;
+            if (reason > 0 && reason <= byte.MaxValue && Enum.IsDefined(typeof(PumpRejectReason), (byte)reason))
+                Reject((PumpRejectReason)reason, "host closed the tunnel");
+            else
+                TransitionClosed("sns-closed");
         }
 
         private void DrainLoopback()
@@ -192,22 +205,22 @@ namespace InariOnline.Transport
             {
                 while (guard++ < 256)
                 {
-                    if (_loopback.Available <= 0) break;
                     EndPoint from = new IPEndPoint(IPAddress.Any, 0);
-                    int n = _loopback.ReceiveFrom(_loopBuffer, ref from);
-                    if (n <= 0) break;
-                    if (!(from is IPEndPoint fromEp) || !IPAddress.IsLoopback(fromEp.Address))
+                    int n;
+                    try { n = _loopback.ReceiveFrom(_loopBuffer, ref from); }
+                    catch (SocketException ex) when (ex.SocketErrorCode == SocketError.MessageSize) { Metrics.DropTooLarge++; continue; }
+                    if (!(from is IPEndPoint fromEp) || !IPAddress.Loopback.Equals(fromEp.Address) ||
+                        (_lnlEndPoint != null && !_lnlEndPoint.Equals(fromEp)))
                     {
                         Metrics.DropUnexpectedSource++;
                         continue;
                     }
-                    if (n > PumpProtocol.MaxDatagramBytes)
+                    if (!SnsMessageLimits.Fits(n, _loopBuffer.Length))
                     {
                         Metrics.DropTooLarge++;
                         continue;
                     }
-                    // 只与本地 LiteNetLib 客户端通信；端点变化（LNL 重连）时更新
-                    _lnlEndPoint = fromEp;
+                    _lnlEndPoint ??= fromEp;
                     if (!_link.Send(_loopBuffer, n, reliable: false))
                     {
                         Metrics.SnsSendDropped++;
@@ -230,6 +243,8 @@ namespace InariOnline.Transport
         {
             if (State == ClientPumpState.Rejected || State == ClientPumpState.Closed) return;
             State = ClientPumpState.Closed;
+            ReleaseSocket();
+            try { _link.Close(0, reason); } catch (Exception) { }
             Closed?.Invoke(reason);
         }
 
@@ -240,30 +255,21 @@ namespace InariOnline.Transport
             {
                 State = ClientPumpState.Closed;
             }
-            try { _link.Close(0, "client pump closed"); } catch { /* ignore */ }
-            try { _loopback?.Dispose(); } catch { /* ignore */ }
-            _loopback = null;
+            try { _link.Close(0, "client pump closed"); } catch (Exception) { }
+            ReleaseSocket();
         }
 
         public void Dispose()
         {
             if (_disposed) return;
+            Close();
             _disposed = true;
-            try { _link.Close(0, "client pump disposed"); } catch { /* ignore */ }
-            try { _loopback?.Dispose(); } catch { /* ignore */ }
-            _loopback = null;
         }
 
-        private static string ToHex(byte[] bytes)
+        private void ReleaseSocket()
         {
-            var chars = new char[bytes.Length * 2];
-            const string alphabet = "0123456789abcdef";
-            for (int i = 0; i < bytes.Length; i++)
-            {
-                chars[i * 2] = alphabet[bytes[i] >> 4];
-                chars[i * 2 + 1] = alphabet[bytes[i] & 0xF];
-            }
-            return new string(chars);
+            _loopback?.Dispose();
+            _loopback = null;
         }
     }
 }

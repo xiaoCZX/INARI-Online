@@ -13,6 +13,7 @@ namespace InariOnline.Core.Net
         public uint GameBuildHash;
         public ulong ClientNonce;
         public byte PreferredSlot;
+        public byte ExpectedMaxPlayers;
         public byte[] PasswordProof = Array.Empty<byte>();
         public ushort InputHz = 60;
         public int InputRedundancy = 4;
@@ -77,6 +78,7 @@ namespace InariOnline.Core.Net
         public long InputFramesSent { get; private set; }
         public long AvatarStatesSent { get; private set; }
         public bool InGame => State == SessionState.InGame;
+        public JoinRejectReason? LastJoinRejection { get; private set; }
 
         public event Action<SessionState> StateChanged;
         public event Action Joined;
@@ -292,6 +294,12 @@ namespace InariOnline.Core.Net
                 case MsgId.JoinAccepted:
                     if (!JoinAcceptedMsg.TryDecode(r, out var acc)) { InvalidPackets++; break; }
                     if (State != SessionState.Joining) break;
+                    if (_options.ExpectedMaxPlayers != 0 && (acc.Rules.MaxPlayers != _options.ExpectedMaxPlayers ||
+                        acc.PlayerId == 0 || acc.PlayerId >= _options.ExpectedMaxPlayers || acc.Slot != acc.PlayerId))
+                    {
+                        CloseWith(DisconnectReasonCode.TransportClosed, "lobby capacity or slot mismatch");
+                        break;
+                    }
                     LocalPlayerId = acc.PlayerId;
                     TickRate = acc.TickRate;
                     SnapshotHz = acc.SnapshotHz;
@@ -306,8 +314,8 @@ namespace InariOnline.Core.Net
                     var msg = rej.Message;
                     if (State == SessionState.Joining || State == SessionState.Lobby)
                     {
-                        SetState(SessionState.Closed);
-                        _game.OnSessionEnded(DisconnectReasonCode.RemoteClosed, $"{reason}: {msg}");
+                        LastJoinRejection = reason;
+                        CloseWith(reason == JoinRejectReason.Kicked ? DisconnectReasonCode.Kicked : DisconnectReasonCode.RemoteClosed, $"{reason}: {msg}");
                         JoinRejected?.Invoke($"{reason}: {msg}");
                     }
                     break;

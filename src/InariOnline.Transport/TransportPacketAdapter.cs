@@ -29,17 +29,27 @@ namespace InariOnline.Transport
     /// PlayerId 由 HostPump 在隧道握手时分派，LiteNetLib 连接建立后按回环端点反查 PlayerId 并建立映射。
     /// Poll() 同时驱动回环泵与 LiteNetLib。
     /// </summary>
-    public sealed class HostPacketAdapter : IPacketTransport
+    public sealed class HostPacketAdapter : IHostPacketTransport, IDisposable
     {
+        private sealed class Binding
+        {
+            public NetPeer Peer;
+            public HostConnection Connection;
+        }
+
         private readonly LiteNetTransport _transport;
         private readonly HostPump _pump;
-        private readonly Dictionary<byte, NetPeer> _peerByPlayer = new Dictionary<byte, NetPeer>();
-        private readonly Dictionary<NetPeer, byte> _playerByPeer = new Dictionary<NetPeer, byte>();
+        private readonly Dictionary<byte, Binding> _byPlayer = new Dictionary<byte, Binding>();
+        private readonly Dictionary<NetPeer, Binding> _byPeer = new Dictionary<NetPeer, Binding>(LiteNetTransport.PeerComparer.Instance);
+        public int ConnectionCount => _byPlayer.Count;
         public long UnmappedPeers { get; private set; }
 
         public event Action<byte> PeerConnected;
         public event Action<byte, DisconnectReasonCode> PeerDisconnected;
         public event Action<byte, PacketChannel, byte[]> PacketReceived;
+        public event Action<HostConnection> ConnectionOpened;
+        public event Action<HostConnection, DisconnectReasonCode> ConnectionClosed;
+        public event Action<HostConnection, PacketChannel, byte[]> ConnectionPacketReceived;
 
         public HostPacketAdapter(LiteNetTransport transport, HostPump pump)
         {
@@ -48,6 +58,7 @@ namespace InariOnline.Transport
             _transport.PeerConnected += OnPeerConnected;
             _transport.PeerDisconnected += OnPeerDisconnected;
             _transport.PacketReceived += OnPacket;
+            _pump.TunnelClosing += OnTunnelClosing;
         }
 
         public void Poll()
@@ -59,37 +70,58 @@ namespace InariOnline.Transport
         private void OnPeerConnected(NetPeer peer)
         {
             var endpoint = new IPEndPoint(peer.Address, peer.Port);
-            if (_pump.TryGetPlayerId(endpoint, out var pid) && pid.Value != 0)
+            if (_byPeer.ContainsKey(peer)) return;
+            if (_transport.TryGetAcceptedToken(peer, out var token) && _pump.TryGetConnection(endpoint, token, out var connection) &&
+                !_byPlayer.ContainsKey(connection.PlayerId))
             {
-                _peerByPlayer[pid.Value] = peer;
-                _playerByPeer[peer] = pid.Value;
-                PeerConnected?.Invoke(pid.Value);
+                var binding = new Binding { Peer = peer, Connection = connection };
+                _byPlayer.Add(connection.PlayerId, binding);
+                _byPeer.Add(peer, binding);
+                ConnectionOpened?.Invoke(connection);
+                PeerConnected?.Invoke(connection.PlayerId);
             }
             else
             {
                 UnmappedPeers++;
+                _transport.Disconnect(peer);
             }
         }
 
         private void OnPeerDisconnected(NetPeer peer, DisconnectReason reason)
         {
-            if (!_playerByPeer.TryGetValue(peer, out var pid)) return;
-            _playerByPeer.Remove(peer);
-            if (_peerByPlayer.TryGetValue(pid, out var mapped) && ReferenceEquals(mapped, peer)) _peerByPlayer.Remove(pid);
-            PeerDisconnected?.Invoke(pid, DisconnectReasonMapper.Map(reason));
+            if (peer != null && _byPeer.TryGetValue(peer, out var binding))
+                _pump.CloseTunnel(binding.Connection, DisconnectReasonMapper.Map(reason));
+        }
+
+        private void OnTunnelClosing(HostConnection connection, DisconnectReasonCode reason)
+        {
+            if (!_byPlayer.TryGetValue(connection.PlayerId, out var binding) || !binding.Connection.Matches(connection)) return;
+            _byPeer.Remove(binding.Peer);
+            _byPlayer.Remove(connection.PlayerId);
+            try { _transport.Disconnect(binding.Peer); }
+            finally
+            {
+                ConnectionClosed?.Invoke(connection, reason);
+                PeerDisconnected?.Invoke(connection.PlayerId, reason);
+            }
         }
 
         private void OnPacket(NetPeer peer, TransportChannel channel, byte[] data)
         {
-            if (_playerByPeer.TryGetValue(peer, out var pid))
+            if (_byPeer.TryGetValue(peer, out var binding))
             {
-                PacketReceived?.Invoke(pid, (PacketChannel)(byte)channel, data);
+                ConnectionPacketReceived?.Invoke(binding.Connection, (PacketChannel)(byte)channel, data);
+                if (_byPeer.ContainsKey(peer)) PacketReceived?.Invoke(binding.Connection.PlayerId, (PacketChannel)(byte)channel, data);
             }
         }
 
+        public void CompleteJoin(HostConnection connection) => _pump.CompleteJoin(connection);
+
+        public void RejectJoin(HostConnection connection, JoinRejectReason reason, string message) => _pump.RejectJoin(connection, reason, message);
+
         public bool TryGetRoundTripTime(byte peerId, out int rttMs)
         {
-            if (_peerByPlayer.TryGetValue(peerId, out var peer)) { rttMs = peer.RoundTripTime; return true; }
+            if (_byPlayer.TryGetValue(peerId, out var binding)) { rttMs = binding.Peer.RoundTripTime; return true; }
             rttMs = 0;
             return false;
         }
@@ -97,26 +129,32 @@ namespace InariOnline.Transport
         public void Send(byte peerId, PacketChannel channel, PacketDelivery delivery, byte[] data)
         {
             if (data == null) return;
-            if (!_peerByPlayer.TryGetValue(peerId, out var peer)) return;
-            _transport.Send(peer, (TransportChannel)(byte)channel, (TransportDelivery)(byte)delivery, data, 0, data.Length);
+            if (!_byPlayer.TryGetValue(peerId, out var binding)) return;
+            _transport.Send(binding.Peer, (TransportChannel)(byte)channel, (TransportDelivery)(byte)delivery, data, 0, data.Length);
         }
 
         public void DisconnectPeer(byte peerId, DisconnectReasonCode reason)
         {
-            if (_peerByPlayer.TryGetValue(peerId, out var peer))
-            {
-                try { _transport.Manager?.DisconnectPeer(peer); } catch { /* ignore */ }
-            }
+            if (_byPlayer.TryGetValue(peerId, out var binding)) _pump.CloseTunnel(binding.Connection, reason);
+        }
+
+        public void Dispose()
+        {
+            _pump.TunnelClosing -= OnTunnelClosing;
+            _transport.PacketReceived -= OnPacket;
+            _transport.PeerDisconnected -= OnPeerDisconnected;
+            _transport.PeerConnected -= OnPeerConnected;
+            _byPeer.Clear();
+            _byPlayer.Clear();
         }
     }
 
     /// <summary>客人侧适配器：对端固定为 peer 0（房主）。Poll() 同时驱动 ClientPump 与 LiteNetLib。</summary>
-    public sealed class ClientPacketAdapter : IPacketTransport
+    public sealed class ClientPacketAdapter : IPacketTransport, IDisposable
     {
         private readonly LiteNetTransport _transport;
         private readonly ClientPump _pump;
         private NetPeer _hostPeer;
-        private bool _raisedConnected;
 
         public event Action<byte> PeerConnected;
         public event Action<byte, DisconnectReasonCode> PeerDisconnected;
@@ -129,6 +167,8 @@ namespace InariOnline.Transport
             _transport.PeerConnected += OnPeerConnected;
             _transport.PeerDisconnected += OnPeerDisconnected;
             _transport.PacketReceived += OnPacket;
+            _pump.Closed += OnPumpClosed;
+            _pump.Rejected += OnPumpRejected;
         }
 
         public void Poll()
@@ -139,22 +179,22 @@ namespace InariOnline.Transport
 
         private void OnPeerConnected(NetPeer peer)
         {
+            if (_pump.State != ClientPumpState.Open || !_transport.IsCurrentClientPeer(peer) || _hostPeer != null) return;
             _hostPeer = peer;
-            if (_raisedConnected) return;
-            _raisedConnected = true;
             PeerConnected?.Invoke(ClientSession.HostPeerId);
         }
 
         private void OnPeerDisconnected(NetPeer peer, DisconnectReason reason)
         {
-            if (!ReferenceEquals(peer, _hostPeer) && _hostPeer != null) return;
+            if (_pump.State != ClientPumpState.Open || !_transport.IsCurrentClientPeer(peer)) return;
             _hostPeer = null;
+            _pump.Close();
             PeerDisconnected?.Invoke(ClientSession.HostPeerId, DisconnectReasonMapper.Map(reason));
         }
 
         private void OnPacket(NetPeer peer, TransportChannel channel, byte[] data)
         {
-            if (_hostPeer != null && !ReferenceEquals(peer, _hostPeer)) return;
+            if (!ReferenceEquals(peer, _hostPeer) || _pump.State != ClientPumpState.Open) return;
             PacketReceived?.Invoke(ClientSession.HostPeerId, (PacketChannel)(byte)channel, data);
         }
 
@@ -166,10 +206,31 @@ namespace InariOnline.Transport
 
         public void DisconnectPeer(byte peerId, DisconnectReasonCode reason)
         {
-            if (_hostPeer != null)
-            {
-                try { _transport.Manager?.DisconnectPeer(_hostPeer); } catch { /* ignore */ }
-            }
+            ClosePeer();
+            _pump.Close();
+        }
+
+        private void OnPumpClosed(string reason)
+        {
+            ClosePeer();
+            PeerDisconnected?.Invoke(ClientSession.HostPeerId, DisconnectReasonCode.TransportClosed);
+        }
+
+        private void OnPumpRejected(PumpRejectReason reason, string message) => ClosePeer();
+
+        private void ClosePeer()
+        {
+            _hostPeer = null;
+            _transport.DisconnectClient();
+        }
+
+        public void Dispose()
+        {
+            _pump.Rejected -= OnPumpRejected;
+            _pump.Closed -= OnPumpClosed;
+            _transport.PacketReceived -= OnPacket;
+            _transport.PeerDisconnected -= OnPeerDisconnected;
+            _transport.PeerConnected -= OnPeerConnected;
         }
     }
 }

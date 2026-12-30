@@ -13,7 +13,7 @@
 
 ### 1.2 非目标（v1）
 
-- PvP、专用服务器、房主迁移、观战系统、公开匹配评分、跨平台、反作弊、云存档同步。
+- PvP、专用服务器、观战系统、公开匹配评分、跨平台、反作弊、云存档同步。
 - 对游戏本体的任何永久修改（不写回游戏文件；仅运行时补丁）。
 
 ### 1.3 设计原则
@@ -169,27 +169,31 @@ public interface ISteamGateway {
 
 | 键 | 设置者 | 示例 | 说明 |
 |---|---|---|---|
-| `io_proto` | 房主，创建时 | `19` | 网络协议主版本；不兼容的客户端直接过滤/拒绝 |
+| `io_proto` | 房主，创建时 | `22` | 网络协议主版本。不兼容的客户端直接过滤或拒绝 |
 | `io_mod` | 房主 | `0.1.0` | 模组版本（仅提示，兼容性以 `io_proto` 与 `io_game` 为准） |
 | `io_game` | 房主 | `a1b2c3d4` | 游戏程序集构建哈希（M0 定义，取主程序集 MVID 或文件哈希前 8 位） |
 | `io_mode` | 房主 | `coop` | 玩法模式；为未来扩展保留 |
 | `io_state` | 房主 | `lobby` / `loading` / `playing` | 会话阶段 |
 | `io_join` | 房主 | `1` / `0` | 是否接受新成员；0 时同时 `SetLobbyJoinable(false)` |
-| `io_max` | 房主 | `2` | 最大玩家数（含房主），1–4 |
-| `io_host` | 房主 | `7656119...` | 原始房主 SteamID；用于识别 Steam 自动转移所有权后的“僵尸大厅” |
+| `io_max` | 房主 | `2` | 最大玩家数（含房主），2–4，和 Steam 大厅容量一致 |
+| `io_host` | 房主 | `7656119...` | 当前已发布房主的 SteamID |
 | `io_nonce` | 房主 | 16 位十六进制 | 本次会话随机数，隧道握手校验 |
+| `io_epoch` | 房主 | `<SteamID>/<nonce>` | 最后写入的代次提交标记 |
+| `io_pw` / `io_pw_salt` | 房主 | 校验值 / 16 位十六进制 | 密码校验值与大厅生命周期内固定的盐 |
+| `io_handoff` | 原房主 | Base64 | 移交前后的代次、继任者、规则、密码及踢出名单 |
+| `io_peer1` 至 `io_peer3` | 房主 | `<SteamID>/<nonce>` | 当前代次已通过会话校验的客人身份 |
 | `io_scene` | 房主 | `Forest_01` | 当前场景标识（仅展示/加载参考，不作同步依据） |
 
-成员数据：`io_slot`（0=房主，1–3=客人）、`io_ready`（`0/1`）、`io_load`（`0–100`）、`io_ver`（模组版本）。仅在值变化时写入，禁止每帧更新。
+成员数据包括 `io_slot`（0=房主，1–3=客人）、`io_ready`（`0/1`）、`io_load`（`0–100`）、`io_ver`（模组版本）和继任者确认 `io_handoff_ready`。
 
-**容量约束**（Valve 文档）：单个大厅最多 250 人；键长 ≤ 255 字节；值长 ≤ 8192 字节（`k_cubChatMetadataMax`）。我们的键值都只有几十字节，远低于上限。大厅聊天消息带宽有限，只用于闲聊/备用，不承载同步数据。
+大厅移交记录受 Steam 大厅元数据的长度限制。若无法完整保存记录，原房主保留房间并显示失败状态。
 
 ### 4.3 创建、搜索、加入
 
 **创建（房主）**
 
-1. `CreateLobby(FriendsOnly 或 Public, maxMembers)` → 成功回调。
-2. 在监听 socket（SNS 虚拟端口 0）已创建、中继就绪后写入全部 `io_*` 键，`SetLobbyJoinable(true)`，进入 `LobbyHost` 状态。
+1. 将请求人数规范化到 2–4，调用 `CreateLobby(Private, maxMembers)`。创建回调使用同一个人数写入并核验 `io_max`。
+2. SNS 虚拟端口 0 与 LiteNetLib 回环监听就绪后，设置公开或好友可见并调用 `SetLobbyJoinable(true)`。
 3. 设置富状态：`SetRichPresence("connect", "+connect_lobby <lobbyId>")`、`SetRichPresence("status", "INARI Online 大厅")`；打开 Steam 好友列表即可看到“加入游戏”。
 
 **搜索（客人）**
@@ -202,14 +206,14 @@ public interface ISteamGateway {
 1. 入口三种：大厅列表点击、好友邀请（`GameLobbyJoinRequested_t`）、启动参数 `+connect_lobby <id>`（游戏未运行时由 Steam 拉起）。
 2. 去重：同一 `lobbyId` 的并发加入只保留一个。
 3. `JoinLobby(id)` → `LobbyEnter_t` 成功 → 校验 `io_proto`/`io_game`/`io_mode` → 进入 `LobbyGuest`。
-4. 若进入后发现 `GetLobbyOwner() != io_host` 或 `io_nonce` 为空 → 判定为僵尸大厅，立即离开并提示“房主已离开”。
+4. 客人核验 Steam owner、`io_host`、`io_nonce` 与 `io_epoch`，以及容量、加入状态和房间密码。未就绪时退出并显示失败原因。
 
 ### 4.4 邀请与“加入游戏”
 
 - 大厅内界面按钮“邀请好友”：`ActivateGameOverlayInviteDialog(lobbyId)`（需要 Steam 覆盖层；覆盖层被禁用时退化为“复制大厅 ID”，提示通过好友聊天发送）。
 - 处理 `GameLobbyJoinRequested_t`：若当前在大厅/游戏中，先离开当前会话再加入；若在加载中则排队到主菜单后处理。
 - 处理命令行 `+connect_lobby`：插件在游戏主菜单就绪后自动触发加入流程。
-- 离开/关闭：先 `SetLobbyJoinable(false)`、清富状态，再 `LeaveLobby`；房主正常退出必须执行此流程。
+- 关闭房间时先停止加入，再清除富状态并调用 `LeaveLobby`。从联机菜单离开的房主按 §4.6 移交。
 
 ### 4.5 会话状态机
 
@@ -224,14 +228,13 @@ public interface ISteamGateway {
 
 状态只由 `SessionController` 修改；UI 订阅状态变化事件。每个状态有超时（创建 15 s、加入 15 s、SNS 连接 20 s、LiteNetLib 握手 10 s、加载 60 s）。
 
-### 4.6 房主离开与僵尸大厅
+### 4.6 房主移交
 
-Steam 规定大厅始终有且仅有一名所有者；**原房主离开后，所有权会自动转移给另一名成员**（官方 `GetLobbyOwner` 文档）。我们不实现房主迁移，因此：
-
-- 大厅数据 `io_host` 写入后永不更改。
-- 任何客人发现 `GetLobbyOwner() != io_host`，或 `io_state` 不再更新且 SNS 连接断开超过 3 s → 判定房主丢失，离开大厅。
-- 意外成为所有者的客人：先 `SetLobbyJoinable(false)`，再 `LeaveLobby`（大厅在最后一人离开后消失）。
-- 房主崩溃时无法执行清理，客户端以“SNS 断开 + 心跳超时”为准，不依赖大厅状态。
+1. 原房主从当前已通过会话准入且仍在 Steam 大厅的客人中按 P1 → P2 → P3 选择继任者。原房主暂停新接入并写入 `io_handoff`，通过现有 `HostMigrating` 消息发送准备记录的摘要。继任者以该次移交的 nonce 确认准备就绪。
+2. 原房主调用 `SetLobbyOwner` 并等待 Steam 确认。继任者取得所有权后启动 SNS 和 LiteNetLib 监听，核验并发布继承的容量、规则、密码和踢出名单。`io_epoch` 最后提交。
+3. 原房主看到已验证的新代次后才离开。等待重连的客人核验 Steam owner、原 nonce 和新 nonce 以及大厅元数据。新房主在原房主离开后恢复加入入口。
+4. 所有权转交遭拒或发布失败时，原房主留在房间。继任者尝试退回所有权，原房主恢复原代次和加入状态。客人等待超时会看到明确的失败提示。
+5. 普通重连失败时继续提示连接故障。Steam 确认所有权变化、房间关闭或原房主离开后，客人才进入迁移检测。强退时若没有已验证的移交，客人等待超时后退房。
 
 ---
 
@@ -260,8 +263,8 @@ Steam 规定大厅始终有且仅有一名所有者；**原房主离开后，所
 
 **映射表**
 
-- 房主：`connId → PeerTunnel { SteamId, PlayerId, Socket perPeer, IPEndPoint lnlEndpoint, pumpToken, state }`；另维护 `lnlEndpoint → connId` 供 `OnConnectionRequest` 校验。
-- 客人：单条隧道 `conn → { localLnlEndpoint }`；`localLnlEndpoint` 由 `pumpListen` 收到第一个回环数据报时记录（仅接受来自本机、且 key 校验通过的 LNL 连接）。
+- 房主以 SteamID、PlayerId、连接代次及 LiteNetLib `NetPeer` 对象绑定隧道。接受 LNL 请求时校验并记录该隧道的 token。
+- 客人把 Pump 固定到本地 LiteNetLib 套接字绑定的回环端点。
 
 ### 5.3 外层 SNS 连接
 
@@ -271,13 +274,13 @@ Steam 规定大厅始终有且仅有一名所有者；**原房主离开后，所
   - `Connecting`（监听 socket 上）→ 房主调用 `AcceptConnection`（可延迟到大厅成员校验后，但 v1 先接受再在应用层 `PumpHello` 校验）。
   - `FindingRoute` / `Connecting` → UI 显示“正在与房主建立 P2P 连接…”，等待 ICE/中继协商。
   - `Connected` → 客人发送 `PumpHello`（可靠，泳道 0）。
-  - `ClosedByPeer` / `ProblemDetectedLocally` / `Timeout` → 隧道关闭，触发上层断线流程。
+  - `ClosedByPeer` / `ProblemDetectedLocally` → 清除追踪并调用 `CloseConnection` 释放句柄，触发上层断线流程。
 - 发送数据报统一用 `Unreliable | NoNagle | NoDelay`（`UnreliableNoDelay`），泳道 0；握手用 `Reliable | NoNagle`，泳道 0。
 - 连接质量：每秒取一次 `GetConnectionRealTimeStatus`，记录 RTT、丢包、是否中继（`relayed`）、远端 POP；显示在大厅 HUD 与诊断面板。
 
 ### 5.4 隧道握手
 
-`PumpHello` 字段：`magic("IOP1") | type=0x01 | pumpVersion(u16) | lobbyId(u64) | sessionNonce(u64) | clientNonce(u64) | gameBuild(u32) | modVersionLen(u8)+utf8`。
+v22 使用 Pump v3。`PumpHello` 布局为 `magic("IOP1") | type=0x01 | pumpVersion(u16) | lobbyId(u64) | sessionNonce(u64) | clientNonce(u64) | gameFingerprintTag(8 bytes) | modVersionLen(u8)+utf8 | proofLen(u8)+proof`。密码校验值长度为 0 或 8 字节。
 
 `PumpWelcome`：`magic | type=0x02 | playerId(u8) | pumpToken(16 bytes) | hostTick(u32)`。
 `PumpReject`：`magic | type=0x03 | reasonCode(u8) | messageLen(u16)+utf8`。
@@ -286,9 +289,9 @@ Steam 规定大厅始终有且仅有一名所有者；**原房主离开后，所
 
 1. 远端 SteamID 是当前大厅成员且不是房主本人；大厅 ID、`io_nonce` 与本地会话一致。
 2. `pumpVersion == PumpProtocolVersion`，`gameBuild` 与大厅 `io_game` 一致。
-3. 玩家数未达 `io_max`，且（v1）未处于禁止加入的状态；重连请求另行处理（M7）。
-4. 通过：分配或复用 `PlayerId`，生成 16 字节 `pumpToken`，创建 `perPeerSocket`，记录映射，进入 `TunnelOpen`。
-5. 拒绝：发送 `PumpReject` 后关闭 SNS 连接；原因码：`VersionMismatch`、`LobbyFull`、`NotMember`、`GameInProgress`、`StaleSession`、`InternalError`。
+3. 校验密码、当前审批与容量。一次申请的所有轮询和 `JoinRequest` 使用同一 `clientNonce`。申请有效期为 10 秒，结果可重复查询。成功加入后才解除踢出限制。
+4. 预留 `PlayerId`，生成 16 字节 `pumpToken` 并建立回环隧道。房主收到 `JoinRequest` 时再次校验该 SteamID 的成员身份、当前审批与密码。
+5. 拒绝或踢出时关闭 SNS 与 LNL，客户端按 `PumpReject` 或 SNS 应用关闭原因显示结果。
 
 客人收到 `PumpWelcome` 后才启动 LiteNetLib 客户端：
 
@@ -303,11 +306,11 @@ netManager.Connect("127.0.0.1", listenPort, pumpTokenHex); // key 用于房主 L
 
 ### 5.5 数据报转发规则
 
-- 缓冲区 2048 字节；只转发 `1 ≤ length ≤ 1500` 的数据报，其他丢弃并计数（LNL 强制 MTU 1024，正常不会超限）。
+- 转发 `1 ≤ length ≤ 1500` 字节的数据报。SNS 在分配和复制前检查上限，LNL 的 MTU 固定为 1024。
 - 房主每个 SNS 连接的消息只允许通过其对应的 `perPeerSocket` 写入 LNL，绝不混用 socket。
-- 隧道未 `Open`（未握手）时，SNS 上收到的任何非握手消息一律丢弃。
+- 最多同时保留 8 条等待 Hello 的链接，每条限 5 秒和 6000 字节。Welcome 后预留槽位最多 12 秒，加入前的字节预算为 96000。
 - SNS 发送返回非 `OK`（如 `LimitExceeded`、`Ignored`）时仅计数丢弃；LNL 会对可靠包重传。
-- SNS 连接关闭：立即销毁对应 `perPeerSocket`；对上层发出 `OnPeerDisconnected`（原因 `TunnelClosed`）。LNL 自己的超时作为兜底。
+- SNS 或 LiteNetLib 任一侧关闭时，先撤销该连接映射与会话状态并关闭两侧，再释放槽位。旧 `NetPeer` 的包和回调不影响后续同槽位玩家。
 
 ### 5.6 LiteNetLib 配置
 
@@ -572,10 +575,9 @@ if |e| > 2.0 单位（严重偏差/瞬移）: 硬纠正到权威位置并清空�
 
 ### 7.6 断线检测与重连（概要，细节见 M7 SOP）
 
-- 检测：外层 SNS 连接关闭回调（最快）→ LNL 对端超时（5 s 兜底）→ 应用层静默超时（快照/输入 3 s 无活动）。
-- 客人掉线：房主保留槽位 60 s（可配），把该玩家角色设为“无主/禁用输入、不参与死亡判定”，广播 `PlayerConnectionChanged` 状态（用 `GameEvent` 或扩展事件）；超时则移除角色、释放槽位。期间该角色如需被 Boss 锁定，按“空角色”处理，M6/M7 验证。
-- 客人重连：保留 `rejoinToken`（进入会话时由房主下发；落盘到本地会话文件以支持进程重启后重连），在 60 s 内携带令牌重新走 SNS + 泵 + LNL + `RejoinRequest`；房主校验后复用 `PlayerId`/槽位，发送完整基线，客人重建本地状态并继续。同进程闪断不需要重新 `JoinLobby`；进程重启后需重新 `JoinLobby`，仅当房主处于 `io_join=1` 的安全态（大厅可加入）时可行。场景未变且 `lastSnapshotSeq` 有效时可直接续接。
-- 房主掉线：会话终止，无迁移；客人显示“房主已离开”，清理大厅并回主菜单。
+- SNS 关闭或 LNL 超时都会触发清理。传输断开后客人在同一 Steam 大厅中重新握手和加入，房主重新分配连接代次。
+- 房主按 SteamID 保存同场景的断线位置。输入、姿态、标记和语音流按断开的连接清理，客人重新加入后接收当前基线。
+- 房主离开由 Steam 状态确认，移交流程见 §4.6。
 
 ---
 
@@ -740,7 +742,7 @@ UI 只调用 `SessionController` 与 `LobbyService` 的接口，不直接操作 
 1. 联机会话处于 `Loading` 或 `InGame` 时开启语音，按住说话键（默认 `V`）启动 `StartVoiceRecording()`。
 2. 每帧调用 `GetVoice` 取压缩数据。松开说话键后调用 `StopVoiceRecording()`，继续读到录音结束。关闭开关或结束本轮时丢弃尾音。
 3. 大于 900 字节的压缩块按 900 字节切分。完整帧使用 LNL 通道 6 的 `Sequenced` 队列，分片使用同一通道的 `ReliableUnordered` 队列，重传与完整帧的发送独立。可靠发送窗口外每连接最多保留 32 个待发分片。
-4. 联机协议 v20 的语音包版本为 2。小端布局为 `version:u8 kind:u8 flags:u8 sender:u8 frameId:u64 seq:u16 fragIndex:u16 fragCount:u16 payloadLen:u16 streamId:u32 payload`。使用旧协议的客户端须升级至 v20 才能加入。
+4. 联机协议 v22 使用语音包版本 2。小端布局为 `version:u8 kind:u8 flags:u8 sender:u8 frameId:u64 seq:u16 fragIndex:u16 fragCount:u16 payloadLen:u16 streamId:u32 payload`。
 
 ### 11.2 转发拓扑
 
@@ -839,12 +841,12 @@ UI 只调用 `SessionController` 与 `LobbyService` 的接口，不直接操作 
 | D-01 | 采用“Steam 大厅 + SNS 回环隧道承载 LiteNetLib + 主机权威”的总架构 | 已定 |
 | D-02 | 传输层用本地回环数据报泵而不是 fork LiteNetLib 或让 LiteNetLib 直连公网 | 已定，G3 复核 |
 | D-03 | 同步模型用状态复制，不用确定性锁步；客人只预测移动 | 已定，G5 复核 |
-| D-04 | v1 只做合作（2 人验收、上限 4 人），不做 PvP / 专用服务器 / 房主迁移 | 已定 |
+| D-04 | v1 合作房间支持 2–4 人 | 已定 |
 | D-05 | LiteNetLib 锁定 1.3.5；只有 M0 确认 Unity 2021+ 且统一 netstandard2.1 时才评估 2.1.6 | 已定 |
 | D-06 | Steam 封装优先复用游戏自带的；否则 Mono 用 Steamworks.NET、IL2CPP 用 Facepunch 2.5.2，由 `ISteamGateway` 隔离 | 待 M0 定稿 |
 | D-07 | 游戏适配采用“房主克隆原生角色 + 客人傀儡 + 集中式权威门” | 已定，G0/G5 复核 |
 | D-08 | 语音用 Steam Voice 采集/编解码，走 LNL 通道 6，由房主星型转发 | 已定 |
 | D-09 | 外置 SNS 消息全部用 `UnreliableNoDelay` 承载 LNL 数据报；可靠控制用应用层握手 | 已定，G3 复核 |
 | D-10 | 大厅元数据只放会合必需的小字段；昵称/加载进度用成员数据，且只在变化时写 | 已定 |
-| D-11 | 不实现房主迁移；以 `io_host` + owner 检测清理僵尸大厅 | 已定 |
+| D-11 | 房主移交以 Steam owner 与已提交的新代次为准 | 已定 |
 | D-12 | 联机会话不写单机存档 | 待产品确认（M7） |
