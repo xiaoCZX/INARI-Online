@@ -41,7 +41,7 @@ namespace InariOnline.Tests
         public void Mod_Ui_Literal_Keys_Exist_In_Every_Packaged_Language()
         {
             var keys = new HashSet<string>(StringComparer.Ordinal) { LanguageChoice.AutoLabelKey };
-            foreach (string file in new[] { "NetRunner.cs", "OnlineRuntime.cs", "VoiceEngine.cs", "ZpixBitmapFont.cs",
+            foreach (string file in new[] { "NetRunner.cs", "NetRunner.GamepadUi.cs", "OnlineRuntime.cs", "VoiceEngine.cs", "ZpixBitmapFont.cs",
                 Path.Combine("..", "InariOnline.Steam", "SteamLobbyService.cs") })
             {
                 string source = File.ReadAllText(Path.Combine(ModSourceDirectory, file));

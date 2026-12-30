@@ -41,6 +41,7 @@ namespace InariOnline.Mod
 
         public InputDeviceKind CurrentDevice => _device.CurrentDevice;
         public bool IsGamepadActive => _device.IsGamepadActive;
+        public bool IsGamepadUiActive => _enabled && _focused && !_faulted && IsGamepadActive && HasGamepad;
         public bool HasGamepad
         {
             get
@@ -80,6 +81,8 @@ namespace InariOnline.Mod
         public bool IsDown(GamepadBinding binding) =>
             _enabled && _focused && !_faulted && binding != null && ActivePadState is PadState pad && binding.IsDown(pad.IsButtonDown);
 
+        public string ButtonLabel(GamepadButton button) => ActivePadState?.ButtonLabel(button) ?? button.ToString();
+
         private PadState ActivePadState
         {
             get
@@ -103,7 +106,7 @@ namespace InariOnline.Mod
                 _pendingPresses = 0;
 
                 Direction = null;
-                if (_enabled && _focused && IsGamepadActive && pad != null)
+                if (_enabled && _focused && IsGamepadActive && pad != null && _panelOpen() && !_textInputOpen())
                     Direction = _repeat.Update(now, pad.DpadDirection, pad.LeftStick.x, pad.LeftStick.y);
                 else _repeat.Reset();
             }
@@ -379,6 +382,12 @@ namespace InariOnline.Mod
             {
                 foreach (var action in Actions)
                     Gestures[(int)action].Reset(bindings.GetBinding(action)?.IsDown(IsButtonDown) == true);
+            }
+
+            public string ButtonLabel(GamepadButton button)
+            {
+                var control = _buttons[(int)button];
+                return string.IsNullOrEmpty(control.shortDisplayName) ? control.displayName : control.shortDisplayName;
             }
 
             public bool Observe(InputEventPtr eventPtr, out uint newlyPressed)

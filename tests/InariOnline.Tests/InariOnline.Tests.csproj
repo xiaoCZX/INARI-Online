@@ -16,6 +16,7 @@
     <ProjectReference Include="..\..\src\InariOnline.Transport\InariOnline.Transport.csproj" />
     <Compile Include="..\..\src\InariOnline.Mod\FontPolicy.cs" Link="FontPolicy.cs" />
     <Compile Include="..\..\src\InariOnline.Mod\GamepadGestureState.cs" Link="GamepadGestureState.cs" />
+    <Compile Include="..\..\src\InariOnline.Mod\GamepadUiFocus.cs" Link="GamepadUiFocus.cs" />
     <Compile Include="..\..\src\InariOnline.Mod\LanguageChoice.cs" Link="LanguageChoice.cs" />
   </ItemGroup>
 </Project>
