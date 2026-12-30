@@ -12,7 +12,6 @@ namespace InariOnline.Mod
 {
     public static class Localization
     {
-        public const string AutoLabel = "Auto（跟随游戏）";
         private static LanguageCatalog _catalog = new LanguageCatalog();
         private static string _appliedRequest;
         private static float _nextAutoRefresh;
@@ -20,7 +19,8 @@ namespace InariOnline.Mod
         private static bool _steamLanguageWarning;
 
         public static string CurrentLocale { get; private set; } = "en-US";
-        public static IReadOnlyList<LanguageChoice> Languages { get; private set; } = LanguageChoice.FromCatalog(_catalog, AutoLabel);
+        public static string AutoLabel => T(LanguageChoice.AutoLabelKey);
+        public static IReadOnlyList<LanguageChoice> Languages { get; private set; } = LanguageChoice.FromCatalog(_catalog, () => AutoLabel);
         private static string RequestedLanguage => InariOnlinePlugin.Cfg?.Language.Value?.Trim() ?? LanguageChoice.Auto;
         internal static int SelectedIndex => LanguageChoice.SelectedIndex(Languages, RequestedLanguage, CurrentLocale);
 
@@ -45,7 +45,7 @@ namespace InariOnline.Mod
 
             catalog.MissingKeyReporter = key => InariOnlinePlugin.Log?.LogWarning($"[I18N] 缺少翻译键 {key}");
             _catalog = catalog;
-            Languages = LanguageChoice.FromCatalog(catalog, AutoLabel);
+            Languages = LanguageChoice.FromCatalog(catalog, () => AutoLabel);
             InariOnlinePlugin.Log?.LogInfo($"[I18N] 可用语言：{string.Join(", ", catalog.AvailableLocales)}");
             ApplyLanguage();
         }

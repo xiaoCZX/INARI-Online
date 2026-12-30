@@ -15,6 +15,7 @@ namespace InariOnline.Mod
     public static class VoiceEngine
     {
         private enum CaptureTail { None, Send, Discard }
+        private enum VoiceStatus { Inactive, Disabled, InGameOnly, WaitingForRoster, Recording, Muted, Idle, Unavailable }
 
         private static Action<byte[], int> _clientSend;
         private static Action<byte, byte[], int> _hostBroadcastExcept;
@@ -42,7 +43,18 @@ namespace InariOnline.Mod
         private static int _decodeErrorLogs;
         private static float _lastLogAt;
 
-        public static string Status { get; private set; } = "语音未启用";
+        private static VoiceStatus _status;
+        public static string Status => _status switch
+        {
+            VoiceStatus.Disabled => Localization.T("voice.status.disabled"),
+            VoiceStatus.InGameOnly => Localization.T("voice.status.in_game_only"),
+            VoiceStatus.WaitingForRoster => Localization.T("voice.status.waiting_for_host"),
+            VoiceStatus.Recording => Localization.T("voice.status.recording", InariOnlinePlugin.Cfg.VoicePushToTalkKey.Value ?? "V"),
+            VoiceStatus.Muted => Localization.T("voice.status.muted"),
+            VoiceStatus.Idle => Localization.T("voice.status.idle"),
+            VoiceStatus.Unavailable => Localization.T("voice.status.unavailable"),
+            _ => Localization.T("voice.status.inactive")
+        };
         public static bool IsRecording { get; private set; }
         public static bool SelfMuted { get; private set; }
         public static int ActiveReceivers => CountPeers(peer => peer.HasReceiver);
@@ -80,7 +92,7 @@ namespace InariOnline.Mod
             _router.Reset();
             _frameId = 0;
             _seq = 0;
-            Status = "语音未启用";
+            _status = VoiceStatus.Inactive;
         }
 
         public static void BindHostPeer(byte playerId, ulong steamId)
@@ -310,7 +322,7 @@ namespace InariOnline.Mod
             {
                 // Steam 停止后仍可能返回短暂的本机尾部数据，读出即丢弃。
                 if (_tail == CaptureTail.Discard) ReadCapture();
-                Status = OnlineRuntime.VoiceAllowed ? "语音收发已关闭" : "语音未启用（仅在联机游戏中进行）";
+                _status = OnlineRuntime.VoiceAllowed ? VoiceStatus.Disabled : VoiceStatus.InGameOnly;
                 return;
             }
 
@@ -333,7 +345,7 @@ namespace InariOnline.Mod
             }
             if (LocalStreamId == 0)
             {
-                Status = "语音：等待房主同步成员";
+                _status = VoiceStatus.WaitingForRoster;
                 return;
             }
 
@@ -356,8 +368,7 @@ namespace InariOnline.Mod
             }
             else if (!held) StopRecording();
 
-            Status = IsRecording ? $"语音：按住 {cfg.VoicePushToTalkKey.Value} 说话中" :
-                SelfMuted ? "语音：自己已静音（按静音键取消）" : "语音：安静";
+            _status = IsRecording ? VoiceStatus.Recording : SelfMuted ? VoiceStatus.Muted : VoiceStatus.Idle;
             if (IsRecording || _tail != CaptureTail.None) ReadCapture();
         }
 
@@ -425,7 +436,7 @@ namespace InariOnline.Mod
         private static void CaptureFailed(Exception ex)
         {
             _nextRetryAt = Time.unscaledTime + 2f;
-            Status = "语音不可用：" + ex.Message;
+            _status = VoiceStatus.Unavailable;
             if (_loggedUnavailable) return;
             _loggedUnavailable = true;
             InariOnlinePlugin.Log?.LogWarning("[Voice] Steam Voice 采集异常：" + ex.Message);
