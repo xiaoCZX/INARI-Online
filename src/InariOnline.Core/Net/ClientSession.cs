@@ -33,6 +33,7 @@ namespace InariOnline.Core.Net
     public sealed class ClientSession
     {
         public const byte HostPeerId = 0;
+        private const int SystemChatPerSecond = 10;
 
         private readonly IPacketTransport _transport;
         private readonly IClientGame _game;
@@ -40,6 +41,8 @@ namespace InariOnline.Core.Net
         private readonly BaselineReassembler _reassembler = new BaselineReassembler();
         private readonly List<InputSample> _history = new List<InputSample>(); // 最新在前
         private float _clock;
+        private double _systemChatTokens = SystemChatPerSecond;
+        private float _lastSystemChatAt;
         private double _inputAccumulator;
         private float _pingAccumulator;
         private ushort _inputSeq;
@@ -91,6 +94,7 @@ namespace InariOnline.Core.Net
         public long StateSyncRequests { get; private set; }
         public long InvalidPackets { get; private set; }
         public long UnknownPackets { get; private set; }
+        public long SystemChatRateLimitedPackets { get; private set; }
         public long InputFramesSent { get; private set; }
         public long AvatarStatesSent { get; private set; }
         public bool InGame => State == SessionState.InGame;
@@ -106,6 +110,7 @@ namespace InariOnline.Core.Net
         public event Action<GatherStateMsg> GatherStateReceived;
         public event Action<CutsceneSyncMsg> CutsceneSyncReceived;
         public event Action<ChatBroadcastMsg> ChatBroadcastReceived;
+        public event Action<SystemChatMsg> SystemChatReceived;
         public event Action<StorySyncMsg> StorySyncReceived;
         public event Action<ReturnToLobbyMsg> ReturnedToLobbyReceived;
         public event Action<byte> RespawnPointActivatedReceived;
@@ -479,6 +484,9 @@ namespace InariOnline.Core.Net
                 case MsgId.ChatBroadcast:
                     if (ChatBroadcastMsg.TryDecode(r, out var cb)) ChatBroadcastReceived?.Invoke(cb); else InvalidPackets++;
                     break;
+                case MsgId.SystemChat:
+                    HandleSystemChat(r);
+                    break;
                 case MsgId.StorySyncData:
                     if (StorySyncMsg.TryDecode(r, out var ss)) ReceiveStory(ss); else InvalidPackets++;
                     break;
@@ -501,6 +509,23 @@ namespace InariOnline.Core.Net
                     UnknownPackets++;
                     break;
             }
+        }
+
+        private void HandleSystemChat(PacketReader reader)
+        {
+            if (State != SessionState.Lobby && State != SessionState.Loading && State != SessionState.InGame) return;
+
+            _systemChatTokens = Math.Min(SystemChatPerSecond, _systemChatTokens + (_clock - _lastSystemChatAt) * SystemChatPerSecond);
+            _lastSystemChatAt = _clock;
+            if (_systemChatTokens < 1)
+            {
+                SystemChatRateLimitedPackets++;
+                return;
+            }
+
+            _systemChatTokens--;
+            if (SystemChatMsg.TryDecode(reader, out var message)) SystemChatReceived?.Invoke(message);
+            else InvalidPackets++;
         }
 
         private void BeginLoad(BeginLoadMsg begin)

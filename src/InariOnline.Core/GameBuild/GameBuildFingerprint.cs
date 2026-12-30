@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
+using InariOnline.Core.Localization;
 
 namespace InariOnline.Core.GameBuild
 {
@@ -42,13 +43,18 @@ namespace InariOnline.Core.GameBuild
         /// <summary>
         /// 从游戏的 Inari_Data 目录探测构建指纹。缺文件时返回 false 并给出原因。
         /// </summary>
-        public static bool TryProbe(string dataDir, out GameBuildFingerprint fingerprint, out string error)
+        public static bool TryProbe(string dataDir, out GameBuildFingerprint fingerprint, out string error) =>
+            TryProbe(dataDir, out fingerprint, out error, out _);
+
+        public static bool TryProbe(string dataDir, out GameBuildFingerprint fingerprint, out string error, out LocalizedText errorText)
         {
             fingerprint = null;
             error = null;
+            errorText = null;
             if (string.IsNullOrEmpty(dataDir) || !Directory.Exists(dataDir))
             {
                 error = $"dataDir not found: {dataDir}";
+                errorText = new LocalizedText("gate.probe_data_dir_missing");
                 return false;
             }
 
@@ -64,6 +70,7 @@ namespace InariOnline.Core.GameBuild
                     if (!File.Exists(p))
                     {
                         error = $"required game file not found: {p}";
+                        errorText = new LocalizedText("gate.probe_file_missing", Path.GetFileName(p));
                         return false;
                     }
                 }
@@ -74,6 +81,7 @@ namespace InariOnline.Core.GameBuild
             catch (Exception ex)
             {
                 error = ex.GetType().Name + ": " + ex.Message;
+                errorText = new LocalizedText("gate.probe_read_failed");
                 return false;
             }
         }

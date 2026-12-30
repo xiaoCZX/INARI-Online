@@ -17,6 +17,15 @@ namespace InariOnline.Core.Protocol
         public static bool IsJoinRejectReason(byte reason) =>
             reason >= (byte)JoinRejectReason.VersionMismatch && reason <= (byte)JoinRejectReason.InvalidPassword;
 
+        public static bool IsSystemChatKey(string key)
+        {
+            if (string.IsNullOrEmpty(key) || key.Length > SystemChatMsg.MaxKeyBytes) return false;
+            foreach (char c in key)
+                if (!(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') &&
+                    c != '_' && c != '-' && c != '.') return false;
+            return true;
+        }
+
         public static bool IsSceneName(string name)
         {
             if (string.IsNullOrEmpty(name) || name.Length > ProtocolConstants.MaxStringBytes ||

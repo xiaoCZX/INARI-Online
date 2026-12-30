@@ -48,7 +48,7 @@ namespace InariOnline.Tests
         {
             var writer = new PacketWriter();
             new SessionRules().Write(writer);
-            foreach (byte version in new byte[] { 22, 24 })
+            foreach (byte version in new byte[] { 22, 23, 25 })
             {
                 var reader = new PacketReader(writer.ToArray());
                 Assert.False(SessionRules.TryRead(ref reader, out _, version));
@@ -215,6 +215,8 @@ namespace InariOnline.Tests
             AddMsg("AvatarState", new AvatarStateMsg { PlayerId = 1, Seq = 2, Flags = 1, SceneHash = 3, SceneName = "S", PosX = 1, PosY = 2, Hp = 5, Stamina = 6, RoundId = 1, CombatRound = 2, CombatConnection = 3, CombatVisit = 4, CombatTimeMs = 5 }.Encode(), r => (AvatarStateMsg.TryDecode(r, out var m), m));
             AddMsg("ChatBroadcast", new ChatBroadcastMsg { Sender = 1, Text = "hello" }.Encode(), r => (ChatBroadcastMsg.TryDecode(r, out var m), m));
             AddMsg("ChatSend", new ChatSendMsg { Text = "hello" }.Encode(), r => (ChatSendMsg.TryDecode(r, out var m), m));
+            AddMsg("SystemChat", new SystemChatMsg { Key = "chat.system.player_joined", Args = new[] { "Nia" } }.Encode(),
+                r => (SystemChatMsg.TryDecode(r, out var m), m));
             AddRaw("VoicePacket", new VoicePacket { Kind = 1, Flags = 1, Sender = 1, StreamId = 1, FrameId = 5, Seq = 1, FragIndex = 0, FragCount = 2, Payload = new byte[16] }.Encode(), d => VoicePacket.TryDecode(d, 0, d.Length, out _));
 
             var rnd = new Random(20261229);

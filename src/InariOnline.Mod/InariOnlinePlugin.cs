@@ -4,6 +4,7 @@ using BepInEx.Configuration;
 using BepInEx.Logging;
 using HarmonyLib;
 using InariOnline.Core.GameBuild;
+using InariOnline.Core.Localization;
 using InariOnline.Game;
 using InariOnline.Game.Patches;
 using InariOnline.Transport;
@@ -17,8 +18,9 @@ namespace InariOnline.Mod
         public VersionGateResult Gate;
         public PatchReport Patches;
         public string ProbeError;
-        public string OnlineEntryBlockReason { get; internal set; } = "正在检查联机兼容性。";
-        public bool OnlineEntryAvailable => OnlineEntryBlockReason == null;
+        internal LocalizedText OnlineEntryBlockMessage { get; set; } = new LocalizedText("gate.checking");
+        public string OnlineEntryBlockReason => OnlineEntryAvailable ? null : Localization.Format(OnlineEntryBlockMessage);
+        public bool OnlineEntryAvailable => OnlineEntryBlockMessage == null;
     }
 
     [BepInPlugin(PluginInfo.Guid, PluginInfo.Name, PluginInfo.Version)]
@@ -44,7 +46,7 @@ namespace InariOnline.Mod
             Log.LogInfo($"INARI Online {PluginInfo.Version} (protocol {PluginInfo.ProtocolVersion}, Pump {PumpProtocol.Version}) loading | Unity {Application.unityVersion} | dataPath={Application.dataPath}");
 
             // ---- 游戏版本门禁：M0 已核实为 Mono / Unity 6000.3.9f1 / Steamworks.NET 2025.165.0 ----
-            if (GameBuildFingerprint.TryProbe(Application.dataPath, out var fp, out var probeError))
+            if (GameBuildFingerprint.TryProbe(Application.dataPath, out var fp, out var probeError, out var probeErrorText))
             {
                 State.Fingerprint = fp;
                 State.Gate = VersionGate.Evaluate(fp, Cfg.AllowUnverifiedGameBuild.Value);
@@ -56,7 +58,7 @@ namespace InariOnline.Mod
             else
             {
                 State.ProbeError = probeError;
-                State.Gate = VersionGate.Evaluate(null, Cfg.AllowUnverifiedGameBuild.Value);
+                State.Gate = VersionGate.Evaluate(null, Cfg.AllowUnverifiedGameBuild.Value, probeErrorText);
                 Log.LogError($"[Gate] 版本探测失败：{probeError}");
             }
 
@@ -73,7 +75,7 @@ namespace InariOnline.Mod
                 try { GamepadInputGate.Install(_harmony); }
                 catch (Exception ex) { Log.LogWarning($"[Input] Could not observe native input locks: {ex.Message}"); }
             }
-            State.OnlineEntryBlockReason = VersionGate.GetOnlineEntryBlockReason(Cfg.Enabled.Value, State.Gate,
+            State.OnlineEntryBlockMessage = VersionGate.GetOnlineEntryBlockMessage(Cfg.Enabled.Value, State.Gate,
                 State.Patches?.AllRequiredApplied == true);
             if (State.OnlineEntryAvailable) Log.LogInfo("[Gate] 联机入口可用，必需补丁已全部应用。");
             else Log.LogWarning("[Gate] 联机入口禁用：" + State.OnlineEntryBlockReason);

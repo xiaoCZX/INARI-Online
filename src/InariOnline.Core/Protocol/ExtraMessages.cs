@@ -472,7 +472,6 @@ namespace InariOnline.Core.Protocol
     public static class ChatLimits
     {
         public const int MaxTextBytes = 180;
-        public const byte SystemSender = 255;
     }
 
     /// <summary>客人→房主：发送一条留言。</summary>
@@ -495,16 +494,17 @@ namespace InariOnline.Core.Protocol
     /// <summary>房主→所有客人：广播留言（sender=255 为系统消息）。</summary>
     public sealed class ChatBroadcastMsg
     {
-        public byte Sender = ChatLimits.SystemSender;
+        public byte Sender;
         public string Text = string.Empty;
         public byte[] Encode()
         {
+            if (!ProtocolValidation.IsPlayerId(Sender)) throw new ArgumentOutOfRangeException(nameof(Sender));
             var w = new PacketWriter(200); w.WriteByte((byte)MsgId.ChatBroadcast); w.WriteByte(Sender); w.WriteString(Text, ChatLimits.MaxTextBytes); return w.ToArray();
         }
         public static bool TryDecode(PacketReader r, out ChatBroadcastMsg msg)
         {
             msg = null;
-            if (!r.TryReadByte(out var sender) || (sender != ChatLimits.SystemSender && !ProtocolValidation.IsPlayerId(sender)) ||
+            if (!r.TryReadByte(out var sender) || !ProtocolValidation.IsPlayerId(sender) ||
                 !r.TryReadString(ChatLimits.MaxTextBytes, out var text) || !r.IsAtEnd) return false;
             msg = new ChatBroadcastMsg { Sender = sender, Text = text };
             return true;

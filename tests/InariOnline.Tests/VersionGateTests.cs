@@ -44,6 +44,9 @@ namespace InariOnline.Tests
             Assert.Equal(VersionGateStatus.Supported, result.Status);
             Assert.True(result.OnlineAllowed);
             Assert.NotNull(result.MatchedBuild);
+            Assert.Equal("gate.supported_build", result.MessageText.Key);
+            Assert.Equal(fp.ShortTag, Assert.Single(result.MessageText.Args));
+            Assert.Contains(result.MatchedBuild.Label, result.Message);
         }
 
         [Fact]
@@ -53,11 +56,17 @@ namespace InariOnline.Tests
             var blocked = VersionGate.Evaluate(fp, allowUnverifiedBuild: false);
             Assert.Equal(VersionGateStatus.UnsupportedGameBuild, blocked.Status);
             Assert.False(blocked.OnlineAllowed);
+            Assert.Equal("gate.unsupported_build", blocked.MessageText.Key);
+            Assert.Equal(fp.ShortTag, Assert.Single(blocked.MessageText.Args));
+            Assert.Same(blocked.MessageText, VersionGate.GetOnlineEntryBlockMessage(true, blocked, false));
+            Assert.Equal(blocked.Message, VersionGate.GetOnlineEntryBlockReason(true, blocked, false));
 
             var overridden = VersionGate.Evaluate(fp, allowUnverifiedBuild: true);
             Assert.Equal(VersionGateStatus.DevOverride, overridden.Status);
             Assert.True(overridden.OnlineAllowed);
             Assert.Null(overridden.MatchedBuild);
+            Assert.Equal("gate.dev_override_build", overridden.MessageText.Key);
+            Assert.Equal(fp.ShortTag, Assert.Single(overridden.MessageText.Args));
         }
 
         [Fact]
@@ -66,6 +75,8 @@ namespace InariOnline.Tests
             var result = VersionGate.Evaluate(null, allowUnverifiedBuild: true);
             Assert.Equal(VersionGateStatus.ProbeFailed, result.Status);
             Assert.False(result.OnlineAllowed);
+            Assert.Equal("gate.probe_failed", result.MessageText.Key);
+            Assert.Empty(result.MessageText.Args);
         }
 
         [Theory]
@@ -83,6 +94,16 @@ namespace InariOnline.Tests
             var version = status.HasValue ? new VersionGateResult(status.Value, Make(), null, "版本检查详情") : null;
             var reason = VersionGate.GetOnlineEntryBlockReason(enabled, version, requiredPatchesApplied);
             Assert.Equal(blocked, !string.IsNullOrWhiteSpace(reason));
+            var localized = VersionGate.GetOnlineEntryBlockMessage(enabled, version, requiredPatchesApplied);
+            Assert.Equal(blocked, localized != null);
+            if (!enabled) Assert.Equal("gate.disabled_in_config", localized.Key);
+            else if (version == null) Assert.Equal("gate.checking", localized.Key);
+            else if (!version.OnlineAllowed)
+            {
+                Assert.Equal("gate.unsupported", localized.Key);
+                Assert.Equal("版本检查详情", reason);
+            }
+            else if (!requiredPatchesApplied) Assert.Equal("gate.required_patches_failed", localized.Key);
         }
 
         [Fact]
@@ -91,10 +112,11 @@ namespace InariOnline.Tests
             var a = Make("x");
             var b = Make("y");
             const int protocol = VersionGate.ProtocolVersion;
-            Assert.Equal(23, protocol);
+            Assert.Equal(24, protocol);
             Assert.True(VersionGate.AreCompatible(protocol, a.Fingerprint, protocol, a.Fingerprint.ToUpperInvariant()));
             Assert.False(VersionGate.AreCompatible(protocol, a.Fingerprint, 22, a.Fingerprint));
-            Assert.False(VersionGate.AreCompatible(protocol, a.Fingerprint, 24, a.Fingerprint));
+            Assert.False(VersionGate.AreCompatible(protocol, a.Fingerprint, 23, a.Fingerprint));
+            Assert.False(VersionGate.AreCompatible(protocol, a.Fingerprint, 25, a.Fingerprint));
             Assert.False(VersionGate.AreCompatible(protocol, a.Fingerprint, protocol, b.Fingerprint));
             Assert.False(VersionGate.AreCompatible(protocol, null, protocol, null));
         }
@@ -139,14 +161,27 @@ namespace InariOnline.Tests
             Directory.CreateDirectory(root);
             try
             {
-                Assert.False(GameBuildFingerprint.TryProbe(root, out var fp, out var error));
+                Assert.False(GameBuildFingerprint.TryProbe(root, out var fp, out var error, out var message));
                 Assert.Null(fp);
                 Assert.Contains("not found", error);
+                Assert.Equal("gate.probe_file_missing", message.Key);
+                Assert.Equal("Inari.Runtime.dll", Assert.Single(message.Args));
+                Assert.Same(message, VersionGate.Evaluate(fp, false, message).MessageText);
             }
             finally
             {
                 Directory.Delete(root, true);
             }
+        }
+
+        [Fact]
+        public void TryProbe_MissingDataDirectory_Separates_Message_From_Diagnostics()
+        {
+            var path = Path.Combine(Path.GetTempPath(), "inari-gate-missing-" + System.Guid.NewGuid().ToString("N"));
+            Assert.False(GameBuildFingerprint.TryProbe(path, out _, out var error, out var message));
+            Assert.Contains(path, error);
+            Assert.Equal("gate.probe_data_dir_missing", message.Key);
+            Assert.Empty(message.Args);
         }
     }
 }

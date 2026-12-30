@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Reflection;
 using System.Text;
 using DHUtil;
+using InariOnline.Core.Localization;
 using InariOnline.Core.Net;
 using InariOnline.Core.Protocol;
 using InariOnline.Core.Rules;
@@ -399,7 +400,7 @@ namespace InariOnline.Game.Coop
         public long SnapshotsReceived { get; private set; }
         public long EventsReceived { get; private set; }
         public bool AutoEnterAttempted { get; private set; }
-        public string LastAutoEnterInfo { get; private set; } = string.Empty;
+        public LocalizedText LastAutoEnterInfo { get; private set; }
         public Action<string> OnBeginLoadCallback;
         public Action<DisconnectReasonCode, string> OnSessionEndedCallback;
         public const int GuestTempSaveSlot = GuestSaveOwnership.Slot;
@@ -907,13 +908,14 @@ namespace InariOnline.Game.Coop
 
         private void RecordSceneReady(string scene)
         {
-            LastAutoEnterInfo = $"临时存档 #{GuestTempSaveSlot} 已进入 {scene}";
+            LastAutoEnterInfo = new LocalizedText("game.guest_save.entered", GuestTempSaveSlot, scene);
             CoopLog.I($"[GuestSave] 临时存档 #{GuestTempSaveSlot}（第 {_guestSaveGeneration} 代）场景及角色就绪：{scene}");
         }
 
         private void RequestEntry()
         {
             if (_entryRequested || _preparedEntryScene != null) return;
+            LastAutoEnterInfo = null;
             _entryRequested = true;
             _entryFailure = ClientLoadState.Pending;
         }
@@ -966,7 +968,7 @@ namespace InariOnline.Game.Coop
                     CoopGuestSave.MarkSceneEntry();
                     try { Singleton<BGMManager>.Instance.BeginLoadRestore(gm.DataManager.OutGameData); } catch (Exception) { }
                     gm.MoveScene(scene, skipTransition: false, isLoad: true);
-                    LastAutoEnterInfo = $"临时存档 #{GuestTempSaveSlot} 正在加载 {scene}";
+                    LastAutoEnterInfo = new LocalizedText("game.guest_save.loading", GuestTempSaveSlot, scene);
                     CoopLog.I($"[GuestSave] 临时存档 #{GuestTempSaveSlot}（第 {_guestSaveGeneration} 代）开始加载 {scene}");
                     return;
                 }
@@ -998,7 +1000,8 @@ namespace InariOnline.Game.Coop
             {
                 ExitSaveToMainMenu();
                 _entryFailure = ClientLoadState.EntryFailed;
-                LastAutoEnterInfo = "进入临时存档失败：" + ex.Message;
+                LastAutoEnterInfo = ex is TimeoutException ? new LocalizedText("game.guest_save.entry_timeout")
+                    : new LocalizedText("game.guest_save.entry_failed");
                 CoopLog.E("[GuestSave] 客人进档失败：" + ex);
             }
         }
