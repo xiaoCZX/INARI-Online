@@ -691,9 +691,10 @@ internal static class Patch_GetMove {
 - 房主从伤害对象解析攻击者。攻击者拥有至少一层记号时可以引爆全部层数；消费在原生成功重置后提交。超时和阶段切换的原生重置同样清理归属。
 - 投掷特效读取原生苦无预制件的精灵，在独立的显示对象池播放。闪现只上报本次成功调用的起止点。
 
-#### v20 战斗消息
+#### v21 战斗消息
 
-- `StartSession` 分配战斗回合和连接代次。控制通道上的 `CombatScene`（`0x79`）声明本次在场代次，场景哈希为 0 表示离开或切图。`AvatarState` 携带战斗回合、连接代次、在场代次及房主时钟毫秒值。房主只用当前代次内新鲜、可见且存活的姿态授权结算。
+- `StartSession` 依次编码 `StartHostTick`、规则回合号 `RoundId`、`CombatRound` 与 `CombatConnection`（均为小端 `u32`），随后是 `SessionRules`。`AvatarState` 在姿态字段之后依次编码 `RoundId`、`CombatRound`、`CombatConnection`、`CombatVisit` 和 `CombatTimeMs`（均为小端 `u32`）。房主只用当前代次内新鲜、可见且存活的姿态授权结算。
+- 控制通道上的 `CombatScene`（`0x79`）声明本次在场代次，场景哈希为 0 表示离开或切图。`CatchUpArrival` 使用 `0x7A`，`DeathState` 使用 `0x7B`。[剧情、死亡与检查点](gameplay-rules-v21.md)
 - `CombatAttack`、`PlayerHurt` 和 `ShurikenFx` 共用战斗标记，依次编码六个小端 `u32` 字段（回合、连接代次、场景哈希、客人在场代次、序号、房主时钟毫秒）。攻击另有本地帧和房主在场代次，受击另有房主在场代次和目标玩家号。客人通过 `Ping/Pong` 估计房主时钟，三个消息的最大包龄分别为 450、400、600 毫秒。
 - 同场时，房主按客人姿态和攻击类型限制命中框、伤害及每帧和每秒攻击数。每个原生攻击窗口保留各自的序号；房主在当前场景对重叠目标结算。房主收到苦无特效后按发送连接重写归属，只向同场且姿态有效的客人转发。
 
@@ -740,7 +741,7 @@ UI 只调用 `SessionController` 与 `LobbyService` 的接口，不直接操作 
 1. 联机会话处于 `Loading` 或 `InGame` 时开启语音，按住说话键（默认 `V`）启动 `StartVoiceRecording()`。
 2. 每帧调用 `GetVoice` 取压缩数据。松开说话键后调用 `StopVoiceRecording()`，继续读到录音结束。关闭开关或结束本轮时丢弃尾音。
 3. 大于 900 字节的压缩块按 900 字节切分。完整帧使用 LNL 通道 6 的 `Sequenced` 队列，分片使用同一通道的 `ReliableUnordered` 队列，重传与完整帧的发送独立。可靠发送窗口外每连接最多保留 32 个待发分片。
-4. 联机协议 v20 的语音包版本为 2。小端布局为 `version:u8 kind:u8 flags:u8 sender:u8 frameId:u64 seq:u16 fragIndex:u16 fragCount:u16 payloadLen:u16 streamId:u32 payload`。使用旧协议的客户端须升级至 v20 才能加入。
+4. 联机协议 v21 的语音包版本为 2。小端布局为 `version:u8 kind:u8 flags:u8 sender:u8 frameId:u64 seq:u16 fragIndex:u16 fragCount:u16 payloadLen:u16 streamId:u32 payload`。使用旧协议的客户端须升级至 v21 才能加入。
 
 ### 11.2 转发拓扑
 

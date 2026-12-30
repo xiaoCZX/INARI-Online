@@ -317,7 +317,7 @@ namespace InariOnline.Tests
             AssertTruncationsFail(new PlayerReadyMsg { Ready = true }.Encode(), r => (PlayerReadyMsg.TryDecode(r, out var m), m));
             AssertTruncationsFail(new BeginLoadMsg { SceneId = "Forest_A", Mode = 1, HostTick = 9 }.Encode(), r => (BeginLoadMsg.TryDecode(r, out var m), m));
             AssertTruncationsFail(new LoadCompleteMsg { SceneId = "Forest_A", Ok = true }.Encode(), r => (LoadCompleteMsg.TryDecode(r, out var m), m));
-            AssertTruncationsFail(new StartSessionMsg { StartHostTick = 5, Rules = new SessionRules() }.Encode(), r => (StartSessionMsg.TryDecode(r, out var m), m));
+            AssertTruncationsFail(new StartSessionMsg { StartHostTick = 5, RoundId = 7, CombatRound = 11, CombatConnection = 13, Rules = new SessionRules() }.Encode(), r => (StartSessionMsg.TryDecode(r, out var m), m));
             AssertTruncationsFail(new KickMsg { PlayerId = 1, Reason = 7, Message = "bye" }.Encode(), r => (KickMsg.TryDecode(r, out var m), m));
             AssertTruncationsFail(new SessionEndMsg { Reason = 5, Message = "done" }.Encode(), r => (SessionEndMsg.TryDecode(r, out var m), m));
             AssertTruncationsFail(new RejoinRequestMsg { RejoinToken = Enumerable.Repeat((byte)3, 16).ToArray(), LastSnapshotSeq = 123 }.Encode(), r => (RejoinRequestMsg.TryDecode(r, out var m), m));
