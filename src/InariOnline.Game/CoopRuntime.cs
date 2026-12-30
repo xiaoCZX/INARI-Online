@@ -29,7 +29,7 @@ namespace InariOnline.Game
         /// <summary>房主会话中才执行“记号归属/引爆资格”等权威判定；客人不本地结算。</summary>
         public static bool AuthoritativeMarkRules => Role == CoopNetRole.Host;
 
-        public static bool InSession => Role != CoopNetRole.Offline;
+        public static bool InSession => Role == CoopNetRole.Host || (Role == CoopNetRole.Guest && Coop.CoopGuestSave.HasActiveSave);
 
         public static void ResetSession()
         {
