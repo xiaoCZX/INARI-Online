@@ -47,6 +47,7 @@ namespace InariOnline.Core.Net
         private bool _disposed;
 
         public SessionState State { get; private set; } = SessionState.Idle;
+        public uint RoundId { get; private set; }
         public byte LocalPlayerId { get; private set; }
         public SessionRules Rules { get; private set; } = new SessionRules();
         public byte[] RejoinToken { get; private set; } = new byte[16];
@@ -84,12 +85,14 @@ namespace InariOnline.Core.Net
         public event Action<StorySyncMsg> StorySyncReceived;
         public event Action<ReturnToLobbyMsg> ReturnedToLobbyReceived;
         public event Action<byte> RespawnPointActivatedReceived;
+        public event Action<RespawnActivatedMsg> CheckpointConfirmed;
         public event Action<CatchUpStateMsg> CatchUpStateReceived;
         public event Action<CatchUpTeleportMsg> CatchUpTeleportReceived;
         public event Action<SessionRules> RulesUpdated;
         public event Action<PlayerHurtMsg> PlayerHurtReceived;
         public event Action<HostMigratingMsg> HostMigratingReceived;
         public event Action TeamRespawnReceived;
+        public event Action<TeamRespawnMsg> TeamRespawnReceivedWithGeneration;
         public event Action<ShurikenFxMsg> ShurikenFxReceived;
         public event Action<byte[]> VoiceReceived;
         public event Action<VoiceRoster> VoiceRosterReceived;
@@ -243,10 +246,11 @@ namespace InariOnline.Core.Net
                         new LoadCompleteMsg { SceneId = begin.SceneId, Ok = ok }.Encode());
                     break;
                 case MsgId.StartSession:
-                    if (!StartSessionMsg.TryDecode(r, out var start)) { InvalidPackets++; break; }
+                    if (!StartSessionMsg.TryDecode(r, out var start) || start.RoundId == 0) { InvalidPackets++; break; }
                     // 正常流程是 Loading 后收到；迟到加入（房主已在游戏中）时在 Lobby 状态直接收到
                     if (State != SessionState.Loading && State != SessionState.Lobby) break;
                     Rules = start.Rules ?? Rules;
+                    RoundId = start.RoundId;
                     _clientTick = 0;
                     _lastSnapshotAt = _clock;
                     _hasSnapshot = false;
@@ -269,7 +273,15 @@ namespace InariOnline.Core.Net
                     if (HostMigratingMsg.TryDecode(r, out var hm)) HostMigratingReceived?.Invoke(hm); else InvalidPackets++;
                     break;
                 case MsgId.TeamRespawn:
-                    TeamRespawnReceived?.Invoke();
+                    if (TeamRespawnMsg.TryDecode(r, out var teamRespawn))
+                    {
+                        if (IsCurrentRound(teamRespawn.RoundId) && teamRespawn.Generation != 0)
+                        {
+                            TeamRespawnReceivedWithGeneration?.Invoke(teamRespawn);
+                            TeamRespawnReceived?.Invoke();
+                        }
+                    }
+                    else InvalidPackets++;
                     break;
                 case MsgId.ShurikenFx:
                     if (ShurikenFxMsg.TryDecode(r, out var sfx))
@@ -295,16 +307,26 @@ namespace InariOnline.Core.Net
                     if (GatherStateMsg.TryDecode(r, out var gs)) GatherStateReceived?.Invoke(gs); else InvalidPackets++;
                     break;
                 case MsgId.CutsceneSync:
-                    if (CutsceneSyncMsg.TryDecode(r, out var cs)) CutsceneSyncReceived?.Invoke(cs); else InvalidPackets++;
+                    if (!CutsceneSyncMsg.TryDecode(r, out var cs)) InvalidPackets++;
+                    else if (IsCurrentRound(cs.RoundId)) CutsceneSyncReceived?.Invoke(cs);
                     break;
                 case MsgId.RespawnPointActivated:
-                    if (RespawnActivatedMsg.TryDecode(r, out var rp)) RespawnPointActivatedReceived?.Invoke(rp.PlayerId); else InvalidPackets++;
+                    if (!RespawnActivatedMsg.TryDecode(r, out var rp) || rp.PlayerId >= ProtocolConstants.MaxPlayers ||
+                        rp.Index == 0 || !ProtocolValidation.IsCheckpointPosition(rp.X, rp.Y)) InvalidPackets++;
+                    else if (IsCurrentRound(rp.RoundId))
+                    {
+                        CheckpointConfirmed?.Invoke(rp);
+                        RespawnPointActivatedReceived?.Invoke(rp.PlayerId);
+                    }
                     break;
                 case MsgId.CatchUpState:
-                    if (CatchUpStateMsg.TryDecode(r, out var cus)) CatchUpStateReceived?.Invoke(cus); else InvalidPackets++;
+                    if (!CatchUpStateMsg.TryDecode(r, out var cus)) InvalidPackets++;
+                    else if (IsCurrentRound(cus.RoundId)) CatchUpStateReceived?.Invoke(cus);
                     break;
                 case MsgId.CatchUpTeleport:
-                    if (CatchUpTeleportMsg.TryDecode(r, out var cut)) CatchUpTeleportReceived?.Invoke(cut); else InvalidPackets++;
+                    if (!CatchUpTeleportMsg.TryDecode(r, out var cut) || cut.ReservationId == 0 ||
+                        !ProtocolValidation.IsCheckpointPosition(cut.X, cut.Y)) InvalidPackets++;
+                    else if (IsCurrentRound(cut.RoundId)) CatchUpTeleportReceived?.Invoke(cut);
                     break;
                 case MsgId.RulesUpdate:
                     if (RulesUpdateMsg.TryDecode(r, out var ru))
@@ -506,9 +528,12 @@ namespace InariOnline.Core.Net
             _game.OnSessionEnded(reason, message ?? string.Empty);
         }
 
+        private bool IsCurrentRound(uint roundId) => State == SessionState.InGame && RoundId == roundId;
+
         private void SetState(SessionState state)
         {
             if (State == state) return;
+            if (state != SessionState.InGame) RoundId = 0;
             State = state;
             StateChanged?.Invoke(state);
         }

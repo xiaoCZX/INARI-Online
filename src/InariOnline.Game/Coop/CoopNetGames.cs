@@ -493,26 +493,25 @@ namespace InariOnline.Game.Coop
             {
                 var gm = Singleton<GameManager>.Instance;
                 if (!CoopGuestSave.IsActive(gm, _guestSaveGeneration) || gm.PlayerStateMachine == null) return msg;
-                uint sceneHash = AvatarStateUtil.GetLocalSceneHash(gm);
-                if (sceneHash == 0) return msg; // 标题/加载中：不上报可见姿态（房主隐藏代理）
+                if (!RespawnCheckpointObjects.TryGetActiveScene(gm, out var root)) return msg;
                 AvatarStateUtil.CapturePose(gm.PlayerStateMachine, out var px, out var py, out var vx, out var vy,
                     out var facing, out var state, out var climbMode);
                 var machine = gm.PlayerStateMachine;
-                msg.Flags = AvatarStateUtil.FlagVisible;
+                // 剧情保存点也需要位置证据，过场或暂停期间仍隐藏代理。
+                if (gm.PlayMode == PlayMode.GameMode) msg.Flags = AvatarStateUtil.FlagVisible;
                 try
                 {
-                    if (CoopWorldQuery.GetLocalPlayerBossFightState(out _)) msg.Flags |= AvatarStateUtil.FlagInBossFight;
+                    if ((msg.Flags & AvatarStateUtil.FlagVisible) != 0 && CoopWorldQuery.GetLocalPlayerBossFightState(out _))
+                        msg.Flags |= AvatarStateUtil.FlagInBossFight;
                 }
                 catch (Exception) { }
                 try
                 {
-                    if (machine.CurrentStateType == PlayerStateType.Dead ||
-                        (RespawnRuleRuntime.WaitingRespawn && RespawnRuleRuntime.Spectating))
-                        msg.Flags |= AvatarStateUtil.FlagDead;
+                    if (RespawnRuleRuntime.WaitingRespawn) msg.Flags |= AvatarStateUtil.FlagDead;
                 }
                 catch (Exception) { }
-                msg.SceneHash = sceneHash;
-                msg.SceneName = AvatarStateUtil.GetCurrentSceneName(gm) ?? string.Empty;
+                msg.SceneName = root.SceneName;
+                msg.SceneHash = AvatarStateUtil.HashScene(msg.SceneName);
                 msg.PosX = px; msg.PosY = py; msg.VelX = vx; msg.VelY = vy;
                 msg.Facing = facing; msg.State = state; msg.ClimbMode = climbMode;
                 try { msg.ActionSeq = AvatarActionUtil.CaptureAttackIndex(machine); } catch (Exception) { msg.ActionSeq = 0; }

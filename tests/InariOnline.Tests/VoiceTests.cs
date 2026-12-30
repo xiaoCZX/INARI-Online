@@ -405,9 +405,10 @@ namespace InariOnline.Tests
         [Theory]
         [InlineData(1)] // v18 及更早的游戏会话握手值。
         [InlineData(18)]
+        [InlineData(19)]
         public void Older_Protocol_Is_Rejected(byte version)
         {
-            Assert.Equal((byte)19, ProtocolConstants.Version);
+            Assert.Equal((byte)20, ProtocolConstants.Version);
             using var h = new SessionHarness();
             var client = h.AddClient(1, options => options.ProtocolVersion = version);
             Assert.Equal(SessionState.Closed, client.Session.State);

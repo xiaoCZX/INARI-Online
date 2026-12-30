@@ -69,6 +69,8 @@ namespace InariOnline.Core.Protocol
         TeamRespawn = 0x76,
         ShurikenFx = 0x77,
         VoiceRoster = 0x78,
+        DeathState = 0x79,
+        CatchUpArrival = 0x7A,
         RejoinRequest = 0x50,
         RejoinAccepted = 0x51,
         RejoinRejected = 0x52
@@ -436,20 +438,23 @@ namespace InariOnline.Core.Protocol
     public sealed class StartSessionMsg
     {
         public uint StartHostTick;
+        public uint RoundId;
         public SessionRules Rules;
         public byte[] Encode()
         {
             var w = new PacketWriter(140);
             w.WriteByte((byte)MsgId.StartSession);
             w.WriteUInt(StartHostTick);
+            w.WriteUInt(RoundId);
             (Rules ?? new SessionRules()).Write(w);
             return w.ToArray();
         }
         public static bool TryDecode(PacketReader r, out StartSessionMsg msg)
         {
             msg = null;
-            if (!r.TryReadUInt(out var tick) || !SessionRules.TryRead(ref r, out var rules) || !r.IsAtEnd) return false;
-            msg = new StartSessionMsg { StartHostTick = tick, Rules = rules };
+            if (!r.TryReadUInt(out var tick) || !r.TryReadUInt(out var round) ||
+                !SessionRules.TryRead(ref r, out var rules) || !r.IsAtEnd) return false;
+            msg = new StartSessionMsg { StartHostTick = tick, RoundId = round, Rules = rules };
             return true;
         }
     }
@@ -622,8 +627,9 @@ namespace InariOnline.Core.Protocol
         public byte Hp;
         public byte Stamina;
         public ushort ActionSeq;
+        public uint RoundId;
 
-        public const int EncodedBytes = 32 + 2 + ProtocolConstants.MaxStringBytes; // 最大编码长度
+        public const int EncodedBytes = 36 + 2 + ProtocolConstants.MaxStringBytes; // 最大编码长度
 
         public byte[] Encode()
         {
@@ -644,6 +650,7 @@ namespace InariOnline.Core.Protocol
             w.WriteByte(Hp);
             w.WriteByte(Stamina);
             w.WriteUShort(ActionSeq);
+            w.WriteUInt(RoundId);
             return w.ToArray();
         }
 
@@ -655,12 +662,12 @@ namespace InariOnline.Core.Protocol
                 !r.TryReadFloat(out var px) || !r.TryReadFloat(out var py) ||
                 !r.TryReadFloat(out var vx) || !r.TryReadFloat(out var vy) || !r.TryReadByte(out var facing) ||
                 !r.TryReadByte(out var state) || !r.TryReadByte(out var climb) || !r.TryReadByte(out var hp) ||
-                !r.TryReadByte(out var stamina) || !r.TryReadUShort(out var actionSeq) || !r.IsAtEnd) return false;
+                !r.TryReadByte(out var stamina) || !r.TryReadUShort(out var actionSeq) || !r.TryReadUInt(out var round) || !r.IsAtEnd) return false;
             msg = new AvatarStateMsg
             {
                 PlayerId = pid, Seq = seq, Flags = flags, SceneHash = sceneHash, SceneName = sceneName ?? string.Empty,
                 PosX = px, PosY = py, VelX = vx, VelY = vy, Facing = facing, State = state,
-                ClimbMode = climb, Hp = hp, Stamina = stamina, ActionSeq = actionSeq
+                ClimbMode = climb, Hp = hp, Stamina = stamina, ActionSeq = actionSeq, RoundId = round
             };
             return true;
         }

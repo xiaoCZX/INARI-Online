@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using DHUtil;
 using DHUtil.Scenario;
+using InariOnline.Core.Protocol;
 using InariOnline.Core.Rules;
 using UnityEngine;
 
@@ -23,23 +24,64 @@ namespace InariOnline.Game.Coop
         /// <summary>本地玩家首次激活新重生点时触发（OnlineRuntime 用来广播给其他玩家）。</summary>
         public static Action<byte> LocalCheckpointActivated;
         public static int LocalCheckpointIndex { get; private set; }
+        public static string LastCheckpointId { get; private set; } = string.Empty;
         public static string LastCheckpointScene { get; private set; } = string.Empty;
         public static float LastCheckpointX { get; private set; }
         public static float LastCheckpointY { get; private set; }
-        private static readonly HashSet<string> _visitedCheckpoints = new HashSet<string>();
+        private static readonly HashSet<(string, string)> _visitedCheckpoints = new HashSet<(string, string)>();
+        private static readonly TeamRespawnDelivery _teamRespawnDelivery = new TeamRespawnDelivery();
+        private static int _deathEpoch;
+        private static bool _checkpointWake;
+        internal static Action ReleaseDeathOverride;
+
+        public static uint DeathId => _teamRespawnDelivery.LastDeathId;
+        public static Func<bool> IsActiveSession;
+        public static bool Enabled => CoopRuntime.InSession && CoopRuntime.Rules != null && (IsActiveSession?.Invoke() ?? true);
+        public static int BeginDeath()
+        {
+            ClearPending();
+            _teamRespawnDelivery.BeginDeath();
+            return _deathEpoch;
+        }
+
+        public static bool IsCurrentDeath(int epoch) => epoch == _deathEpoch;
+
+        public static TeamPlayerObservation ObserveLife(PlayerStateMachine machine)
+        {
+            if (WaitingRespawn) return Spectating ? TeamPlayerObservation.WaitingRespawn : TeamPlayerObservation.PenaltyWaiting;
+            if (machine == null) return TeamPlayerObservation.Unknown;
+            if (machine.CurrentStateType == PlayerStateType.Dead || machine.Entity?.IsDead == true) return TeamPlayerObservation.DeathAnimation;
+            if (_teamRespawnDelivery.DeathId != 0) ClearPending();
+            return TeamPlayerObservation.Alive;
+        }
 
         public static void ClearPending()
         {
+            var release = ReleaseDeathOverride;
+            ReleaseDeathOverride = null;
+            release?.Invoke();
             WaitingRespawn = false;
             Spectating = false;
             RespawnAt = 0f;
+            _checkpointWake = false;
+            _teamRespawnDelivery.EndDeath();
+            _deathEpoch++;
         }
 
-        public static void ResetForSession()
+        public static void ResetForSession() => ResetForRound(0);
+
+        public static void ResetForRound(uint round)
+        {
+            _teamRespawnDelivery.Reset(round);
+            ResetLocalProgress();
+        }
+
+        public static void ResetLocalProgress()
         {
             ClearPending();
             DeathCount = 0;
             LocalCheckpointIndex = 0;
+            LastCheckpointId = string.Empty;
             LastCheckpointScene = string.Empty;
             LastCheckpointX = 0f;
             LastCheckpointY = 0f;
@@ -50,7 +92,7 @@ namespace InariOnline.Game.Coop
         public static bool OnLocalPlayerDied()
         {
             var rules = CoopRuntime.Rules;
-            if (!CoopRuntime.InSession || rules == null) return false;
+            if (!Enabled) return false;
             DeathCount++;
             if (rules.DeathMode == DeathMode.SpectateUntilNextRespawnPoint)
             {
@@ -58,6 +100,7 @@ namespace InariOnline.Game.Coop
                 Spectating = true;
                 RespawnAt = 0f;
                 CoopLog.I($"[Rules] 死亡模式1：进入观战，等待新重生点被激活（本周期第 {DeathCount} 次死亡）");
+                Tick(Time.unscaledTime);
                 return true;
             }
             Spectating = false;
@@ -66,33 +109,37 @@ namespace InariOnline.Game.Coop
             CoopLog.I($"[Rules] 死亡模式2：本周期第 {DeathCount} 次死亡，惩罚等待 {delay:0.0} 秒后在上一个重生点复活");
             if (delay <= 0f)
             {
-                WaitingRespawn = false;
-                RespawnAt = 0f;
+                ClearPending();
                 PublishRestart();
                 return true;
             }
             WaitingRespawn = true;
             RespawnAt = Time.unscaledTime + delay;
+            Tick(Time.unscaledTime);
             return true;
         }
 
         public static void Tick(float now)
         {
-            if (!WaitingRespawn || Spectating) return;
+            if (!WaitingRespawn) return;
             try
             {
                 var gm = Singleton<GameManager>.Instance;
                 if (gm != null && gm.PlayMode == PlayMode.PauseMode) return; // 观战/死亡等待期间打开暂停菜单时不触发复活，关闭菜单后继续
             }
             catch (Exception) { }
-            if (now >= RespawnAt)
+            if (_checkpointWake || (Spectating && CoopRuntime.Rules?.DeathMode == DeathMode.SpectateUntilNextRespawnPoint &&
+                _teamRespawnDelivery.TryConsume(WaitingRespawn)))
             {
-                CoopLog.I("[Rules] 死亡惩罚倒计时结束，开始复活");
-                WaitingRespawn = false;
-                Spectating = false;
-                RespawnAt = 0f;
-                PublishRestart();
+                RestartNow();
+                return;
             }
+            if (Spectating && CoopRuntime.Rules?.DeathMode == DeathMode.RespawnAtLastRespawnPoint)
+            {
+                Spectating = false;
+                RespawnAt = now + CoopRuntime.Rules.ToPenalty().ComputeDelay(DeathCount);
+            }
+            if (!Spectating && now >= RespawnAt) RestartNow();
         }
 
         private static void PublishRestart()
@@ -101,29 +148,31 @@ namespace InariOnline.Game.Coop
             catch (Exception ex) { CoopLog.W("[Rules] 发布重开事件异常：" + ex.Message); }
         }
 
-        private static void RestartNow()
+        public static void RestartNow()
         {
             if (!WaitingRespawn) return;
-            WaitingRespawn = false;
-            Spectating = false;
-            RespawnAt = 0f;
+            ClearPending();
             PublishRestart();
         }
 
         /// <summary>本地玩家首次激活新重生点（存档点/剧情保存点）。重访旧点不重复触发。</summary>
         public static void OnLocalCheckpointActivated(string key, string scene, float x, float y)
         {
-            if (!CoopRuntime.InSession) return;
-            if (string.IsNullOrEmpty(key)) key = "checkpoint";
-            if (!_visitedCheckpoints.Add(key)) return;
-            DeathCount = 0;
-            LocalCheckpointIndex++;
+            if (!Enabled) return;
+            if (string.IsNullOrEmpty(key)) return;
+            bool firstVisit = _visitedCheckpoints.Add((scene, key));
+            LastCheckpointId = key;
             LastCheckpointScene = scene ?? string.Empty;
             LastCheckpointX = x;
             LastCheckpointY = y;
-            CoopLog.I($"[Rules] 本地激活新重生点：{key}（本地序号 {LocalCheckpointIndex}，场景 {scene}，位置 ({x:0.0},{y:0.0})），死亡惩罚计数重置");
+            if (firstVisit)
+            {
+                DeathCount = 0;
+                LocalCheckpointIndex++;
+                CoopLog.I($"[Rules] 本地激活新重生点 {scene}/{key}，死亡惩罚计数重置");
+            }
             try { LocalCheckpointActivated?.Invoke(LocalPlayerId()); } catch (Exception ex) { CoopLog.W("[Rules] 通知重生点激活异常：" + ex.Message); }
-            if (WaitingRespawn)
+            if (firstVisit && WaitingRespawn)
             {
                 CoopLog.I("[Rules] 本地新重生点已激活，立即复活（跳过剩余等待/观战）");
                 RestartNow();
@@ -133,9 +182,14 @@ namespace InariOnline.Game.Coop
         /// <summary>模式1 全体阵亡：统一在上一重生点（本地最近保存的重生点）复活。</summary>
         public static void OnTeamWipeRespawn()
         {
-            if (!CoopRuntime.InSession) return;
-            CoopLog.I($"[Rules] 全体阵亡：统一在上一重生点复活（当前{(WaitingRespawn ? (Spectating ? "观战中" : "等待复活") : "存活")}）");
-            if (WaitingRespawn) RestartNow();
+            if (CoopRuntime.InSession && Spectating) RestartNow();
+        }
+
+        public static void OnTeamWipeRespawn(TeamRespawnMsg notice)
+        {
+            if (!Enabled || CoopRuntime.Rules.DeathMode != DeathMode.SpectateUntilNextRespawnPoint) return;
+            _teamRespawnDelivery.Receive(notice.RoundId, notice.Generation, notice.DeathId);
+            Tick(Time.unscaledTime);
         }
 
         /// <summary>远端（队友/房主）激活新重生点：重置惩罚计数并唤醒等待中的本地死亡玩家。</summary>
@@ -144,7 +198,8 @@ namespace InariOnline.Game.Coop
             if (!CoopRuntime.InSession) return;
             CoopLog.I($"[Rules] 远端玩家 P{sourcePid} 激活新重生点：重置死亡惩罚计数" + (WaitingRespawn ? "，并立即复活" : string.Empty));
             DeathCount = 0;
-            if (WaitingRespawn) RestartNow();
+            if (WaitingRespawn || _teamRespawnDelivery.DeathId != 0) _checkpointWake = true;
+            Tick(Time.unscaledTime);
         }
 
         private static byte LocalPlayerId()

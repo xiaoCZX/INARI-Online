@@ -113,6 +113,9 @@ namespace InariOnline.Tests
             AddMsg("RespawnActivated", new RespawnActivatedMsg { PlayerId = 1, Index = 2, X = 5, Y = 6, SceneName = "S" }.Encode(), r => (RespawnActivatedMsg.TryDecode(r, out var m), m));
             AddMsg("CatchUpState", new CatchUpStateMsg { SelfIndex = 1, ActiveIndex = 3, Gap = 2, RemainingUses = 3, ForceRemainingMs = 1000, Flags = 1 }.Encode(), r => (CatchUpStateMsg.TryDecode(r, out var m), m));
             AddMsg("CatchUpTeleport", new CatchUpTeleportMsg { X = 1, Y = 2, Forced = 0, SceneName = "S" }.Encode(), r => (CatchUpTeleportMsg.TryDecode(r, out var m), m));
+            AddMsg("CatchUpArrival", new CatchUpArrivalMsg { RoundId = 1, ReservationId = 3, Landed = true, AvatarSequence = 9 }.Encode(), r => (CatchUpArrivalMsg.TryDecode(r, out var m), m));
+            AddMsg("DeathState", new DeathStateMsg { RoundId = 1, DeathId = 3, State = TeamPlayerObservation.WaitingRespawn }.Encode(), r => (DeathStateMsg.TryDecode(r, out var m), m));
+            AddMsg("TeamRespawn", new TeamRespawnMsg { RoundId = 1, Generation = 1, DeathId = 3 }.Encode(), r => (TeamRespawnMsg.TryDecode(r, out var m), m));
             AddMsg("RulesUpdate", new RulesUpdateMsg { Rules = new SessionRules() }.Encode(), r => (RulesUpdateMsg.TryDecode(r, out var m), m));
             AddMsg("CombatAttack", new CombatAttackMsg { Shape = 1, X = 1, Y = 2, Damage = 3, Facing = 1, AttackType = 2, P1 = 0.1f, P3 = 2f }.Encode(), r => (CombatAttackMsg.TryDecode(r, out var m), m));
             AddMsg("PlayerHurt", new PlayerHurtMsg { Damage = 5, KnockbackPower = 2, KnockbackDuration = 0.2f, DirectionX = -1, SourceX = 9, SourceY = 8, AttackType = 11 }.Encode(), r => (PlayerHurtMsg.TryDecode(r, out var m), m));

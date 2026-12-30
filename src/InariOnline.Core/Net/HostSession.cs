@@ -54,6 +54,7 @@ namespace InariOnline.Core.Net
         private ushort _snapshotSeq;
         private uint _baselineCounter;
         private uint _eventId;
+        private uint _teamRespawnGeneration;
         private string _currentSceneId = string.Empty;
         private byte _loadMode;
         private bool _disposed;
@@ -70,6 +71,7 @@ namespace InariOnline.Core.Net
         public long RateLimitedPackets { get; private set; }
 
         public SessionState State { get; private set; } = SessionState.Lobby;
+        public uint RoundId { get; private set; }
         public uint HostTick => _hostTick;
         public float Clock => _clock;
         public int JoinedPlayerCount
@@ -99,8 +101,11 @@ namespace InariOnline.Core.Net
         public event Action<byte, ChatSendMsg> ChatSendRequested;
         public event Action<byte, CutsceneTriggerMsg> CutsceneTriggerReceived;
         public event Action<byte, bool> PlayerPresenceReceived;
+        public event Action<byte, bool> SavePresenceReceived;
         public event Action<byte, AvatarStateMsg> AvatarStateReceived;
         public event Action<byte, RespawnActivatedMsg> RespawnPointActivatedReceived;
+        public event Action<byte, DeathStateMsg> DeathStateReceived;
+        public event Action<byte, CatchUpArrivalMsg> CatchUpArrivalReceived;
         public event Action<byte> CatchUpRequested;
         public event Action<byte, CombatAttackMsg> CombatAttackReceived;
         public event Action<byte, ShurikenFxMsg> ShurikenFxReceived;
@@ -123,6 +128,9 @@ namespace InariOnline.Core.Net
         }
 
         public bool TryGetPeer(byte playerId, out HostPeerState peer) => _peers.TryGetValue(playerId, out peer);
+
+        private bool IsRoundPeer(byte peerId, uint roundId) => State == SessionState.InGame && RoundId == roundId &&
+            _peers.TryGetValue(peerId, out var peer) && peer.Joined && peer.Connected;
 
         // ------------------------------------------------------------------ 传输事件
 
@@ -284,22 +292,26 @@ namespace InariOnline.Core.Net
                 case MsgId.CutsceneTrigger:
                     if (CutsceneTriggerMsg.TryDecode(r, out var ct))
                     {
-                        if (_peers.TryGetValue(peerId, out var pt) && pt.Joined) CutsceneTriggerReceived?.Invoke(peerId, ct);
+                        if (IsRoundPeer(peerId, ct.RoundId)) CutsceneTriggerReceived?.Invoke(peerId, ct);
                     }
                     else InvalidPackets++;
                     break;
                 case MsgId.PlayerPresence:
                     if (PlayerPresenceMsg.TryDecode(r, out var pp))
                     {
-                        if (_peers.TryGetValue(peerId, out var ppr) && ppr.Joined) PlayerPresenceReceived?.Invoke(peerId, pp.InGame);
+                        if (IsRoundPeer(peerId, pp.RoundId))
+                        {
+                            SavePresenceReceived?.Invoke(peerId, pp.InSave);
+                            PlayerPresenceReceived?.Invoke(peerId, pp.InGame);
+                        }
                     }
                     else InvalidPackets++;
                     break;
                 case MsgId.RespawnPointActivated:
                     if (RespawnActivatedMsg.TryDecode(r, out var rp))
                     {
-                        if (!ProtocolValidation.ValidateAndClampRespawn(ref rp)) { InvalidPackets++; break; }
-                        if (_peers.TryGetValue(peerId, out var prp) && prp.Joined)
+                        if (rp.Index != 0 || !ProtocolValidation.IsCheckpointPosition(rp.X, rp.Y)) { InvalidPackets++; break; }
+                        if (IsRoundPeer(peerId, rp.RoundId))
                         {
                             if (rp.PlayerId != peerId) rp.PlayerId = peerId;
                             RespawnPointActivatedReceived?.Invoke(peerId, rp);
@@ -308,7 +320,16 @@ namespace InariOnline.Core.Net
                     else InvalidPackets++;
                     break;
                 case MsgId.CatchUpRequest:
-                    if (_peers.TryGetValue(peerId, out var pcu) && pcu.Joined) CatchUpRequested?.Invoke(peerId);
+                    if (!r.TryReadUInt(out var cuRound) || !r.IsAtEnd) InvalidPackets++;
+                    else if (IsRoundPeer(peerId, cuRound)) CatchUpRequested?.Invoke(peerId);
+                    break;
+                case MsgId.DeathState:
+                    if (!DeathStateMsg.TryDecode(r, out var death)) InvalidPackets++;
+                    else if (IsRoundPeer(peerId, death.RoundId)) DeathStateReceived?.Invoke(peerId, death);
+                    break;
+                case MsgId.CatchUpArrival:
+                    if (!CatchUpArrivalMsg.TryDecode(r, out var arrival)) InvalidPackets++;
+                    else if (IsRoundPeer(peerId, arrival.RoundId)) CatchUpArrivalReceived?.Invoke(peerId, arrival);
                     break;
                 case MsgId.CombatAttack:
                     if (CombatAttackMsg.TryDecode(r, out var ca))
@@ -422,7 +443,7 @@ namespace InariOnline.Core.Net
             if (State == SessionState.InGame)
             {
                 // 迟到加入（房主已在游戏中）：把当前会话规则/开始消息与基线/剧情同步一并补发给新客人
-                var start = new StartSessionMsg { StartHostTick = _hostTick, Rules = _options.Rules };
+                var start = new StartSessionMsg { StartHostTick = _hostTick, Rules = _options.Rules, RoundId = RoundId };
                 Send(peerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, start.Encode());
                 SendBaseline(peer);
             }
@@ -486,9 +507,11 @@ namespace InariOnline.Core.Net
         public void StartSession()
         {
             if (State == SessionState.InGame || State == SessionState.Closed) return;
+            if (++RoundId == 0) RoundId = 1;
+            _teamRespawnGeneration = 0;
             SetState(SessionState.InGame);
             _game.OnSessionStarted(_options.Rules);
-            var start = new StartSessionMsg { StartHostTick = _hostTick + 1, Rules = _options.Rules };
+            var start = new StartSessionMsg { StartHostTick = _hostTick + 1, Rules = _options.Rules, RoundId = RoundId };
             var startBytes = start.Encode();
             foreach (var p in _peers.Values)
             {
@@ -598,14 +621,16 @@ namespace InariOnline.Core.Net
         /// <summary>房主→所有客人：模式1 全体阵亡，通知所有客人统一在上一重生点复活。</summary>
         public void BroadcastTeamRespawn()
         {
-            if (State == SessionState.Closed) return;
-            var bytes = SimpleExtraMessages.TeamRespawn();
+            if (State != SessionState.InGame) return;
+            var bytes = new TeamRespawnMsg { RoundId = RoundId, Generation = NextTeamRespawnGeneration() }.Encode();
             foreach (var p in _peers.Values)
             {
                 if (!p.Joined) continue;
                 Send(p.PlayerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, bytes);
             }
         }
+
+        public uint NextTeamRespawnGeneration() => ++_teamRespawnGeneration;
 
         /// <summary>房主离开房间但房间移交下一位客人时，向所有已加入客人发送 HostMigrating（可靠有序）；返回发送人数。</summary>
         public int NotifyHostMigrating(ulong nextHostSteamId, string reason)
