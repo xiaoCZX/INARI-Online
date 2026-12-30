@@ -1,0 +1,180 @@
+XiaoCZX Source-Available License, Version 1.0
+Copyright (c) xiaoCZX. All rights reserved.
+
+Official License URL:
+https://github.com/xiaoCZX/INARI-Online/blob/main/LICENSE
+
+This License applies to the software released by xiaoCZX under this License,
+including its source code, object code, documentation, and associated files,
+and any part thereof (the "Software").
+
+By using, copying, modifying, or distributing the Software, you agree to be
+bound by this License.
+
+1. DEFINITIONS
+
+1.1 "Software" means the software released by xiaoCZX under this License,
+including its source code, object code, documentation, associated files, and
+any part thereof.
+
+1.2 "You" means any natural person or legal entity exercising rights under
+this License.
+
+1.3 "Modified Work" means any work created by modifying, adapting,
+translating, adding to, deleting from, refactoring, or otherwise creating a
+derivative of the Software.
+
+1.4 "Distribute" means to provide the Software or a Modified Work to any third
+party in any manner, including by publishing, uploading, transmitting, selling,
+renting, delivering with another product, or making available as a software-as-
+a-service (SaaS), cloud service, or other network service.
+
+1.5 "Commercial Use" means any use that directly or indirectly obtains
+economic benefit or commercial advantage, including without limitation:
+(a) integrating the Software or a Modified Work into a commercial product or
+service;
+(b) using the Software or a Modified Work in the internal business operations
+of an entity;
+(c) providing paid services, paid training, or paid consulting based on the
+Software or a Modified Work;
+(d) making the Software or a Modified Work available as SaaS, a cloud service,
+or another paid network service;
+(e) selling, renting, licensing, or otherwise exploiting the Software or a
+Modified Work for profit.
+Whether a use is Commercial Use depends on whether economic benefit is
+obtained, not on whether the user is a for-profit organization.
+
+1.6 "Non-Commercial Use" means personal study, personal research, teaching,
+academic research, non-profit activities of non-profit organizations, and
+other uses that do not obtain economic benefit.
+
+2. GRANT
+
+Subject to your full compliance with this License, the copyright holder grants
+you a worldwide, royalty-free, non-exclusive, non-transferable license to:
+
+(a) use the Software for Non-Commercial Use;
+(b) copy and modify the Software and create Modified Works for Non-Commercial
+Use;
+(c) distribute the Software and Modified Works for Non-Commercial Use.
+
+This grant does not include any right to use the Software or any Modified Work
+for Commercial Use. Commercial Use requires separate prior written authorization
+under Section 4.
+
+3. PROHIBITION ON COMMERCIAL USE
+
+You may not use the Software or any Modified Work for Commercial Use without
+the prior written authorization of the copyright holder.
+
+4. COMMERCIAL AUTHORIZATION
+
+4.1 To use the Software or any Modified Work for Commercial Use, you must first
+submit a written application to the copyright holder at:
+
+xiaochengzhixue@outlook.com
+
+4.2 An email sent to the above address constitutes a valid written form.
+
+4.3 Commercial authorization may require payment of a commercial license fee.
+The amount, calculation method, payment deadline, and scope of authorization
+will be determined by the copyright holder and notified to you in writing. The
+copyright holder may refuse authorization without giving reasons.
+
+4.4 Commercial authorization becomes effective only after the copyright holder
+has expressly agreed in writing (including by email) and you have paid any
+required fee. The scope of commercial authorization is limited to what is
+stated in the authorization document. In case of conflict between this License
+and the authorization document, the authorization document controls.
+
+5. CONDITIONS FOR DISTRIBUTION AND MODIFICATION
+
+When you exercise the right to distribute the Software or a Modified Work under
+Section 2, including further redistribution, you must satisfy all of the
+following conditions:
+
+5.1 Provide Source Code. You must provide the recipient with the complete
+corresponding source code of the Software or Modified Work, or with a publicly
+accessible, free, and long-term link to that source code. For a Modified Work,
+you must also provide the complete source code of the Modified Work itself.
+
+5.2 Attribution. You must retain and display the attribution "xiaoCZX" and the
+original project name or URL in a prominent place, for example:
+
+    Based on INARI-Online by xiaoCZX
+    https://github.com/xiaoCZX/INARI-Online
+
+You must not remove, obscure, or alter any original copyright notice or
+attribution information.
+
+5.3 Link to This License. You must include a direct link to this License in the
+distribution, such as in source file headers, the README, an about page, or
+accompanying documentation. The direct link is:
+
+    https://github.com/xiaoCZX/INARI-Online/blob/main/LICENSE
+
+If the distribution is offline and a link cannot be provided, you must include
+the full text of this License.
+
+5.4 No Additional Restrictions. You must not impose any additional legal terms
+or technical measures, such as DRM, encryption, or restrictive licensing, that
+limit the recipient's ability to exercise the rights granted by this License.
+
+5.5 Pass On This License. Any copy or Modified Work you distribute must be
+distributed as a whole under this License. The recipient receives no rights
+greater than those granted to you under this License.
+
+5.6 Modified Works. Any Modified Work must be distributed under this License.
+
+6. TRADEMARKS AND ENDORSEMENT
+
+This License does not grant you any right to use the name, logo, trademark, or
+domain name of xiaoCZX. You must not suggest that your product or service is
+endorsed or approved by xiaoCZX unless you have separate written permission.
+
+7. DISCLAIMER OF WARRANTY
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE, NON-INFRINGEMENT, ACCURACY, OR ERROR-FREE OPERATION.
+ALL RISK ARISING FROM USE OF THE SOFTWARE IS BORNE BY YOU.
+
+8. LIMITATION OF LIABILITY
+
+TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, THE COPYRIGHT HOLDER SHALL
+NOT BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, PUNITIVE, OR
+CONSEQUENTIAL DAMAGES, INCLUDING LOSS OF PROFITS, LOSS OF DATA, BUSINESS
+INTERRUPTION, OR LOSS OF GOODWILL, ARISING OUT OF OR IN CONNECTION WITH THE USE
+OR INABILITY TO USE THE SOFTWARE, WHETHER BASED ON CONTRACT, TORT, OR OTHERWISE,
+EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGES.
+
+9. TERMINATION
+
+9.1 If you breach any term of this License, all rights granted to you under
+this License terminate automatically without further notice.
+
+9.2 If you cease all breaching conduct and obtain the copyright holder's written
+consent (which may be given by email to the address in Section 4.1), this
+License may be reinstated. If the copyright holder does not reinstate it, you
+may not continue to use the Software.
+
+9.3 Upon termination, Sections 5 (with respect to already distributed copies),
+6, 7, 8, 9, and 10 survive.
+
+10. MISCELLANEOUS
+
+10.1 Failure or delay by the copyright holder in exercising any right under
+this License does not constitute a waiver of that right.
+
+10.2 If any provision of this License is held invalid or unenforceable, that
+provision shall be limited or removed to the minimum extent necessary, and the
+remaining provisions shall remain in full force and effect.
+
+10.3 This License is governed by the laws of the People's Republic of China,
+excluding its conflict-of-laws rules. Any dispute arising from this License
+shall be submitted to the competent court at the domicile of the copyright
+holder in the People's Republic of China.
+
+10.4 This License is written in English. The English text controls.
+
+(End of License Text)
