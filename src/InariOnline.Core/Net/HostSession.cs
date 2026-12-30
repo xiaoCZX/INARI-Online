@@ -18,6 +18,8 @@ namespace InariOnline.Core.Net
         public uint GameBuildHash;
         public SessionRules Rules = new SessionRules();
         public int SnapshotByteBudget = 900;
+        public Func<uint> CombatClockMs;
+        public Func<float> CombatAttackPower;
         /// <summary>房间密码校验值；非空时 JoinRequest 必须携带匹配的 PasswordProof。</summary>
         public byte[] RequiredPasswordProof = Array.Empty<byte>();
     }
@@ -35,6 +37,27 @@ namespace InariOnline.Core.Net
         public uint LastBaselineId;
         public int KickedOrLeft;
         internal float KickedDisconnectAt = -1f;
+        public uint CombatConnection { get; internal set; }
+        internal uint CombatScene, CombatVisit, LastFx;
+        internal bool CombatPresent;
+        internal AvatarStateMsg CombatPose;
+        internal ShurikenFxMsg KunaiLaunch;
+        internal CombatAttackRate AttackRate = new CombatAttackRate();
+
+        internal void ResetCombat()
+        {
+            CombatVisit = LastFx = 0;
+            CombatPresent = false;
+            InvalidateCombatScene();
+            AttackRate = new CombatAttackRate();
+        }
+
+        internal void InvalidateCombatScene()
+        {
+            CombatScene = 0;
+            CombatPose = null;
+            KunaiLaunch = null;
+        }
     }
 
     /// <summary>
@@ -58,6 +81,7 @@ namespace InariOnline.Core.Net
         private string _currentSceneId = string.Empty;
         private byte _loadMode;
         private bool _disposed;
+        private uint _combatRound, _combatConnection, _combatScene, _combatVisit, _combatSequence;
 
         private sealed class PeerRate
         {
@@ -254,7 +278,7 @@ namespace InariOnline.Core.Net
                 case MsgId.Ping:
                     if (PingMsg.TryDecodePing(r, out var clientTime))
                     {
-                        Send(peerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, PingMsg.EncodePong(clientTime, NowMs()));
+                        Send(peerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, PingMsg.EncodePong(clientTime, CombatNowMs));
                     }
                     break;
                 case MsgId.GatherRequest:
@@ -292,7 +316,12 @@ namespace InariOnline.Core.Net
                 case MsgId.PlayerPresence:
                     if (PlayerPresenceMsg.TryDecode(r, out var pp))
                     {
-                        if (_peers.TryGetValue(peerId, out var ppr) && ppr.Joined) PlayerPresenceReceived?.Invoke(peerId, pp.InGame);
+                        if (_peers.TryGetValue(peerId, out var ppr) && ppr.Joined)
+                        {
+                            ppr.CombatPresent = State == SessionState.InGame && pp.InGame;
+                            if (!ppr.CombatPresent) ppr.InvalidateCombatScene();
+                            PlayerPresenceReceived?.Invoke(peerId, pp.InGame);
+                        }
                     }
                     else InvalidPackets++;
                     break;
@@ -314,19 +343,30 @@ namespace InariOnline.Core.Net
                 case MsgId.CombatAttack:
                     if (CombatAttackMsg.TryDecode(r, out var ca))
                     {
-                        if (!ProtocolValidation.ValidateAndClampCombatAttack(ref ca)) { InvalidPackets++; break; }
-                        if (_peers.TryGetValue(peerId, out var pca) && pca.Joined) CombatAttackReceived?.Invoke(peerId, ca);
+                        if (!ProtocolValidation.ValidateCombatAttack(ca)) { InvalidPackets++; break; }
+                        HandleCombatAttack(peerId, ca);
                     }
                     else InvalidPackets++;
                     break;
                 case MsgId.ShurikenFx:
                     if (ShurikenFxMsg.TryDecode(r, out var sfx))
                     {
-                        if (sfx.Kind > 1 || !ProtocolValidation.AllFinite(sfx.X, sfx.Y, sfx.Angle, sfx.Speed, sfx.Range, sfx.EndX, sfx.EndY)) { InvalidPackets++; break; }
-                        sfx.Owner = peerId;
-                        if (_peers.TryGetValue(peerId, out var psf) && psf.Joined) ShurikenFxReceived?.Invoke(peerId, sfx);
+                        if (!ProtocolValidation.ValidateShurikenFx(sfx)) { InvalidPackets++; break; }
+                        HandleShurikenFx(peerId, sfx);
                     }
                     else InvalidPackets++;
+                    break;
+                case MsgId.CombatScene:
+                    if (!CombatSceneMsg.TryDecode(r, out var visit)) { InvalidPackets++; break; }
+                    if (State == SessionState.InGame && _peers.TryGetValue(peerId, out var combatPeer) && combatPeer.Joined &&
+                        visit.Round == _combatRound && visit.Connection == combatPeer.CombatConnection &&
+                        CombatPolicy.IsNewer(visit.Visit, combatPeer.CombatVisit))
+                    {
+                        combatPeer.CombatScene = visit.SceneHash;
+                        combatPeer.CombatVisit = visit.Visit;
+                        combatPeer.CombatPose = null;
+                        combatPeer.KunaiLaunch = null;
+                    }
                     break;
                 default:
                     UnknownPackets++;
@@ -341,8 +381,111 @@ namespace InariOnline.Core.Net
             if (!ProtocolValidation.ValidateAndClampAvatar(ref msg)) { InvalidPackets++; return; }
             if (!_peers.TryGetValue(peerId, out var peer) || !peer.Joined) return;
             if (msg.PlayerId != peerId) msg.PlayerId = peerId; // 身份以隧道分配为准，防止伪造
+            if (State == SessionState.InGame && msg.CombatRound == _combatRound && msg.CombatConnection == peer.CombatConnection &&
+                msg.CombatVisit != 0 && CombatPolicy.IsFresh(CombatNowMs, msg.CombatTimeMs, CombatPolicy.PoseLifetimeMs))
+            {
+                // An avatar can overtake the reliable visit announcement. It can invalidate the old pose
+                // immediately, but cannot authorize combat in the new visit until the announcement arrives.
+                if (CombatPolicy.IsNewer(msg.CombatVisit, peer.CombatVisit)) peer.InvalidateCombatScene();
+                if (msg.CombatVisit == peer.CombatVisit && msg.SceneHash == peer.CombatScene && peer.CombatPresent &&
+                    (peer.CombatPose == null || Sequence.IsNewer(msg.Seq, peer.CombatPose.Seq)))
+                    peer.CombatPose = msg;
+            }
             AvatarStateReceived?.Invoke(peerId, msg);
         }
+
+        private uint CombatNowMs => _options.CombatClockMs?.Invoke() ?? NowMs();
+
+        public void SetCombatScene(uint sceneHash)
+        {
+            if (State != SessionState.InGame || _combatScene == sceneHash) return;
+            _combatScene = sceneHash;
+            CombatPolicy.Next(ref _combatVisit);
+            foreach (var peer in _peers.Values)
+                if (peer.Joined) SendCombatScene(peer);
+        }
+
+        private void SendCombatScene(HostPeerState peer) => SendControl(peer.PlayerId, new CombatSceneMsg
+        {
+            Round = _combatRound, Connection = peer.CombatConnection, SceneHash = _combatScene, Visit = _combatVisit
+        }.Encode());
+
+        public bool TryGetCombatPose(byte playerId, uint scene, out AvatarStateMsg pose)
+        {
+            pose = null;
+            if (State != SessionState.InGame || !_peers.TryGetValue(playerId, out var peer) || !peer.Connected || !peer.Joined ||
+                !peer.CombatPresent || peer.CombatScene != scene || !CombatPolicy.IsPresent(peer.CombatPose, scene) ||
+                !CombatPolicy.IsFresh(CombatNowMs, peer.CombatPose.CombatTimeMs, CombatPolicy.PoseLifetimeMs)) return false;
+            pose = peer.CombatPose;
+            return true;
+        }
+
+        private void HandleCombatAttack(byte playerId, CombatAttackMsg attack)
+        {
+            uint now = CombatNowMs;
+            if (attack.HostVisit != _combatVisit || !TryGetCombatPose(playerId, _combatScene, out var pose) ||
+                !MatchesCombatPeer(attack.Stamp, _peers[playerId], now, CombatPolicy.AttackLifetimeMs) ||
+                !CombatPolicy.AuthorizeAttack(attack, pose, _combatScene, _options.CombatAttackPower?.Invoke() ?? 10f)) return;
+            var peer = _peers[playerId];
+            bool kunaiTeleport = attack.Shape == CombatAttackMsg.KunaiTeleportShape;
+            if (kunaiTeleport && !CombatPolicy.MatchesKunaiThrow(attack, peer.KunaiLaunch)) return;
+            if (!peer.AttackRate.TryTake(attack, now)) { RateLimitedPackets++; return; }
+            if (kunaiTeleport) peer.KunaiLaunch = null;
+            CombatAttackReceived?.Invoke(playerId, attack);
+        }
+
+        private void HandleShurikenFx(byte playerId, ShurikenFxMsg fx)
+        {
+            if (!TryGetCombatPose(playerId, fx.Stamp.SceneHash, out var pose)) return;
+            var peer = _peers[playerId];
+            if (!MatchesCombatPeer(fx.Stamp, peer, CombatNowMs, CombatPolicy.FxLifetimeMs) ||
+                !CombatPolicy.IsFxNearPose(fx, pose) || !CombatPolicy.IsNewer(fx.Stamp.Sequence, peer.LastFx)) return;
+            peer.LastFx = fx.Stamp.Sequence;
+            fx.Owner = playerId;
+            if (fx.Kind == 0) peer.KunaiLaunch = fx;
+            RelayShurikenFx(fx, fx.Stamp.SceneHash, fx.Stamp.TimeMs, playerId);
+            if (fx.Stamp.SceneHash == _combatScene) ShurikenFxReceived?.Invoke(playerId, fx);
+        }
+
+        private bool MatchesCombatPeer(CombatStamp stamp, HostPeerState peer, uint now, int lifetimeMs) =>
+            stamp.IsFor(_combatRound, peer.CombatConnection, peer.CombatScene, peer.CombatVisit) &&
+            CombatPolicy.IsFresh(now, stamp.TimeMs, lifetimeMs);
+
+        public bool SendPlayerHurt(byte playerId, uint scene, PlayerHurtMsg hurt)
+        {
+            if (hurt == null || scene != _combatScene || !TryGetCombatPose(playerId, scene, out _)) return false;
+            hurt.Target = playerId;
+            if (!ProtocolValidation.ValidateAndClampPlayerHurt(ref hurt)) return false;
+            hurt.Stamp = MakeCombatStamp(_peers[playerId], scene, CombatNowMs);
+            hurt.HostVisit = _combatVisit;
+            SendControl(playerId, hurt.Encode());
+            return true;
+        }
+
+        public void SendShurikenFx(uint scene, ShurikenFxMsg fx)
+        {
+            if (State != SessionState.InGame || scene == 0 || scene != _combatScene || !ProtocolValidation.ValidateShurikenFx(fx)) return;
+            RelayShurikenFx(fx, scene, CombatNowMs, 0);
+        }
+
+        private void RelayShurikenFx(ShurikenFxMsg fx, uint scene, uint time, byte owner)
+        {
+            var original = fx.Stamp;
+            fx.Owner = owner;
+            try
+            {
+                foreach (var peer in _peers.Values)
+                {
+                    if (peer.PlayerId == owner || !TryGetCombatPose(peer.PlayerId, scene, out _)) continue;
+                    fx.Stamp = MakeCombatStamp(peer, scene, time);
+                    SendControl(peer.PlayerId, fx.Encode());
+                }
+            }
+            finally { fx.Stamp = original; }
+        }
+
+        private CombatStamp MakeCombatStamp(HostPeerState peer, uint scene, uint time) =>
+            new CombatStamp(_combatRound, peer.CombatConnection, scene, peer.CombatVisit, CombatPolicy.Next(ref _combatSequence), time);
 
         private void HandleVoice(byte peerId, byte[] payload)
         {
@@ -404,6 +547,8 @@ namespace InariOnline.Core.Net
 
             FillRandom(peer.RejoinToken);
             peer.Joined = true;
+            peer.ResetCombat();
+            peer.CombatConnection = CombatPolicy.Next(ref _combatConnection);
             peer.Ready = false;
             peer.Loaded = false;
             peer.Input.StaleAfterSeconds = _options.InputStaleSeconds;
@@ -423,8 +568,7 @@ namespace InariOnline.Core.Net
             if (State == SessionState.InGame)
             {
                 // 迟到加入（房主已在游戏中）：把当前会话规则/开始消息与基线/剧情同步一并补发给新客人
-                var start = new StartSessionMsg { StartHostTick = _hostTick, Rules = _options.Rules };
-                Send(peerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, start.Encode());
+                SendCombatStart(peer, _hostTick);
                 SendBaseline(peer);
             }
             PlayerJoined?.Invoke(peerId);
@@ -487,16 +631,28 @@ namespace InariOnline.Core.Net
         public void StartSession()
         {
             if (State == SessionState.InGame || State == SessionState.Closed) return;
+            CombatPolicy.Next(ref _combatRound);
+            _combatScene = _combatSequence = 0;
+            _combatVisit = 1;
+            foreach (var peer in _peers.Values) peer.ResetCombat();
             SetState(SessionState.InGame);
             _game.OnSessionStarted(_options.Rules);
-            var start = new StartSessionMsg { StartHostTick = _hostTick + 1, Rules = _options.Rules };
-            var startBytes = start.Encode();
             foreach (var p in _peers.Values)
             {
                 if (!p.Joined) continue;
-                Send(p.PlayerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, startBytes);
+                SendCombatStart(p, _hostTick + 1);
                 SendBaseline(p);
             }
+        }
+
+        private void SendCombatStart(HostPeerState peer, uint tick)
+        {
+            SendControl(peer.PlayerId, new StartSessionMsg
+            {
+                StartHostTick = tick, CombatRound = _combatRound, CombatConnection = peer.CombatConnection,
+                Rules = _options.Rules
+            }.Encode());
+            SendCombatScene(peer);
         }
 
         /// <summary>向指定客人发送一条可靠有序的控制消息（召集/剧情同步等扩展消息用）。</summary>

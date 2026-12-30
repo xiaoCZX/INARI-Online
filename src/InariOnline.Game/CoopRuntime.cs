@@ -82,8 +82,9 @@ namespace InariOnline.Game
     /// <summary>玩家实体 → 房间玩家编号（0=房主，1=客人1…）。克隆出来的客人角色在创建时登记。</summary>
     public sealed class PlayerRegistry
     {
-        private sealed class Box { public PlayerId Id; }
+        private sealed class Box { public MarkOwner Owner; }
         private readonly ConditionalWeakTable<PlayerInGameEntity, Box> _map = new ConditionalWeakTable<PlayerInGameEntity, Box>();
+        private readonly Dictionary<PlayerId, uint> _connections = new Dictionary<PlayerId, uint>();
         private readonly object _gate = new object();
         public PlayerInGameEntity HostEntity { get; private set; }
 
@@ -100,13 +101,35 @@ namespace InariOnline.Game
             lock (_gate)
             {
                 _map.Remove(entity);
-                _map.Add(entity, new Box { Id = id });
+                _connections.TryGetValue(id, out var connection);
+                _map.Add(entity, new Box { Owner = new MarkOwner(id, connection) });
             }
+        }
+
+        public void BindConnection(PlayerId id, uint connection) => _connections[id] = connection;
+
+        public void UnbindConnection(PlayerId id) => _connections.Remove(id);
+
+        public bool IsCurrent(MarkOwner owner) => owner.Player.IsHost ||
+            (_connections.TryGetValue(owner.Player, out uint current) && current == owner.Connection);
+
+        public bool TryResolveOwner(PlayerInGameEntity entity, out MarkOwner owner)
+        {
+            owner = default;
+            if (entity == null) return false;
+            if (entity == HostEntity)
+            {
+                owner = new MarkOwner(PlayerId.Host, 0);
+                return true;
+            }
+            if (!_map.TryGetValue(entity, out var box) || box.Owner.Player.IsHost || !IsCurrent(box.Owner)) return false;
+            owner = box.Owner;
+            return true;
         }
 
         public bool TryResolve(PlayerInGameEntity entity, out PlayerId id)
         {
-            if (entity != null && _map.TryGetValue(entity, out var box)) { id = box.Id; return true; }
+            if (entity != null && _map.TryGetValue(entity, out var box)) { id = box.Owner.Player; return true; }
             id = default;
             return false;
         }
@@ -114,6 +137,7 @@ namespace InariOnline.Game
         public void Clear()
         {
             lock (_gate) _map.Clear();
+            _connections.Clear();
             HostEntity = null;
         }
     }

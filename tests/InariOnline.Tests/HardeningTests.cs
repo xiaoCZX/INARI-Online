@@ -80,14 +80,17 @@ namespace InariOnline.Tests
 
             CombatAttackMsg got = null;
             h.Host.CombatAttackReceived += (pid, msg) => got = msg;
-            c.Session.SendControl(new CombatAttackMsg { X = float.NaN, Y = 0f, Damage = 5f, P1 = 1f }.Encode());
+            h.Host.SetCombatScene(42);
+            CombatSyncTests.ReportPose(h, c, 42, x: 0f, y: 0f);
+            c.Session.SendControl(new CombatAttackMsg { X = float.NaN, Y = 0f, Damage = 5f, AttackType = 2 }.Encode());
             h.Network.DeliverAll();
             Assert.Null(got);
-            c.Session.SendControl(new CombatAttackMsg { Shape = 1, X = 1e9f, Y = 0f, Damage = 99999999f, P1 = 0f, P2 = 0f, P3 = 2f, P4 = 2f }.Encode());
+            Assert.False(c.Session.SendCombatAttack(42, new CombatAttackMsg { X = 1e9f, Damage = 99999999f, AttackType = 2 }));
+            Assert.True(c.Session.SendCombatAttack(42, new CombatAttackMsg { Shape = 1, Damage = 99999999f, AttackType = 2, P3 = 2f, P4 = 2f }));
             h.Network.DeliverAll();
             Assert.NotNull(got);
-            Assert.Equal(100000f, got.X);
-            Assert.Equal(1000000f, got.Damage);
+            Assert.Equal(0f, got.X);
+            Assert.Equal(30f, got.Damage);
         }
 
         [Fact]

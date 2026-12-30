@@ -1,110 +1,142 @@
 using System;
+using System.Collections.Generic;
 using InariOnline.Core.Protocol;
+using InariOnline.Core.Rules;
 using UnityEngine;
 
 namespace InariOnline.Game.Coop
 {
-    /// <summary>其他玩家投掷苦无与苦无闪现（ShurikenTeleport）特效同步：本地触发→上报/广播；远端收到后以纯视觉方式复现，不结算伤害。</summary>
     public static class ShurikenFxRuntime
     {
-        public static Action<ShurikenFxMsg> OnLocalFx;
+        public static Action<uint, ShurikenFxMsg> OnLocalFx;
         public static int LocalThrowsSent { get; private set; }
         public static int LocalDashesSent { get; private set; }
         public static int RemoteApplied { get; private set; }
 
-        public static void OnLocalThrow(float x, float y, float angle, float speed, float range)
+        internal static void OnLocalThrow(ShurikenObject shuriken, PlayerStateMachine machine, uint scene)
         {
-            try
+            Vector3 position = shuriken.transform.position;
+            float angle = shuriken.transform.eulerAngles.z;
+            var msg = new ShurikenFxMsg
             {
-                if (!CoopRuntime.InSession) return;
+                Kind = 0, X = position.x, Y = position.y, Angle = angle,
+                Speed = Mathf.Clamp(machine.CombatProfile.ShurikenSpeed, 1f, CombatPolicy.FxMaxSpeed),
+                Range = Mathf.Clamp(shuriken.Range + shuriken.AdditiveDistance, 1f, CombatPolicy.FxMaxRange)
+            };
+            if (OnLocalFx != null && scene == CombatSyncRuntime.GetLocalScene() && ProtocolValidation.ValidateShurikenFx(msg))
+            {
+                OnLocalFx(scene, msg);
                 LocalThrowsSent++;
-                OnLocalFx?.Invoke(new ShurikenFxMsg { Kind = 0, X = x, Y = y, Angle = angle, Speed = speed > 0.1f ? speed : 20f, Range = range > 0.1f ? range : 20f });
             }
-            catch (Exception) { }
+            CombatSyncRuntime.SendGuestThrow(machine, position, angle);
         }
 
-        public static void OnLocalDash(Vector2 start, Vector2 end)
+        internal static void OnLocalDash(Vector2 start, Vector2 end, uint scene)
         {
-            try
-            {
-                if (!CoopRuntime.InSession) return;
-                LocalDashesSent++;
-                OnLocalFx?.Invoke(new ShurikenFxMsg { Kind = 1, X = start.x, Y = start.y, EndX = end.x, EndY = end.y });
-            }
-            catch (Exception) { }
+            var msg = new ShurikenFxMsg { Kind = 1, X = start.x, Y = start.y, EndX = end.x, EndY = end.y };
+            if (OnLocalFx == null || scene != CombatSyncRuntime.GetLocalScene() || !ProtocolValidation.ValidateShurikenFx(msg)) return;
+            OnLocalFx(scene, msg);
+            LocalDashesSent++;
         }
 
         public static void ApplyRemoteFx(ShurikenFxMsg msg)
         {
-            if (msg == null) return;
+            if (!ProtocolValidation.ValidateShurikenFx(msg) || msg.Stamp.SceneHash == 0 || msg.Stamp.SceneHash != CombatSyncRuntime.GetLocalScene()) return;
             try
             {
                 var gm = Singleton<GameManager>.Instance;
-                if (gm == null) return;
-                RemoteApplied++;
                 if (msg.Kind == 1)
                 {
-                    Vector3 a = new Vector3(msg.X, msg.Y, 0f);
-                    Vector3 b = new Vector3(msg.EndX, msg.EndY, 0f);
-                    try { gm.ObjectPoolingManager.PlayerRunTimeEffectManager.CreateRange(a, b, unscaledTime: true); } catch (Exception) { }
-                    try { gm.BackgroundDecalManager.SpreadShurikenTrail(new Vector2(msg.X, msg.Y), new Vector2(msg.EndX, msg.EndY)); } catch (Exception) { }
-                    return;
+                    var start = new Vector2(msg.X, msg.Y);
+                    var end = new Vector2(msg.EndX, msg.EndY);
+                    gm.ObjectPoolingManager.PlayerRunTimeEffectManager.CreateRange(start, end, unscaledTime: true);
+                    gm.BackgroundDecalManager.SpreadShurikenTrail(start, end);
                 }
-                SpawnRemoteShuriken(gm, msg);
+                else if (!Spawn(gm, msg)) return;
+                RemoteApplied++;
             }
-            catch (Exception ex) { CoopLog.W("[ShurikenFx] 应用远端苦无特效异常：" + ex.Message); }
+            catch (Exception ex) { CoopLog.W("[ShurikenFx] 应用远端特效失败：" + ex.Message); }
         }
 
-        private static void SpawnRemoteShuriken(GameManager gm, ShurikenFxMsg msg)
+        private struct Flight
         {
-            var psm = gm.PlayerStateMachine;
-            if (psm == null || psm.Entity == null) return;
-            ShurikenObject s = null;
-            try { s = gm.ObjectPoolingManager.ProjectilePoolingManager.Pop("Shuriken") as ShurikenObject; } catch (Exception) { }
-            if (s == null) return;
+            public SpriteRenderer Renderer;
+            public Vector2 Direction;
+            public float Speed, Remaining;
+            public uint Scene;
+        }
+
+        private const int PoolCapacity = 32;
+        private static readonly List<Flight> Active = new List<Flight>(PoolCapacity);
+        private static readonly Stack<SpriteRenderer> Available = new Stack<SpriteRenderer>(PoolCapacity);
+
+        private static bool Spawn(GameManager gm, ShurikenFxMsg msg)
+        {
+            if (Active.Count >= PoolCapacity || gm == null ||
+                !gm.ObjectPoolingManager.ProjectilePoolingManager.TryGetPrefab("Shuriken", out var prefab) || prefab == null) return false;
+            var template = prefab.GetComponentInChildren<SpriteRenderer>(true);
+            if (template == null || template.sprite == null) return false;
+
+            SpriteRenderer renderer = null;
+            while (renderer == null && Available.Count > 0) renderer = Available.Pop();
+            if (renderer == null) renderer = new GameObject("InariOnline Remote Kunai").AddComponent<SpriteRenderer>();
             try
             {
-                foreach (var col in s.GetComponentsInChildren<Collider2D>(true)) col.enabled = false; // 纯视觉：不触发任何碰撞/伤害
-                var t = s.transform;
-                t.position = new Vector3(msg.X, msg.Y, t.position.z);
-                t.eulerAngles = new Vector3(0f, 0f, msg.Angle);
-                try { if (s.rigid != null) s.rigid.linearVelocity = Vector2.zero; } catch (Exception) { }
-                s.Shoot(0, msg.Speed, psm.Entity);
-                s.AdditiveDistance = 100000f; // 防止因“本地玩家位置”与发射者位置不同被提前回收
-                float life = Mathf.Clamp(msg.Range / Mathf.Max(1f, msg.Speed), 0.2f, 5f) + 0.1f;
-                var vis = s.GetComponent<RemoteShurikenVisual>();
-                if (vis == null) vis = s.gameObject.AddComponent<RemoteShurikenVisual>();
-                vis.Track(s, life);
+                renderer.sprite = template.sprite;
+                renderer.color = template.color;
+                renderer.sharedMaterial = template.sharedMaterial;
+                renderer.sortingLayerID = template.sortingLayerID;
+                renderer.sortingOrder = template.sortingOrder;
+                renderer.flipX = template.flipX;
+                renderer.flipY = template.flipY;
+                renderer.transform.localScale = template.transform.lossyScale;
+                renderer.transform.SetPositionAndRotation(new Vector3(msg.X, msg.Y, prefab.transform.position.z), Quaternion.Euler(0f, 0f, msg.Angle));
+                renderer.gameObject.SetActive(true);
+                float radians = msg.Angle * Mathf.Deg2Rad;
+                Active.Add(new Flight
+                {
+                    Renderer = renderer, Direction = new Vector2(Mathf.Cos(radians), Mathf.Sin(radians)),
+                    Speed = msg.Speed, Remaining = Mathf.Min(msg.Range, msg.Speed * 3f), Scene = msg.Stamp.SceneHash
+                });
+                return true;
             }
-            catch (Exception ex)
+            catch
             {
-                CoopLog.W("[ShurikenFx] 生成远端苦无视觉物异常：" + ex.Message);
-                try { s.gameObject.SetActive(false); } catch (Exception) { }
+                if (renderer != null) UnityEngine.Object.Destroy(renderer.gameObject);
+                throw;
             }
         }
-    }
 
-    /// <summary>远端苦无视觉物生命周期管理（到期安静回收，不触发本地玩家技能缓冲/连击逻辑）。</summary>
-    public sealed class RemoteShurikenVisual : MonoBehaviour
-    {
-        private ShurikenObject _shuriken;
-        private float _dieAt;
-
-        public void Track(ShurikenObject shuriken, float life)
+        public static void Tick(uint scene)
         {
-            _shuriken = shuriken;
-            _dieAt = Time.time + Mathf.Max(0.15f, life);
+            for (int i = Active.Count - 1; i >= 0; i--)
+            {
+                var flight = Active[i];
+                if (flight.Renderer != null && flight.Scene == scene && flight.Remaining > 0f)
+                {
+                    float step = Mathf.Min(flight.Speed * Time.unscaledDeltaTime, flight.Remaining);
+                    flight.Renderer.transform.position += (Vector3)(flight.Direction * step);
+                    flight.Remaining -= step;
+                    Active[i] = flight;
+                    continue;
+                }
+                if (flight.Renderer != null)
+                {
+                    flight.Renderer.gameObject.SetActive(false);
+                    Available.Push(flight.Renderer);
+                }
+                Active.RemoveAt(i);
+            }
         }
 
-        private void Update()
+        public static void Clear()
         {
-            if (_shuriken == null) { Destroy(this); return; }
-            if (Time.time < _dieAt) return;
-            var s = _shuriken;
-            _shuriken = null;
-            try { s.TryDestroyShuriken(ShurikenObject.ShurikenDisappearType.Quiet); }
-            catch (Exception) { try { if (s != null) s.gameObject.SetActive(false); } catch (Exception) { } }
-            Destroy(this);
+            foreach (var flight in Active)
+                if (flight.Renderer != null) UnityEngine.Object.Destroy(flight.Renderer.gameObject);
+            foreach (var renderer in Available)
+                if (renderer != null) UnityEngine.Object.Destroy(renderer.gameObject);
+            Active.Clear();
+            Available.Clear();
         }
     }
 }

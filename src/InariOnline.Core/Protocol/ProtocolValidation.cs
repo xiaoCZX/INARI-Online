@@ -1,4 +1,5 @@
 using System;
+using InariOnline.Core.Rules;
 
 namespace InariOnline.Core.Protocol
 {
@@ -34,20 +35,52 @@ namespace InariOnline.Core.Protocol
 
         public static bool ValidateAndClampCombatAttack(ref CombatAttackMsg msg)
         {
-            if (msg == null) return false;
-            if (!AllFinite(msg.X, msg.Y, msg.Damage, msg.P1, msg.P2, msg.P3, msg.P4, msg.P5, msg.P6, msg.P7, msg.P8)) return false;
-            msg.X = Clamp(msg.X, -MaxCoord, MaxCoord);
-            msg.Y = Clamp(msg.Y, -MaxCoord, MaxCoord);
+            if (!ValidateCombatAttack(msg)) return false;
+            if (msg.Shape == 1 || msg.Shape == 4) msg.P5 %= 360f;
             msg.Damage = Clamp(msg.Damage, 0f, MaxDamage);
-            msg.P1 = Clamp(msg.P1, -MaxCoord, MaxCoord);
-            msg.P2 = Clamp(msg.P2, -MaxCoord, MaxCoord);
-            msg.P3 = Clamp(msg.P3, -MaxCoord, MaxCoord);
-            msg.P4 = Clamp(msg.P4, -MaxCoord, MaxCoord);
-            msg.P5 = Clamp(msg.P5, -MaxCoord, MaxCoord);
-            msg.P6 = Clamp(msg.P6, -MaxCoord, MaxCoord);
-            msg.P7 = Clamp(msg.P7, -MaxCoord, MaxCoord);
-            msg.P8 = Clamp(msg.P8, -MaxCoord, MaxCoord);
             return true;
+        }
+
+        public static bool ValidateCombatAttack(CombatAttackMsg msg)
+        {
+            if (msg == null || msg.Shape > CombatAttackMsg.KunaiTeleportShape || msg.Facing > 1 || !CombatPolicy.IsGuestAttackType(msg.AttackType) ||
+                !AllFinite(msg.X, msg.Y, msg.Damage, msg.P1, msg.P2, msg.P3, msg.P4, msg.P5, msg.P6, msg.P7, msg.P8) ||
+                !InWorld(msg.X, msg.Y) || msg.Damage <= 0f) return false;
+            switch (msg.Shape)
+            {
+                case 1:
+                    if (msg.P3 <= 0f || msg.P4 <= 0f) return false;
+                    break;
+                case 2:
+                    if (msg.P3 <= 0f) return false;
+                    break;
+                case 3:
+                    if (!ValidDirection(msg.P3, msg.P4) || msg.P5 <= 0f) return false;
+                    break;
+                case 4:
+                    if (msg.P3 <= 0f || msg.P4 <= 0f || !ValidDirection(msg.P6, msg.P7) || msg.P8 <= 0f) return false;
+                    break;
+                case CombatAttackMsg.KunaiTeleportShape:
+                    if ((GuestAttackType)msg.AttackType != GuestAttackType.ShurikenDash || !InWorld(msg.P1, msg.P2) || !InWorld(msg.P3, msg.P4) ||
+                        !CombatPolicy.Within(msg.P1, msg.P2, msg.X, msg.Y, CombatPolicy.FxMaxRange) ||
+                        !CombatPolicy.Within(msg.P3, msg.P4, msg.P1, msg.P2, 4f)) return false;
+                    break;
+            }
+            return true;
+        }
+
+        private static bool ValidDirection(float x, float y) => Math.Abs(x) <= 2f && Math.Abs(y) <= 2f && x * x + y * y > 0.0001f;
+
+        private static bool InWorld(float x, float y) => Math.Abs(x) <= MaxCoord && Math.Abs(y) <= MaxCoord;
+
+        public static bool ValidateShurikenFx(ShurikenFxMsg msg)
+        {
+            if (msg == null || msg.Kind > 1 || !AllFinite(msg.X, msg.Y, msg.Angle, msg.Speed, msg.Range, msg.EndX, msg.EndY) ||
+                !InWorld(msg.X, msg.Y)) return false;
+            if (msg.Kind == 0)
+                return Math.Abs(msg.Angle) <= 360f && msg.Speed >= 1f && msg.Speed <= CombatPolicy.FxMaxSpeed &&
+                    msg.Range > 0f && msg.Range <= CombatPolicy.FxMaxRange;
+            return InWorld(msg.EndX, msg.EndY) && CombatPolicy.Within(msg.X, msg.Y, msg.EndX, msg.EndY, CombatPolicy.FxMaxRange);
         }
 
         public static bool ValidateAndClampRespawn(ref RespawnActivatedMsg msg)
@@ -62,14 +95,13 @@ namespace InariOnline.Core.Protocol
 
         public static bool ValidateAndClampPlayerHurt(ref PlayerHurtMsg msg)
         {
-            if (msg == null) return false;
-            if (!AllFinite(msg.Damage, msg.KnockbackPower, msg.KnockbackDuration, msg.DirectionX, msg.SourceX, msg.SourceY)) return false;
+            if (msg == null || msg.Target == 0 || msg.Target > 3 || msg.AttackType > 17 || msg.Damage <= 0f ||
+                !AllFinite(msg.Damage, msg.KnockbackPower, msg.KnockbackDuration, msg.DirectionX, msg.SourceX, msg.SourceY) ||
+                !InWorld(msg.SourceX, msg.SourceY)) return false;
             msg.Damage = Clamp(msg.Damage, 0f, MaxDamage);
             msg.KnockbackPower = Clamp(msg.KnockbackPower, 0f, 1000f);
             msg.KnockbackDuration = Clamp(msg.KnockbackDuration, 0f, 10f);
             msg.DirectionX = Clamp(msg.DirectionX, -1f, 1f);
-            msg.SourceX = Clamp(msg.SourceX, -MaxCoord, MaxCoord);
-            msg.SourceY = Clamp(msg.SourceY, -MaxCoord, MaxCoord);
             return true;
         }
     }
