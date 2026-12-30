@@ -18,7 +18,7 @@ Doorstop 二进制取自 BepInEx 5.4.23.5 x64。打包使用项目提供的默�
 ## 其他依赖和数据
 
 - INARI Online 是社区模组。Steamworks.NET 托管封装 `com.rlabrecque.steamworks.net.dll` 采用 MIT。Valve 的原生 `steam_api64.dll` 按 Valve 的条款提供。
-- 中文像素风界面使用随包的 Zpix 位图图集。授权说明随图集放在 `BepInEx/plugins/InariOnline/zpix-LICENSE-NOTICE.md`。发布预烘焙图集前须另行取得作者对转换和分发的许可。[Zpix v3.3.0 授权与版权声明](https://github.com/SolidZORO/zpix-pixel-font/blob/v3.3.0/README.md#license-and-pricing)
+- 简体中文、日本語和 English 优先使用随包的 Zpix 位图图集。授权说明随图集放在 `BepInEx/plugins/InariOnline/zpix-LICENSE-NOTICE.md`。发布预烘焙图集前须另行取得作者对转换和分发的许可。[Zpix v3.3.0 授权与版权声明](https://github.com/SolidZORO/zpix-pixel-font/blob/v3.3.0/README.md#license-and-pricing)
 - SteamID 和语音偏好在联机中的用途、本地存放路径及日志说明见 [隐私说明](PRIVACY.md)。
 
 ## MIT License

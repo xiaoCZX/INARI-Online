@@ -1,7 +1,7 @@
 # Zpix（最像素）字体
 
 - 字体由 SolidZORO 创作，仓库中的 `zpix.ttf` 为 v3.3.0。[Zpix v3.3.0](https://github.com/SolidZORO/zpix-pixel-font/tree/v3.3.0)
-- `tools/bake_zpix_atlas.py` 从 TTF 预烘焙了 7544 个 12px 字形。中文像素风界面通过 `ZpixBitmapFont` 从插件目录加载 `zpix-atlas.png` 和 `zpix-atlas.tsv`。
+- `tools/bake_zpix_atlas.py` 从 TTF 预烘焙了 7544 个 12px 字形。简体中文、日本語和 English 优先使用插件目录的 `zpix-atlas.png` 和 `zpix-atlas.tsv`，缺少字形时使用系统字体。한국어直接使用系统字体。
 - 测试包随附两份图集文件，并将本说明放在同一目录，文件名为 `zpix-LICENSE-NOTICE.md`。TTF 保留在仓库供烘焙使用。
 
 ## 授权（重要）
