@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using InariOnline.Core.GameBuild;
 using InariOnline.Core.Input;
 using InariOnline.Core.Net;
 using InariOnline.Core.Protocol;
@@ -1823,16 +1822,12 @@ namespace InariOnline.Mod
             var gate = plugin.Gate;
             if (gate != null)
             {
-                string gateStatus = gate.Status switch
-                {
-                    VersionGateStatus.Supported => Localization.T("gate.supported"),
-                    VersionGateStatus.DevOverride => Localization.T("gate.dev_override"),
-                    VersionGateStatus.ProbeFailed => Localization.T("gate.probe_failed"),
-                    _ => Localization.T("gate.unsupported")
-                };
+                string gateStatus = gate.MessageText == null ? gate.Message : Localization.Format(gate.MessageText);
                 string versionGate = Localization.T("diag.version_gate", gateStatus);
                 Label(0f, ref y, W, gate.OnlineAllowed ? Success(versionGate) : Danger(versionGate), PanelScale, null, 2f);
             }
+            if (!string.IsNullOrEmpty(plugin.ProbeError))
+                Label(0f, ref y, W, Muted(plugin.ProbeError), PanelScale, null, 4f);
             if (plugin.Fingerprint != null)
             {
                 var fp = plugin.Fingerprint;
@@ -1860,6 +1855,8 @@ namespace InariOnline.Mod
             Box(0f, ref y, W, Localization.T("diag.connection", steam, relay, tunnel, Hex(PixelTheme.ColTeal)),
                 Localization.T("diag.status", OnlineRuntime.Status ?? string.Empty),
                 string.IsNullOrEmpty(OnlineRuntime.TunnelInfo) ? Dim(" ") : OnlineRuntime.TunnelInfo);
+            if (OnlineRuntime.GuestSaveEntryDetails is { } entryDetails)
+                Label(0f, ref y, W, Localization.Format(entryDetails), PanelScale, null, 4f);
 
             var roomRules = OnlineRuntime.DisplayRoomRules;
             string penalty = roomRules.DeathPenaltyEnabled

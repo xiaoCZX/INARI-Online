@@ -97,12 +97,20 @@ namespace InariOnline.Tests
 
             try
             {
+                Assert.Equal(3, (int)PumpProtocol.Version);
                 // 1) 泵握手 → LNL 连接 → ClientSession 自动发 JoinRequest → HostSession 回 JoinAccepted
                 Assert.True(WaitFor(() => clientSession.State == SessionState.Lobby, 8000, "lobby"),
                     $"did not reach lobby: pump={clientPump.State} reject={clientPump.RejectReason} session={clientSession.State} handler={clientGame.Ended.FirstOrDefault().Message}");
                 Assert.Equal((byte)1, clientSession.LocalPlayerId);
                 Assert.Equal(1, hostSession.JoinedPlayerCount);
                 Assert.Equal(new byte[] { 1 }, hostGame.Joined.ToArray());
+
+                SystemChatMsg notice = null;
+                clientSession.SystemChatReceived += message => notice = message;
+                hostSession.BroadcastSystemChat(new SystemChatMsg { Key = "chat.system.player_joined", Args = new[] { "ニア" } });
+                Assert.True(WaitFor(() => notice != null, 3000, "system chat"));
+                Assert.Equal("chat.system.player_joined", notice.Key);
+                Assert.Equal("ニア", Assert.Single(notice.Args));
 
                 // 2) Ready → BeginLoad → 自动 LoadComplete → StartSession + 基线
                 clientSession.SetReady(true);

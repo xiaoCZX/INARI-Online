@@ -53,7 +53,7 @@ namespace InariOnline.Mod
         {
             if (error is LobbyOperationException lobbyError) return new UiMessage(lobbyError.MessageText);
             if (error is TimeoutException) return Localized("error.timeout");
-            return UiMessage.Raw(error.Message);
+            return Localized("error.unknown");
         }
 
         private sealed class LobbyValidator : IPumpHandshakeValidator
@@ -111,9 +111,10 @@ namespace InariOnline.Mod
                 _status = Localized("lobby.approval_stale");
                 return;
             }
-            string name = SteamGateway.GetPersonaName(request.SteamId);
-            _status = accept ? Localized("lobby.approval_granted", name) : Localized("lobby.approval_denied", name);
-            HostBroadcastSystemChat(_status);
+            string name = SteamGateway.GetPersonaName(request.SteamId) ?? request.SteamId.ToString(CultureInfo.InvariantCulture);
+            string key = accept ? "lobby.approval_granted" : "lobby.approval_denied";
+            _status = Localized(key, name);
+            HostBroadcastSystemChat(key, name);
         }
 
         public static bool Attached { get; private set; }
@@ -123,20 +124,9 @@ namespace InariOnline.Mod
         private static UiMessage _status = Localized("ui.lobby.connecting_steam");
         private static UiMessage _tunnelInfo;
         public static string RelayStatus => _relayStatus.Render();
-        public static string Status => OnlineEntryBlockText() ?? _status.Render();
+        public static string Status => InariOnlinePlugin.State.OnlineEntryBlockReason ?? _status.Render();
         public static string TunnelInfo => _tunnelInfo?.Render() ?? string.Empty;
         internal static bool IsSteamReadyStatus => InariOnlinePlugin.State.OnlineEntryAvailable && _status.Key == "status.steam_ready";
-
-        private static string OnlineEntryBlockText()
-        {
-            var state = InariOnlinePlugin.State;
-            if (state.OnlineEntryAvailable) return null;
-            if (InariOnlinePlugin.Cfg?.Enabled.Value == false) return Localization.T("gate.disabled_in_config");
-            if (state.Gate == null) return Localization.T("gate.checking");
-            if (state.Gate.Status == VersionGateStatus.ProbeFailed) return Localization.T("gate.probe_failed");
-            if (!state.Gate.OnlineAllowed) return Localization.T("gate.unsupported_build", state.Gate.Fingerprint?.ShortTag ?? string.Empty);
-            return Localization.T("gate.required_patches_failed");
-        }
 
         public static bool TunnelReady { get; private set; }
         public static bool HostListening => _snsListener != null && _snsListener.IsListening;
@@ -430,7 +420,7 @@ namespace InariOnline.Mod
             }
             catch (Exception ex)
             {
-                _lastInviteMessage = Localized("ui.friends.invite.failed_error", ex.Message);
+                _lastInviteMessage = Localized("ui.friends.invite.failed_error", Localized("error.see_log"));
                 InariOnlinePlugin.Log.LogWarning("[Lobby] InviteUserToGame 异常：" + ex.Message);
                 return false;
             }
@@ -512,6 +502,7 @@ namespace InariOnline.Mod
         public static bool CanEnterGameFromPanel => Role == LobbyRole.Guest && _clientSession?.State == SessionState.InGame && _clientGame?.CanEnterFromTitle == true;
         public static string GuestSaveEntryNotice => _clientGame?.HasPersonalSaveInUse == true
             ? Localization.T("session.exit_save_first") : null;
+        internal static LocalizedText GuestSaveEntryDetails => _clientGame?.LastAutoEnterInfo;
         public static bool CanHostReenterGame => Role == LobbyRole.Host && _hostSession != null && _hostSession.State == SessionState.Lobby && !IsLocalInGameMode();
 
         /// <summary>客人在标题页点击“进入游戏”：自动重新进入房主正在进行的游戏。</summary>
@@ -568,12 +559,23 @@ namespace InariOnline.Mod
             return _chat.GetVisible(Time.unscaledTime);
         }
 
-        public static void AddLocalSystemChat(string text)
-        {
-            if (!string.IsNullOrEmpty(text)) _chat.AddSystem(text, Time.unscaledTime);
-        }
-
         private static void AddLocalSystemChat(UiMessage message) => _chat.AddLocalizedSystem(message.Render, Time.unscaledTime);
+
+        private static void AddSystemChat(SystemChatMsg message) =>
+            _chat.AddLocalizedSystem(() => message.Render(RenderSystemChat), Time.unscaledTime);
+
+        private static string RenderSystemChat(string key, string[] args)
+        {
+            if (args.Length == 0) return Localization.T(key);
+            var displayArgs = new object[args.Length];
+            for (int i = 0; i < args.Length; i++)
+            {
+                // Keep nickname markup literal and prevent an argument from starting a new chat line.
+                displayArgs[i] = args[i].Replace("<", "<\u200B").Replace("\r\n", " ")
+                    .Replace('\r', ' ').Replace('\n', ' ').Replace('\u2028', ' ').Replace('\u2029', ' ');
+            }
+            return Localization.T(key, displayArgs);
+        }
 
         private static void AddPlayerChatToLog(byte sender, string text)
         {
@@ -595,15 +597,12 @@ namespace InariOnline.Mod
             foreach (var id in _joinedScratch) _hostSession.SendControl(id, bytes);
         }
 
-        private static void HostBroadcastSystemChat(UiMessage message)
+        private static void HostBroadcastSystemChat(string key, params string[] args)
         {
-            AddLocalSystemChat(message);
-            if (_hostSession == null) return;
-            // Guests still receive the rendered text in ChatBroadcast.
-            string text = TruncateUtf8(message.Render(), ChatLimits.MaxTextBytes);
-            var bytes = new ChatBroadcastMsg { Sender = ChatLimits.SystemSender, Text = text }.Encode();
-            _hostSession.GetJoinedPlayerIds(_joinedScratch);
-            foreach (var id in _joinedScratch) _hostSession.SendControl(id, bytes);
+            var message = new SystemChatMsg { Key = key, Args = Array.ConvertAll(args, arg => TruncateUtf8(arg, SystemChatMsg.MaxArgBytes)) };
+            AddSystemChat(message);
+            try { _hostSession?.BroadcastSystemChat(message); }
+            catch (Exception ex) { InariOnlinePlugin.Log.LogWarning($"[Chat] {key}: {ex.Message}"); }
         }
 
         private static string TruncateUtf8(string text, int maxBytes)
@@ -685,6 +684,9 @@ namespace InariOnline.Mod
         public static string GetPlayerDisplayName(byte playerId) => GetSteamPlayerName(playerId) ?? Localization.T("lobby.teammate", playerId);
 
         private static object PlayerNameArgument(byte playerId) => (object)GetSteamPlayerName(playerId) ?? Localized("lobby.teammate", playerId);
+
+        private static string SystemChatPlayerName(byte playerId, ulong steamId) =>
+            SteamGateway.GetPersonaName(steamId) ?? $"P{playerId}";
 
         private static string GetSteamPlayerName(byte playerId)
         {
@@ -795,7 +797,7 @@ namespace InariOnline.Mod
             if (Lobby.SetVisibility(target))
             {
                 _roomIsPublic = target;
-                HostBroadcastSystemChat(target ? Localized("chat.system.visibility_public") : Localized("chat.system.visibility_private"));
+                HostBroadcastSystemChat(target ? "chat.system.visibility_public" : "chat.system.visibility_private");
                 _status = target ? Localized("lobby.visibility_changed_public") : Localized("lobby.visibility_changed_private");
             }
             else _status = Localized("lobby.visibility_change_failed");
@@ -815,7 +817,7 @@ namespace InariOnline.Mod
             if (!Lobby.UpdatePassword(proof)) { _status = Localized("lobby.password_update_failed"); return; }
             _roomPassword = requested;
             _admission?.SetPassword(proof);
-            HostBroadcastSystemChat(_roomPassword.Length > 0 ? Localized("chat.system.password_set") : Localized("chat.system.password_cleared"));
+            HostBroadcastSystemChat(_roomPassword.Length > 0 ? "chat.system.password_set" : "chat.system.password_cleared");
             _status = _roomPassword.Length > 0 ? Localized("lobby.password_set_new_players") : Localized("lobby.password_cleared");
         }
 
@@ -833,8 +835,9 @@ namespace InariOnline.Mod
             _admission.Kick(steamId);
             _hostGame?.ForgetReconnectPosition(steamId);
             bool closed = _hostPump.Revoke(steamId);
-            _status = closed ? Localized("lobby.kick_member", name) : Localized("lobby.restrict_member", name);
-            HostBroadcastSystemChat(_status);
+            string key = closed ? "lobby.kick_member" : "lobby.restrict_member";
+            _status = Localized(key, name);
+            HostBroadcastSystemChat(key, name);
         }
 
         private static string LocalSceneName()
@@ -1442,18 +1445,15 @@ namespace InariOnline.Mod
             {
                 _hostBeginLoadPending = false;
                 if (_hostSession.State == SessionState.InGame || _hostSession.State == SessionState.Loading)
-                {
-                    _hostSession.SuspendSessionToLobby(Localization.T("session.host_round_ended"));
-                    AddLocalSystemChat(Localized("chat.local.host_round_ended"));
-                }
+                    _hostSession.SuspendSessionToLobby("host returned to title");
             }
             if (inGame && !wasInRound) TryBeginHostLoad(sceneName);
             if (inGame && _hostBeginLoadPending && _hostSession.JoinedPlayerCount > 0) TryBeginHostLoad(sceneName);
             return inGame;
         }
 
-        private static UiMessage LoadRecoveryNotice(RoundEndReason reason) => reason == RoundEndReason.LoadTimedOut
-            ? Localized("ui.lobby.round_load_timeout") : Localized("ui.lobby.round_load_failed");
+        private static string LoadRecoveryKey(RoundEndReason reason) => reason == RoundEndReason.LoadTimedOut
+            ? "ui.lobby.round_load_timeout" : "ui.lobby.round_load_failed";
 
         public static void Poll()
         {
@@ -1617,7 +1617,7 @@ namespace InariOnline.Mod
             catch (Exception ex)
             {
                 DisposeLobby();
-                _status = Localized("error.steam_attach_failed", ex.Message);
+                _status = Localized("error.steam_attach_failed", Localized("error.see_log"));
                 InariOnlinePlugin.Log.LogError("[Online] Steam 附着失败：" + ex);
             }
         }
@@ -1709,7 +1709,7 @@ namespace InariOnline.Mod
                 }
                 catch (Exception ex)
                 {
-                    listenerError = UiMessage.Raw(ex.Message);
+                    listenerError = LobbyError(ex);
                     InariOnlinePlugin.Log.LogError("[Online] StartHostTunnel 失败：" + ex);
                 }
                 Lobby?.Leave();
@@ -1800,7 +1800,7 @@ namespace InariOnline.Mod
             if (Role == LobbyRole.Host)
             {
                 if (BeginHostHandoff(statusOverride)) return;
-                HostNotifyClose(Localized("lobby.host_closed"));
+                HostNotifyClose("lobby.host_closed", "host closed the room");
             }
             else if (Role == LobbyRole.Guest)
             {
@@ -1838,7 +1838,11 @@ namespace InariOnline.Mod
                 _handoffRetryAt = 0f;
                 _transferRequested = false;
                 _handoffAborting = !Lobby.PrepareHandoff(_outgoingHandoff);
-                if (!_handoffAborting) _hostSession.NotifyHostMigrating(_outgoingHandoff.Successor, _outgoingHandoff.PlanDigest);
+                if (!_handoffAborting)
+                {
+                    _hostSession.NotifyHostMigrating(_outgoingHandoff.Successor, _outgoingHandoff.PlanDigest);
+                    HostBroadcastSystemChat("chat.system.handoff_paused");
+                }
                 _status = _handoffAborting ? Localized("lobby.handoff_restoring") : Localized("lobby.handoff_waiting_for_successor", candidate.PlayerId);
             }
             catch (Exception ex)
@@ -1868,6 +1872,7 @@ namespace InariOnline.Mod
                     _hostAwaitingOldLeave = null;
                     Busy = false;
                     _status = Localized("lobby.handoff_new_host");
+                    AddLocalSystemChat(_status);
                     return;
                 }
 
@@ -1905,6 +1910,7 @@ namespace InariOnline.Mod
                     _admission.Paused = false;
                     Busy = false;
                     _status = Localized("lobby.handoff_restored");
+                    HostBroadcastSystemChat("lobby.handoff_cancelled");
                     return;
                 }
                 if (_transferRequested || response != handoff.ReadyValue) return;
@@ -1921,16 +1927,17 @@ namespace InariOnline.Mod
             }
         }
 
-        private static void HostNotifyClose(UiMessage message)
+        private static void HostNotifyClose(string key, string reason)
         {
             try
             {
                 if (_hostSession != null && _hostSession.State != SessionState.Closed)
                 {
-                    _hostSession.EndSession(message.Render());
+                    HostBroadcastSystemChat(key);
+                    _hostSession.EndSession(reason);
                     _hostTransport?.Poll();
                     _hostTransport?.Poll();
-                    InariOnlinePlugin.Log.LogInfo($"[Session] 房主关闭房间，已向客人发送 SessionEnd：{message}");
+                    InariOnlinePlugin.Log.LogInfo($"[Session] 房主关闭房间，已向客人发送 SessionEnd：{reason}");
                 }
             }
             catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[Session] 发送 SessionEnd 失败：" + ex.Message); }
@@ -1988,6 +1995,7 @@ namespace InariOnline.Mod
                         _migrationWaiting = false;
                         _migrationReconnectDeadline = now + 25f;
                         _status = Localized("lobby.handoff_reconnecting");
+                        AddLocalSystemChat(_status);
                         StartClientTunnel();
                     }
                 }
@@ -2084,7 +2092,7 @@ namespace InariOnline.Mod
             _admission.Requested += request =>
             {
                 string name = SteamGateway.GetPersonaName(request.SteamId);
-            _status = Localized("lobby.approval_requested", name, LobbyAdmission.ApprovalSeconds);
+                _status = Localized("lobby.approval_requested", name, LobbyAdmission.ApprovalSeconds);
             };
             _hostPump = new HostPump(_snsListener, new LobbyValidator(Lobby, _admission), Lobby.MaxPlayers);
             _hostPump.PeerOpened += OnHostPeerOpened;
@@ -2121,10 +2129,12 @@ namespace InariOnline.Mod
             _hostBeginLoadPending = false;
             _hostSession.PlayerJoined += pid =>
             {
+                ulong steamId = 0;
                 if (_hostSession.TryGetPeer(pid, out var peer))
                 {
+                    steamId = peer.SteamId;
                     CoopRuntime.Players.BindConnection(new PlayerId(pid), peer.CombatConnection);
-                    Lobby?.PublishPeerIdentity(pid, peer.SteamId);
+                    Lobby?.PublishPeerIdentity(pid, steamId);
                 }
                 if (VoiceAllowed)
                 {
@@ -2136,7 +2146,8 @@ namespace InariOnline.Mod
                 TunnelReady = true;
                 _status = Localized("ui.lobby.guests_connected", _hostSession.JoinedPlayerCount + 1, Lobby.MaxPlayers);
                 InariOnlinePlugin.Log.LogInfo($"[Session] 客人 P{pid} 已加入会话（状态 {_hostSession.State}）");
-                HostBroadcastSystemChat(Localized("chat.system.player_joined", PlayerNameArgument(pid)));
+                if (handoff != null) SendNewHostNotice(pid);
+                HostBroadcastSystemChat("chat.system.player_joined", SystemChatPlayerName(pid, steamId));
                 if (_hostBeginLoadPending && _hostSession.State == SessionState.Lobby && IsHostInGameScene(out var sc)) TryBeginHostLoad(sc);
             };
             _hostSession.PlayerLeft += (pid, reason) =>
@@ -2158,7 +2169,7 @@ namespace InariOnline.Mod
                 _guestSceneNames.Remove(pid);
                 RemoveGuestRuleState(pid, disconnected: true);
                 InariOnlinePlugin.Log.LogInfo($"[Session] 客人 P{pid} 离开会话：{reason}（状态 {_hostSession.State}）");
-                HostBroadcastSystemChat(Localized("chat.system.player_left", PlayerNameArgument(pid)));
+                HostBroadcastSystemChat("chat.system.player_left", SystemChatPlayerName(pid, steamId));
                 TunnelReady = _hostSession.JoinedPlayerCount > 0;
                 _status = _hostSession.JoinedPlayerCount > 0
                     ? Localized("session.room_members_remaining", _hostSession.JoinedPlayerCount)
@@ -2175,16 +2186,26 @@ namespace InariOnline.Mod
                 }
                 if (st == SessionState.InGame) BeginHostNetworkRound();
                 InariOnlinePlugin.Log.LogInfo($"[Session] 房主会话状态 -> {st}");
-                if (st == SessionState.Loading) { _status = Localized("ui.lobby.waiting_for_guest_load"); HostBroadcastSystemChat(Localized("chat.system.host_started")); }
-                else if (st == SessionState.InGame) { _status = Localized("ui.lobby.host_in_game"); HostBroadcastSystemChat(Localized("chat.system.coop_started")); try { InariOnline.Game.Coop.CoopBalanceRuntime.RefreshAllInScene(); } catch (Exception) { } }
+                if (st == SessionState.Loading)
+                {
+                    _status = Localized("ui.lobby.waiting_for_guest_load");
+                    HostBroadcastSystemChat("chat.system.host_started");
+                }
+                else if (st == SessionState.InGame)
+                {
+                    _status = Localized("ui.lobby.host_in_game");
+                    HostBroadcastSystemChat("chat.system.coop_started");
+                    try { InariOnline.Game.Coop.CoopBalanceRuntime.RefreshAllInScene(); } catch (Exception) { }
+                }
                 else if (st == SessionState.Lobby)
                 {
                     _hostGame.ResetRound();
                     ResetGatherState();
                     _hostBeginLoadPending = _hostRoundScene.InRound && _hostSession.JoinedPlayerCount == 0;
-                    _status = _hostSession.LastRoundEndReason == RoundEndReason.HostReturned
-                        ? Localized("chat.local.host_round_ended")
-                        : LoadRecoveryNotice(_hostSession.LastRoundEndReason);
+                    string key = _hostSession.LastRoundEndReason == RoundEndReason.HostReturned
+                        ? "chat.local.host_round_ended" : LoadRecoveryKey(_hostSession.LastRoundEndReason);
+                    _status = Localized(key);
+                    HostBroadcastSystemChat(key);
                 }
             };
             _hostSession.BaselineSent += (pid, id) => InariOnlinePlugin.Log.LogInfo($"[Session] 已向 P{pid} 下发基线 #{id}");
@@ -2249,6 +2270,19 @@ namespace InariOnline.Mod
             InariOnlinePlugin.Log.LogInfo($"[Tunnel] 房主隧道已启动：SNS 监听 socket={_snsListener.ListenSocket.m_HSteamListenSocket}，LNL 回环端口={_hostTransport.LocalPort}");
         }
 
+        private static void SendNewHostNotice(byte playerId)
+        {
+            try
+            {
+                _hostSession.SendSystemChat(playerId, new SystemChatMsg
+                {
+                    Key = "chat.system.host_changed",
+                    Args = new[] { TruncateUtf8(SystemChatPlayerName(0, Lobby.HostSteamId), SystemChatMsg.MaxArgBytes) }
+                });
+            }
+            catch (Exception ex) { InariOnlinePlugin.Log.LogWarning($"[Chat] P{playerId}: {ex.Message}"); }
+        }
+
         private static void OnHostPeerOpened(PlayerIdValue player, ulong steamId)
         {
             InariOnlinePlugin.Log.LogInfo($"[Tunnel] 客人 P{player.Value}（SteamID {steamId}）通过隧道握手，等待 LiteNetLib 连接…");
@@ -2294,6 +2328,7 @@ namespace InariOnline.Mod
 
         private static void TryScheduleClientRetry(UiMessage reason)
         {
+            bool wasConnected = TunnelReady;
             TunnelReady = false;
             if (_clientRetryScheduled || _migrationWaiting || _guestAutoLeaveAt > 0f || Role != LobbyRole.Guest) return;
             if (Lobby.HostDepartureConfirmed())
@@ -2315,6 +2350,7 @@ namespace InariOnline.Mod
             _clientRetryScheduled = true;
             _clientRetryAt = Time.unscaledTime + delay;
             _status = Localized("lobby.retry_delay", reason, delay.ToString("0.#", CultureInfo.InvariantCulture));
+            if (wasConnected) AddLocalSystemChat(_status);
         }
 
         private static void StartClientTunnel(bool isRetry = false)
@@ -2519,15 +2555,10 @@ namespace InariOnline.Mod
                 ResetGatherState();
                 CanGoToBoss = false; SelfInBossFight = false; BossFightActive = false;
                 _status = msg.Code == RoundEndReason.HostReturned ? Localized("session.host_round_ended")
-                    : LoadRecoveryNotice(msg.Code);
-                AddLocalSystemChat(_status);
+                    : Localized(LoadRecoveryKey(msg.Code));
             };
-            _clientSession.ChatBroadcastReceived += msg =>
-            {
-                if (msg == null) return;
-                if (msg.Sender == ChatLimits.SystemSender) AddLocalSystemChat(msg.Text);
-                else AddPlayerChatToLog(msg.Sender, msg.Text);
-            };
+            _clientSession.ChatBroadcastReceived += msg => AddPlayerChatToLog(msg.Sender, msg.Text);
+            _clientSession.SystemChatReceived += AddSystemChat;
             _clientSession.GatherInviteReceived += msg =>
             {
                 PendingInvite = msg;
@@ -2591,6 +2622,7 @@ namespace InariOnline.Mod
 
         private static void OnClientPumpOpened(PlayerIdValue playerId, string token)
         {
+            bool approvalGranted = _joinApprovalWaiting;
             _joinApprovalWaiting = false;
             _joinApprovalRetryAt = 0f;
             InariOnlinePlugin.Log.LogInfo($"[Tunnel] 收到 PumpWelcome：playerId=P{playerId.Value}，开始 LiteNetLib 回环连接");
@@ -2601,6 +2633,7 @@ namespace InariOnline.Mod
                 return;
             }
             _status = Localized("session.tunnel_handshake");
+            if (approvalGranted) AddLocalSystemChat(Localized("lobby.approval_granted_self"));
         }
 
         private static void OnClientPumpRejected(PumpRejectReason reason, string message)
@@ -2754,7 +2787,7 @@ namespace InariOnline.Mod
         public static void Shutdown()
         {
             if (Role == LobbyRole.Host && (_outgoingHandoff == null || Lobby.GetCurrentOwnerSteamId() == Lobby.HostSteamId))
-                HostNotifyClose(Localized("lobby.host_game_closed"));
+                HostNotifyClose("lobby.host_game_closed", "host closed the game");
             try { Lobby?.Leave(); } catch { }
             LeaveLocalSession();
             CoopClientGame.PollGuestSaveCleanup();

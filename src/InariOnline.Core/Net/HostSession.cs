@@ -391,6 +391,9 @@ namespace InariOnline.Core.Net
                     }
                     else InvalidPackets++;
                     break;
+                case MsgId.SystemChat:
+                    InvalidPackets++;
+                    break;
                 case MsgId.CutsceneTrigger:
                     if (CutsceneTriggerMsg.TryDecode(r, out var ct))
                     {
@@ -823,6 +826,19 @@ namespace InariOnline.Core.Net
         public void SendControl(byte playerId, byte[] data)
         {
             if (data != null) Send(playerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, data);
+        }
+
+        public void BroadcastSystemChat(SystemChatMsg message)
+        {
+            if (State == SessionState.Closed || message?.HasKnownTemplate != true) return;
+            Broadcast(PacketChannel.Control, PacketDelivery.ReliableOrdered, message.Encode());
+        }
+
+        public void SendSystemChat(byte playerId, SystemChatMsg message)
+        {
+            if (State == SessionState.Closed || message?.HasKnownTemplate != true ||
+                !_peers.TryGetValue(playerId, out var peer) || !peer.Joined) return;
+            SendControl(playerId, message.Encode());
         }
 
         public void GetJoinedPlayerIds(List<byte> dst)

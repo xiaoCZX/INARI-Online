@@ -216,12 +216,14 @@ namespace InariOnline.Tests
             var send = new InariOnline.Core.Protocol.ChatSendMsg { Text = "大家好，这是留言" }.Encode();
             Assert.True(InariOnline.Core.Protocol.ChatSendMsg.TryDecode(new InariOnline.Core.Protocol.PacketReader(send, 1, send.Length - 1), out var s));
             Assert.Equal("大家好，这是留言", s.Text);
-            var b = new InariOnline.Core.Protocol.ChatBroadcastMsg { Sender = InariOnline.Core.Protocol.ChatLimits.SystemSender, Text = "好友A 加入了房间" }.Encode();
+            var b = new InariOnline.Core.Protocol.ChatBroadcastMsg { Sender = 1, Text = "大家好，这是留言" }.Encode();
             Assert.True(InariOnline.Core.Protocol.ChatBroadcastMsg.TryDecode(new InariOnline.Core.Protocol.PacketReader(b, 1, b.Length - 1), out var bc));
-            Assert.Equal((byte)255, bc.Sender);
-            Assert.Equal("好友A 加入了房间", bc.Text);
+            Assert.Equal((byte)1, bc.Sender);
+            Assert.Equal("大家好，这是留言", bc.Text);
             for (int len = 0; len < b.Length - 1; len++)
                 Assert.False(InariOnline.Core.Protocol.ChatBroadcastMsg.TryDecode(new InariOnline.Core.Protocol.PacketReader(b, 1, len), out _));
+            b[1] = byte.MaxValue;
+            Assert.False(InariOnline.Core.Protocol.ChatBroadcastMsg.TryDecode(new InariOnline.Core.Protocol.PacketReader(b, 1, b.Length - 1), out _));
             // 超长（>180 字节）编码被拒绝
             Assert.Throws<System.ArgumentException>(() => new InariOnline.Core.Protocol.ChatSendMsg { Text = new string('字', 100) }.Encode());
         }

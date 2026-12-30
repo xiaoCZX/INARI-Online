@@ -5,6 +5,7 @@ using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 using InariOnline.Core.Localization;
+using InariOnline.Core.Protocol;
 using InariOnline.Core.Rules;
 using InariOnline.Mod;
 using Xunit;
@@ -32,7 +33,7 @@ namespace InariOnline.Tests
                 tables.Add(table);
             }
 
-            Assert.True(tables[0].Strings.Count >= 100);
+            Assert.True(tables[0].Strings.Count >= 510);
             Assert.All(tables, table => Assert.Equal(tables[0].Strings.Count, table.Strings.Count));
             var validation = LanguageTableValidator.Validate(tables);
             Assert.True(validation.IsValid, string.Join(Environment.NewLine, validation.Errors));
@@ -44,7 +45,10 @@ namespace InariOnline.Tests
             var keys = new HashSet<string>(StringComparer.Ordinal) { LanguageChoice.AutoLabelKey };
             foreach (string file in new[] { "NetRunner.cs", "NetRunner.GamepadUi.cs", "NetRunner.GamepadText.cs",
                 "OnlineRuntime.cs", "OnlineRuntime.GameplayRules.cs", "VoiceEngine.cs", "ZpixBitmapFont.cs",
-                Path.Combine("..", "InariOnline.Steam", "SteamLobbyService.cs") })
+                "InariOnlinePlugin.cs", Path.Combine("..", "InariOnline.Steam", "SteamLobbyService.cs"),
+                Path.Combine("..", "InariOnline.Core", "GameBuild", "VersionGate.cs"),
+                Path.Combine("..", "InariOnline.Core", "GameBuild", "GameBuildFingerprint.cs"),
+                Path.Combine("..", "InariOnline.Game", "Coop", "CoopNetGames.cs") })
             {
                 string source = File.ReadAllText(Path.Combine(ModSourceDirectory, file));
                 var calls = Regex.Matches(source, @"\b(?:Localization\.T|Localized|_localize|CreateError|new\s+LocalizedText)\s*\(\s*""([^""]+)""");
@@ -63,6 +67,106 @@ namespace InariOnline.Tests
                     Assert.True(PlaceholderFormatter.HasMatchingTokens(reference, value), $"{table.Locale}: {key}");
                 }
             }
+        }
+
+        [Fact]
+        public void Wire_System_Chat_Templates_Are_Complete_With_The_Declared_Arguments()
+        {
+            var templates = SystemChatMsg.Templates.Append(new KeyValuePair<string, int>(SystemChatMsg.FallbackKey, 0));
+            foreach (string locale in PackagedLocales)
+            {
+                var table = LanguageTable.Load(Path.Combine(LanguageDirectory, locale + ".json"));
+                foreach (var template in templates)
+                    AssertTemplateArguments(table, template.Key, template.Value);
+                foreach (string key in table.Strings.Keys.Where(key => key.StartsWith("chat.system.", StringComparison.Ordinal)))
+                    Assert.True(key == SystemChatMsg.FallbackKey || SystemChatMsg.Templates.ContainsKey(key), key);
+            }
+        }
+
+        [Fact]
+        public void Steam_Lobby_Error_Keys_Match_Their_Arguments()
+        {
+            string source = File.ReadAllText(Path.Combine(RepositoryRoot, "src", "InariOnline.Steam", "SteamLobbyService.cs"));
+            var calls = Regex.Matches(source, @"\b(?:CreateError|_localize|new\s+LocalizedText)\s*\(\s*""([^""]+)""([^)]*)\)");
+            Assert.NotEmpty(calls);
+            foreach (string locale in PackagedLocales)
+            {
+                var table = LanguageTable.Load(Path.Combine(LanguageDirectory, locale + ".json"));
+                foreach (Match call in calls)
+                    AssertTemplateArguments(table, call.Groups[1].Value, call.Groups[2].Value.Count(c => c == ','));
+            }
+        }
+
+        private static void AssertTemplateArguments(LanguageTable table, string key, int argumentCount)
+        {
+            Assert.True(table.Strings.TryGetValue(key, out string value), $"{table.Locale}: {key}");
+            var tokens = PlaceholderFormatter.GetTokens(value);
+            Assert.True(tokens.Count == argumentCount && Enumerable.Range(0, argumentCount).All(index => tokens.Contains(index.ToString())),
+                $"{table.Locale}: {key} requires {argumentCount} indexed arguments, got [{string.Join(", ", tokens)}].");
+        }
+
+        [Fact]
+        public void Host_Notices_Render_In_Each_Clients_Locale_And_History_Follows_Language_Changes()
+        {
+            using var harness = new SessionHarness(maxPlayers: 3);
+            var english = harness.AddClient(1);
+            var japanese = harness.AddClient(2);
+            var catalog = LoadPackagedCatalog();
+            var englishChat = new ChatLog();
+            var japaneseChat = new ChatLog();
+            string englishLocale = "en-US";
+            english.Session.SystemChatReceived += message => englishChat.AddLocalizedSystem(
+                () => message.Render((key, args) => catalog.Get(key, englishLocale, args)), 0f);
+            japanese.Session.SystemChatReceived += message => japaneseChat.AddLocalizedSystem(
+                () => message.Render((key, args) => catalog.Get(key, "ja-JP", args)), 0f);
+
+            const string nickname = "ニア {0} 🦊";
+            var notice = new SystemChatMsg { Key = "chat.system.player_joined", Args = new[] { nickname } };
+            var packet = notice.Encode();
+            int deliveries = 0;
+            harness.Network.DropHostPacket = (channel, bytes) =>
+            {
+                if (bytes[0] == (byte)MsgId.SystemChat)
+                {
+                    Assert.Equal(PacketChannel.Control, channel);
+                    Assert.Equal(packet, bytes);
+                    deliveries++;
+                }
+                return false;
+            };
+            harness.Host.BroadcastSystemChat(notice);
+            harness.Network.DeliverAll();
+
+            Assert.Equal(2, deliveries);
+            var englishEntry = Assert.Single(englishChat.GetVisible(0f));
+            Assert.Equal($"{nickname} joined the room.", englishEntry.Text);
+            Assert.Equal($"{nickname} がルームに参加しました。", Assert.Single(japaneseChat.GetVisible(0f)).Text);
+            englishLocale = "ko-KR";
+            Assert.Equal($"{nickname} 님이 방에 참가했습니다.", englishEntry.Text);
+        }
+
+        [Fact]
+        public void Unknown_Or_Mismatched_Wire_Keys_Render_Only_The_Safe_Fallback()
+        {
+            using var harness = new SessionHarness();
+            var guest = harness.AddClient(1);
+            var catalog = LoadPackagedCatalog();
+            var noTables = new LanguageCatalog();
+            var rendered = new List<string>();
+            guest.Session.SystemChatReceived += message =>
+            {
+                rendered.Add(message.Render((key, args) => catalog.Get(key, "zh-CN", args)));
+                Assert.Equal("A room system message could not be displayed.", message.Render((key, args) => noTables.Get(key, "zh-CN", args)));
+            };
+
+            foreach (var message in new[] {
+                new SystemChatMsg { Key = "chat.system.future_notice", Args = new[] { "untrusted text" } },
+                new SystemChatMsg { Key = "chat.entry", Args = new[] { "untrusted", "text" } },
+                new SystemChatMsg { Key = "chat.system.player_joined" },
+            }) guest.Endpoint.InjectFromHost(PacketChannel.Control, message.Encode());
+
+            Assert.Equal(3, rendered.Count);
+            Assert.All(rendered, text => Assert.Equal("有一条房间系统消息无法显示。", text));
         }
 
         [Fact]

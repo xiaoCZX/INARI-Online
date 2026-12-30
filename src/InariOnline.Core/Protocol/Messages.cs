@@ -75,6 +75,7 @@ namespace InariOnline.Core.Protocol
         CatchUpArrival = 0x7A,
         DeathState = 0x7B,
         StorySyncAck = 0x7C,
+        SystemChat = 0x7D,
         RejoinRequest = 0x50,
         RejoinAccepted = 0x51,
         RejoinRejected = 0x52

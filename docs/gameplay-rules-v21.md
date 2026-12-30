@@ -1,6 +1,6 @@
-# 剧情、死亡与检查点（v21 引入，适用 v23）
+# 剧情、死亡与检查点（v21 引入，适用 v24）
 
-房主和客人需使用协议 v23 / Pump v3。`GameBuildCatalog.ProtocolVersion` 同时驱动游戏会话握手、大厅版本门禁与 `PluginInfo.ProtocolVersion`。语音包使用版本 2。
+房主和客人需使用协议 v24 / Pump v3。`GameBuildCatalog.ProtocolVersion` 同时驱动游戏会话握手、大厅版本门禁与 `PluginInfo.ProtocolVersion`。语音包使用版本 2。
 
 ## 消息与状态
 
