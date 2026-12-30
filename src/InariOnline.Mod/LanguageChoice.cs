@@ -8,26 +8,28 @@ namespace InariOnline.Mod
     public sealed class LanguageChoice
     {
         internal const string Auto = "Auto";
+        internal const string AutoLabelKey = "language.auto";
         private static readonly string[] SeedOrder = { "zh-CN", "ja-JP", "ko-KR", "en-US" };
+        private readonly Func<string> _displayName;
 
         public string Locale { get; }
-        public string DisplayName { get; }
+        public string DisplayName => _displayName();
 
-        private LanguageChoice(string locale, string displayName)
+        private LanguageChoice(string locale, Func<string> displayName)
         {
             Locale = locale;
-            DisplayName = displayName;
+            _displayName = displayName;
         }
 
         internal static bool IsAuto(string value) =>
             string.IsNullOrWhiteSpace(value) || string.Equals(value.Trim(), Auto, StringComparison.OrdinalIgnoreCase);
 
-        internal static IReadOnlyList<LanguageChoice> FromCatalog(LanguageCatalog catalog, string autoLabel)
+        internal static IReadOnlyList<LanguageChoice> FromCatalog(LanguageCatalog catalog, Func<string> autoLabel)
         {
             var choices = new List<LanguageChoice> { new LanguageChoice(Auto, autoLabel) };
             var languages = new LanguageRegistry(catalog).GetLanguages();
             foreach (var language in languages.OrderBy(language => DisplayOrder(language.Locale)))
-                choices.Add(new LanguageChoice(language.Locale, language.DisplayName));
+                choices.Add(new LanguageChoice(language.Locale, () => language.DisplayName));
             return choices.AsReadOnly();
         }
 

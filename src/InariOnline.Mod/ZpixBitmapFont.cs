@@ -16,6 +16,13 @@ namespace InariOnline.Mod
         public string Status { get; private set; }
         public bool Ready => _atlas != null;
 
+        internal string DescribeForUi()
+        {
+            if (!_preferBitmap) return Localization.T("diag.font.system");
+            return Ready ? Localization.T("diag.font.bitmap", _glyphs.Count, _atlas.width, _atlas.height)
+                : Localization.T("diag.font.fallback");
+        }
+
         private struct Glyph
         {
             public byte Advance;
