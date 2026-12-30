@@ -4,15 +4,29 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Threading.Tasks;
 using InariOnline.Core.GameBuild;
+using InariOnline.Core.Localization;
 using InariOnline.Core.Net;
 using InariOnline.Core.Protocol;
 using Steamworks;
 
 namespace InariOnline.Steam
 {
-    public sealed class LobbyPasswordException : InvalidOperationException
+    public class LobbyOperationException : InvalidOperationException
     {
-        internal LobbyPasswordException(string message, bool incorrect) : base(message) => Incorrect = incorrect;
+        internal LobbyOperationException(LocalizedText messageText, string message, bool canRetry = false) : base(message)
+        {
+            MessageText = messageText;
+            CanRetry = canRetry;
+        }
+
+        public LocalizedText MessageText { get; }
+        public bool CanRetry { get; }
+    }
+
+    public sealed class LobbyPasswordException : LobbyOperationException
+    {
+        internal LobbyPasswordException(LocalizedText messageText, string message, bool incorrect)
+            : base(messageText, message) => Incorrect = incorrect;
         public bool Incorrect { get; }
     }
 
@@ -155,11 +169,11 @@ namespace InariOnline.Steam
 
         public async Task<ulong> HostAsync(int maxPlayers, bool publicLobby = false, bool allowLateJoin = true, string roomPassword = null)
         {
-            if (Role != LobbyRole.None) throw new InvalidOperationException("already in a lobby");
-            if (!SteamGateway.IsReady()) throw new InvalidOperationException("Steam 未就绪");
+            if (Role != LobbyRole.None) throw CreateError("lobby.already_joined");
+            if (!SteamGateway.IsReady()) throw CreateError("lobby.steam_not_ready");
             if (!await WaitForSteamLoggedOnAsync(5000).ConfigureAwait(true))
-                throw new InvalidOperationException("无法连接 Steam 服务器：请确认 Steam 已在线（不是离线模式）、网络正常，然后稍后重试");
-            if (Role != LobbyRole.None || _pendingCreate != null) throw new InvalidOperationException(_localize("lobby.already_joined"));
+                throw CreateError(new LocalizedText("lobby.steam_unreachable"), canRetry: true);
+            if (Role != LobbyRole.None || _pendingCreate != null) throw CreateError("lobby.already_joined");
             _pendingMaxPlayers = LobbyPublication.NormalizeCapacity(maxPlayers);
             LastError = string.Empty;
             _pendingRoomPassword = roomPassword ?? string.Empty;
@@ -173,7 +187,7 @@ namespace InariOnline.Steam
             if (finished != tcs.Task || !tcs.Task.IsCompleted)
             {
                 if (ReferenceEquals(_pendingCreate, tcs)) _pendingCreate = null;
-                throw new TimeoutException("创建大厅超时");
+                throw new TimeoutException(_localize("error.timeout"));
             }
             return await tcs.Task.ConfigureAwait(true);
         }
@@ -189,9 +203,10 @@ namespace InariOnline.Steam
             }
             if (ioFailure || result.m_eResult != EResult.k_EResultOK || result.m_ulSteamIDLobby == 0)
             {
-                LastError = MapCreateError(result.m_eResult, ioFailure);
+                var error = MapCreateError(result.m_eResult, ioFailure);
+                LastError = error.Message;
                 SteamGateway.Log($"[Lobby] 创建大厅失败 ioFailure={ioFailure} result={result.m_eResult} -> {LastError}");
-                tcs.TrySetException(new InvalidOperationException(LastError));
+                tcs.TrySetException(error);
                 return;
             }
 
@@ -212,7 +227,7 @@ namespace InariOnline.Steam
             {
                 if (!LobbyPublication.SetEntry(store, false) || !LobbyPublication.Publish(store, _gameTag, HostSteamId, SessionNonce, MaxPlayers,
                         LobbyState, _isPublicLobby, PasswordSalt, PasswordProof))
-                    throw new InvalidOperationException(_localize("lobby.publish_failed"));
+                    throw CreateError("lobby.publish_failed");
                 SetHostMemberData(lobby);
             }
             catch (Exception ex)
@@ -258,9 +273,9 @@ namespace InariOnline.Steam
 
         public async Task<List<LobbySummary>> SearchAsync()
         {
-            if (!SteamGateway.IsReady()) throw new InvalidOperationException("Steam 未就绪");
+            if (!SteamGateway.IsReady()) throw CreateError("lobby.steam_not_ready");
             if (!await WaitForSteamLoggedOnAsync(3000).ConfigureAwait(true))
-                throw new InvalidOperationException("无法连接 Steam 服务器：请确认 Steam 已在线（不是离线模式），然后稍后重试");
+                throw CreateError("lobby.steam_unreachable");
             LastError = string.Empty;
             var tcs = new TaskCompletionSource<List<LobbySummary>>();
             _pendingSearch = tcs;
@@ -276,7 +291,7 @@ namespace InariOnline.Steam
             if (finished != tcs.Task || !tcs.Task.IsCompleted)
             {
                 if (ReferenceEquals(_pendingSearch, tcs)) _pendingSearch = null;
-                throw new TimeoutException("搜索大厅超时");
+                throw new TimeoutException(_localize("error.timeout"));
             }
             return await tcs.Task.ConfigureAwait(true);
         }
@@ -289,7 +304,7 @@ namespace InariOnline.Steam
             var list = new List<LobbySummary>();
             if (ioFailure)
             {
-                tcs.TrySetException(new InvalidOperationException("RequestLobbyList failed (ioFailure)"));
+                tcs.TrySetException(CreateError("lobby.steam_network_error"));
                 return;
             }
             int count = Math.Min((int)result.m_nLobbiesMatching, 50);
@@ -435,8 +450,8 @@ namespace InariOnline.Steam
 
         public async Task<bool> JoinAsync(ulong lobbyId, string password = null)
         {
-            if (Role != LobbyRole.None) throw new InvalidOperationException("already in a lobby");
-            if (!SteamGateway.IsReady()) throw new InvalidOperationException("Steam 未就绪");
+            if (Role != LobbyRole.None) throw CreateError("lobby.already_joined");
+            if (!SteamGateway.IsReady()) throw CreateError("lobby.steam_not_ready");
             LastError = string.Empty;
             _pendingJoinPassword = password ?? string.Empty;
             PasswordProof = System.Array.Empty<byte>();
@@ -448,7 +463,7 @@ namespace InariOnline.Steam
             if (finished != tcs.Task || !tcs.Task.IsCompleted)
             {
                 if (ReferenceEquals(_pendingJoin, tcs)) _pendingJoin = null;
-                throw new TimeoutException("加入大厅超时");
+                throw new TimeoutException(_localize("error.timeout"));
             }
             return await tcs.Task.ConfigureAwait(true);
         }
@@ -467,9 +482,10 @@ namespace InariOnline.Steam
             if (ioFailure || result.m_EChatRoomEnterResponse != (uint)EChatRoomEnterResponse.k_EChatRoomEnterResponseSuccess)
             {
                 var resp = (EChatRoomEnterResponse)result.m_EChatRoomEnterResponse;
-                LastError = MapEnterError(resp, ioFailure);
+                var error = MapEnterError(resp, ioFailure);
+                LastError = error.Message;
                 SteamGateway.Log($"[Lobby] 加入大厅失败 lobby={result.m_ulSteamIDLobby} response={resp} -> {LastError}");
-                tcs.TrySetException(new InvalidOperationException(LastError));
+                tcs.TrySetException(error);
                 return;
             }
 
@@ -482,18 +498,20 @@ namespace InariOnline.Steam
             ulong owner = store.Owner;
             int.TryParse(store.Read(KeyMax), out int max);
 
-            string reason = null;
+            LocalizedText reason = null;
             bool? incorrectPassword = null;
             ulong nonce = 0;
             ulong salt = 0;
-            if (!int.TryParse(protoStr, out var proto) || proto != GameBuildCatalog.ProtocolVersion) reason = $"协议版本不一致（大厅 {protoStr}，本地 {GameBuildCatalog.ProtocolVersion}）";
-            else if (!string.Equals(mode, "coop", StringComparison.Ordinal)) reason = "大厅模式不是 coop";
-            else if (!string.Equals(tag, _gameTag, StringComparison.OrdinalIgnoreCase)) reason = $"游戏版本不一致（大厅 {tag}，本地 {_gameTag}）";
-            else if (owner == 0 || hostStr != LobbyPublication.Id(owner)) reason = _localize("lobby.host_not_ready");
+            if (!int.TryParse(protoStr, out var proto) || proto != GameBuildCatalog.ProtocolVersion)
+                reason = new LocalizedText("lobby.protocol_mismatch_detail", protoStr, GameBuildCatalog.ProtocolVersion);
+            else if (!string.Equals(mode, "coop", StringComparison.Ordinal)) reason = new LocalizedText("ui.lobby.mode_mismatch");
+            else if (!string.Equals(tag, _gameTag, StringComparison.OrdinalIgnoreCase))
+                reason = new LocalizedText("lobby.build_mismatch_detail", tag, _gameTag);
+            else if (owner == 0 || hostStr != LobbyPublication.Id(owner)) reason = new LocalizedText("lobby.host_not_ready");
             else if (!ulong.TryParse(nonceStr, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out nonce) || nonce == 0 ||
-                store.Read(LobbyPublication.EpochKey) != LobbyPublication.Epoch(owner, nonce) || store.Read(KeyJoin) != "1") reason = _localize("lobby.entry_not_ready");
-            else if (!LobbyPublication.IsCapacity(max) || (store.MemberLimit != 0 && max != store.MemberLimit)) reason = _localize("lobby.invalid_capacity");
-            else if (!ulong.TryParse(store.Read(LobbyPublication.PasswordSaltKey), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out salt) || salt == 0) reason = _localize("lobby.password_not_ready");
+                store.Read(LobbyPublication.EpochKey) != LobbyPublication.Epoch(owner, nonce) || store.Read(KeyJoin) != "1") reason = new LocalizedText("lobby.entry_not_ready");
+            else if (!LobbyPublication.IsCapacity(max) || (store.MemberLimit != 0 && max != store.MemberLimit)) reason = new LocalizedText("lobby.invalid_capacity");
+            else if (!ulong.TryParse(store.Read(LobbyPublication.PasswordSaltKey), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out salt) || salt == 0) reason = new LocalizedText("lobby.password_not_ready");
 
             if (reason == null)
             {
@@ -502,7 +520,7 @@ namespace InariOnline.Steam
                 {
                     if (string.IsNullOrEmpty(_pendingJoinPassword))
                     {
-                        reason = _localize("ui.launcher.enter_room_password");
+                        reason = new LocalizedText("ui.launcher.enter_room_password");
                         incorrectPassword = false;
                     }
                     else
@@ -510,7 +528,7 @@ namespace InariOnline.Steam
                         var proof = RoomPassword.ComputeProof(_pendingJoinPassword, salt);
                         if (!string.Equals(RoomPassword.ToHex(proof), pwHash, StringComparison.OrdinalIgnoreCase))
                         {
-                            reason = _localize("error.incorrect_password");
+                            reason = new LocalizedText("error.incorrect_password");
                             incorrectPassword = true;
                         }
                         else PasswordProof = proof;
@@ -520,12 +538,12 @@ namespace InariOnline.Steam
 
             if (reason != null)
             {
-                LastError = reason;
-                SteamGateway.Log($"[Lobby] 拒绝加入 lobby={lobby.m_SteamID}：{reason}");
+                LastError = FormatError(reason);
+                SteamGateway.Log($"[Lobby] 拒绝加入 lobby={lobby.m_SteamID}：{LastError}");
                 SteamMatchmaking.LeaveLobby(lobby);
                 tcs.TrySetException(incorrectPassword.HasValue
-                    ? new LobbyPasswordException(reason, incorrectPassword.Value)
-                    : new InvalidOperationException(reason));
+                    ? new LobbyPasswordException(reason, LastError, incorrectPassword.Value)
+                    : new LobbyOperationException(reason, LastError));
                 return;
             }
 
@@ -557,50 +575,57 @@ namespace InariOnline.Steam
             return SteamGateway.IsLoggedOn();
         }
 
-        private static string MapCreateError(EResult result, bool ioFailure)
+        private string FormatError(LocalizedText message) => PlaceholderFormatter.Format(_localize(message.Key), message.Args, null);
+
+        private LobbyOperationException CreateError(string key, params object[] args) => CreateError(new LocalizedText(key, args));
+
+        private LobbyOperationException CreateError(LocalizedText message, bool canRetry = false) =>
+            new LobbyOperationException(message, FormatError(message), canRetry);
+
+        private LobbyOperationException MapCreateError(EResult result, bool ioFailure)
         {
-            if (ioFailure) return "Steam 网络异常，创建房间失败，请稍后重试";
+            if (ioFailure) return CreateError("lobby.steam_network_error");
             switch (result)
             {
                 case EResult.k_EResultNoConnection:
-                    return "无法连接 Steam 服务器：请确认 Steam 已在线（不是离线模式）且网络正常，然后稍后重试";
+                    return CreateError(new LocalizedText("lobby.steam_unreachable"), canRetry: true);
                 case EResult.k_EResultTimeout:
-                    return "Steam 服务器响应超时，请稍后重试";
+                    return CreateError("lobby.steam_timeout");
                 case EResult.k_EResultLimitExceeded:
                 case EResult.k_EResultRateLimitExceeded:
-                    return "操作太频繁，请等待几秒后重试";
+                    return CreateError("lobby.steam_rate_limited");
                 case EResult.k_EResultLoggedInElsewhere:
-                    return "Steam 账号在其他地方登录，请检查 Steam 登录状态";
+                    return CreateError("lobby.steam_logged_in_elsewhere");
                 case EResult.k_EResultServiceUnavailable:
                 case EResult.k_EResultBusy:
-                    return "Steam 服务暂时不可用，请稍后重试";
+                    return CreateError("lobby.steam_service_unavailable");
                 case EResult.k_EResultAccessDenied:
-                    return "Steam 拒绝创建房间（请确认账号状态正常、游戏是通过 Steam 启动的）";
+                    return CreateError("lobby.steam_create_denied");
                 default:
-                    return $"创建房间失败（Steam 返回 {result}），请稍后重试";
+                    return CreateError("lobby.steam_result", result);
             }
         }
 
-        private static string MapEnterError(EChatRoomEnterResponse resp, bool ioFailure)
+        private LobbyOperationException MapEnterError(EChatRoomEnterResponse resp, bool ioFailure)
         {
-            if (ioFailure) return "Steam 网络异常，加入失败，请重试";
+            if (ioFailure) return CreateError("lobby.steam_network_error");
             switch (resp)
             {
                 case EChatRoomEnterResponse.k_EChatRoomEnterResponseDoesntExist:
-                    return "房间不存在或已关闭：请确认房主仍在房间中，并重新复制完整的加入码";
+                    return CreateError("error.room_not_found");
                 case EChatRoomEnterResponse.k_EChatRoomEnterResponseFull:
-                    return "房间已满";
+                    return CreateError("ui.lobby.room_full");
                 case EChatRoomEnterResponse.k_EChatRoomEnterResponseNotAllowed:
-                    return "房主未开放加入";
+                    return CreateError("error.host_not_accepting");
                 case EChatRoomEnterResponse.k_EChatRoomEnterResponseBanned:
-                    return "你已被房主屏蔽，无法加入";
+                    return CreateError("lobby.steam_host_blocked");
                 case EChatRoomEnterResponse.k_EChatRoomEnterResponseLimited:
-                    return "Steam 账号受限，无法加入";
+                    return CreateError("lobby.steam_account_limited");
                 case EChatRoomEnterResponse.k_EChatRoomEnterResponseMemberBlockedYou:
                 case EChatRoomEnterResponse.k_EChatRoomEnterResponseYouBlockedMember:
-                    return "存在屏蔽关系，无法加入";
+                    return CreateError("lobby.steam_players_blocked");
                 default:
-                    return $"加入失败（Steam 返回 {resp}），请重试";
+                    return CreateError("lobby.steam_result", resp);
             }
         }
 

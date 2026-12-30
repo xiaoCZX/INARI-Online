@@ -5,6 +5,7 @@ using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 using InariOnline.Core.Localization;
+using InariOnline.Core.Rules;
 using InariOnline.Mod;
 using Xunit;
 
@@ -41,11 +42,12 @@ namespace InariOnline.Tests
         public void Mod_Ui_Literal_Keys_Exist_In_Every_Packaged_Language()
         {
             var keys = new HashSet<string>(StringComparer.Ordinal) { LanguageChoice.AutoLabelKey };
-            foreach (string file in new[] { "NetRunner.cs", "NetRunner.GamepadUi.cs", "NetRunner.GamepadText.cs", "OnlineRuntime.cs", "VoiceEngine.cs", "ZpixBitmapFont.cs",
+            foreach (string file in new[] { "NetRunner.cs", "NetRunner.GamepadUi.cs", "NetRunner.GamepadText.cs",
+                "OnlineRuntime.cs", "OnlineRuntime.GameplayRules.cs", "VoiceEngine.cs", "ZpixBitmapFont.cs",
                 Path.Combine("..", "InariOnline.Steam", "SteamLobbyService.cs") })
             {
                 string source = File.ReadAllText(Path.Combine(ModSourceDirectory, file));
-                var calls = Regex.Matches(source, @"\b(?:Localization\.T|_localize)\s*\(\s*""([^""]+)""");
+                var calls = Regex.Matches(source, @"\b(?:Localization\.T|Localized|_localize|CreateError|new\s+LocalizedText)\s*\(\s*""([^""]+)""");
                 Assert.NotEmpty(calls);
                 keys.UnionWith(calls.Select(call => call.Groups[1].Value));
             }
@@ -69,7 +71,6 @@ namespace InariOnline.Tests
             // These operands classify legacy runtime messages and are never drawn.
             string[] comparisons =
             {
-                "OnlineRuntime.Status != \"Steam 已就绪\"",
                 "reason.Contains(\"协议\"", "reason.Contains(\"模式\"", "reason.Contains(\"游戏版本\"", "reason.Contains(\"房主\""
             };
             var hardcoded = new List<string>();
@@ -89,6 +90,22 @@ namespace InariOnline.Tests
                 }
             }
             Assert.True(hardcoded.Count == 0, string.Join(Environment.NewLine, hardcoded));
+        }
+
+        [Fact]
+        public void Cached_System_Message_Renders_In_The_Current_Language()
+        {
+            var catalog = LoadPackagedCatalog();
+            var message = new LocalizedText("session.reconnect_attempt", 3);
+            var chat = new ChatLog();
+            string locale = "en-US";
+            var local = chat.AddLocalizedSystem(() => message.Format(catalog, locale), 0f);
+            var received = chat.AddSystem(local.Text, 0f);
+
+            Assert.Equal("Reconnecting (attempt 3)", local.Text);
+            locale = "zh-CN";
+            Assert.Equal("正在重连（第 3 次）", local.Text);
+            Assert.Equal("Reconnecting (attempt 3)", received.Text);
         }
 
         [Fact]

@@ -1168,7 +1168,7 @@ namespace InariOnline.Mod
 
             if (!plugin.OnlineEntryAvailable)
             {
-                Box(0f, ref y, W, Danger(Localization.T("gate.online_disabled")), OnlineEntryBlockText(plugin));
+                Box(0f, ref y, W, Danger(Localization.T("gate.online_disabled")), OnlineRuntime.Status);
                 FinishPanel(panel, y, ref _lobbyContentHeight, ref _lobbyScroll);
                 return;
             }
@@ -1230,9 +1230,10 @@ namespace InariOnline.Mod
                 Label(0f, ref y, W, Muted(Localization.T("ui.lobby.join_code_hint")), PanelScale, null, 8f);
                 if (_invalidJoinCode) Label(0f, ref y, W, Danger(Localization.T("error.invalid_join_code")), PanelScale, null, 6f);
 
-                if (!string.IsNullOrEmpty(OnlineRuntime.Status) && OnlineRuntime.Status != "Steam 已就绪")
+                string status = OnlineRuntime.Status;
+                if (!string.IsNullOrEmpty(status) && !OnlineRuntime.IsSteamReadyStatus)
                 {
-                    Box(0f, ref y, W, OnlineRuntime.Busy ? Teal(OnlineRuntime.Status) : OnlineRuntime.Status);
+                    Box(0f, ref y, W, OnlineRuntime.Busy ? Teal(status) : status);
                 }
                 Label(0f, ref y, W, Gold(Localization.T("ui.lobby.search_results", Muted(OnlineRuntime.SearchResults.Count.ToString(CultureInfo.InvariantCulture)))), PanelScale, null, 6f);
                 int shown = 0;
@@ -1788,16 +1789,6 @@ namespace InariOnline.Mod
 
         // ------------------------------------------------------------------ F9 诊断（技术细节都放这里）
 
-        private static string OnlineEntryBlockText(PluginState plugin)
-        {
-            if (!InariOnlinePlugin.Cfg.Enabled.Value) return Localization.T("gate.disabled_in_config");
-            if (plugin.Gate == null) return Localization.T("gate.checking");
-            if (plugin.Gate.Status == VersionGateStatus.ProbeFailed) return Localization.T("gate.probe_failed");
-            if (!plugin.Gate.OnlineAllowed)
-                return Localization.T("gate.unsupported_build", plugin.Gate.Fingerprint?.ShortTag ?? string.Empty);
-            return Localization.T("gate.required_patches_failed");
-        }
-
         private void DrawDiagnostics(int id)
         {
             var t = _theme;
@@ -1864,7 +1855,7 @@ namespace InariOnline.Mod
             }
 
             string steam = OnlineRuntime.Attached ? Success(Localization.T("session.connected")) : Muted(Localization.T("diag.steam_unattached"));
-            string relay = OnlineRuntime.RelayReady ? Success(Localization.T("diag.relay_ready")) : Muted(Localization.T("diag.relay_pending"));
+            string relay = OnlineRuntime.RelayReady ? Success(OnlineRuntime.RelayStatus) : Muted(OnlineRuntime.RelayStatus);
             string tunnel = OnlineRuntime.TunnelReady ? Success(Localization.T("diag.tunnel_ready")) : Muted(Localization.T("diag.tunnel_pending"));
             Box(0f, ref y, W, Localization.T("diag.connection", steam, relay, tunnel, Hex(PixelTheme.ColTeal)),
                 Localization.T("diag.status", OnlineRuntime.Status ?? string.Empty),

@@ -145,7 +145,7 @@ namespace InariOnline.Mod
             _nextCheckpointScan = _nextCheckpointNotice = _nextCatchUpPoll = _nextAvatarSendAt = _nextWipeSend = 0f;
             _lastCatchUpStateSent.Clear();
             ClearCatchUpUi();
-            if (hadCatchUp) { GatherNotice = string.Empty; _gatherNoticeUntil = 0f; }
+            if (hadCatchUp) { _gatherNotice = null; _gatherNoticeUntil = 0f; }
         }
 
         private static void BeginHostNetworkRound()
@@ -643,7 +643,7 @@ namespace InariOnline.Mod
             var reservation = _catchUpEngine.ReserveCatchUpTeleport(player, now, forced);
             if (!reservation.Success)
             {
-                if (pid == 0) SetGatherNotice("当前无法使用追赶传送", 5f);
+                if (pid == 0) SetGatherNotice(Localized("notice.catch_up_unavailable"), 5f);
                 return;
             }
 
@@ -671,7 +671,7 @@ namespace InariOnline.Mod
         {
             if (Role == LobbyRole.Host) HostHandleCatchUpRequest(0);
             else if (TrySendGuestRule(SimpleExtraMessages.CatchUpRequest(_clientSession?.RoundId ?? 0)))
-                SetGatherNotice("正在请求追赶传送到最新重生点……", 3f);
+                SetGatherNotice(Localized("notice.catch_up_requesting"), 3f);
         }
 
         private static void GuestReceiveCatchUp(CatchUpTeleportMsg msg)
