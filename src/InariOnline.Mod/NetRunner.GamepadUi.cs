@@ -77,7 +77,8 @@ namespace InariOnline.Mod
                 }
             }
             if (!input.WasPressed(GamepadAction.Confirm)) return false;
-            QueuePanelInput(panel, null);
+            if (panel == GamepadPanel.Chat) OpenChatInput();
+            else QueuePanelInput(panel, null);
             return true;
         }
 
@@ -230,7 +231,7 @@ namespace InariOnline.Mod
         }
 
         private string GamepadPromptHint(string keyboardHint) => GamepadInput?.IsGamepadUiActive == true
-            ? keyboardHint + LineBreak + Localization.T("input.gamepad_prompt", BindingHint(GamepadAction.Confirm), BindingHint(GamepadAction.Back))
+            ? keyboardHint + LineBreak + Localization.T("input.gamepad_text_open", BindingHint(GamepadAction.Confirm), BindingHint(GamepadAction.Back))
             : keyboardHint;
 
         private static string SettingsTabName(int tab) => tab switch
