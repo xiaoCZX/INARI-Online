@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using InariOnline.Core.Localization;
+using InariOnline.Mod;
 using Xunit;
 
 namespace InariOnline.Tests
@@ -28,7 +29,7 @@ namespace InariOnline.Tests
                 tables.Add(table);
             }
 
-            Assert.Equal(100, tables[0].Strings.Count);
+            Assert.True(tables[0].Strings.Count >= 100);
             Assert.All(tables, table => Assert.Equal(tables[0].Strings.Count, table.Strings.Count));
             var validation = LanguageTableValidator.Validate(tables);
             Assert.True(validation.IsValid, string.Join(Environment.NewLine, validation.Errors));
@@ -77,6 +78,7 @@ namespace InariOnline.Tests
             Assert.Equal("en-US", catalog.ResolveLocale("auto", "english", "ja-JP", available));
             Assert.Equal("ja-JP", catalog.ResolveLocale("auto", "japanese", "en-US", available));
             Assert.Equal("ko-KR", catalog.ResolveLocale("auto", "koreana", "en-US", available));
+            Assert.Equal("ja-JP", catalog.ResolveLocale("auto", "french", "Japanese", available));
             Assert.Equal("zh-CN", catalog.ResolveLocale("auto", "tchinese", "en-US", available));
             Assert.Equal("ja-JP", catalog.ResolveLocale("auto", "new-language", "ja-JP", available));
             Assert.Equal("en-US", catalog.ResolveLocale("auto", "new-language", "unknown", available));
@@ -85,6 +87,39 @@ namespace InariOnline.Tests
 
             var withTraditional = available.Concat(new[] { "zh-TW" }).ToArray();
             Assert.Equal("zh-TW", catalog.ResolveLocale("auto", "tchinese", "en-US", withTraditional));
+        }
+
+        [Fact]
+        public void Auto_Uses_The_First_Available_Game_Steam_Or_System_Language()
+        {
+            var catalog = LoadPackagedCatalog();
+            catalog.Register(CreateLanguage("fr-FR", "Français"));
+            Assert.Equal("ja-JP", catalog.ResolveLocale("Auto", new[] { "ja", "koreana", "English" }));
+            Assert.Equal("fr-FR", catalog.ResolveLocale("Auto", new[] { (string)null, "french", "Korean" }));
+            Assert.Equal("fr-FR", catalog.ResolveLocale("Auto", new[] { "fr", "japanese", "Korean" }));
+            Assert.Equal("ko-KR", catalog.ResolveLocale("Auto", new[] { "de-DE", "german", "Korean" }));
+            Assert.Equal("en-US", catalog.ResolveLocale("Auto", new[] { (string)null, "german", "Unknown" }));
+            Assert.Equal("fr-FR", catalog.ResolveLocale("fr-FR", new[] { "ja", "koreana", "English" }));
+            Assert.Equal("en-US", catalog.ResolveLocale("de-DE", new[] { "ja", "koreana", "English" }));
+        }
+
+        [Fact]
+        public void Language_Choices_Include_Auto_And_Discovered_Display_Names()
+        {
+            var catalog = new LanguageCatalog();
+            catalog.Register(CreateLanguage("fr-FR", "Français"));
+            catalog.Register(CreateLanguage("en-US", "English"));
+            catalog.Register(CreateLanguage("ko-KR", "한국어"));
+            catalog.Register(CreateLanguage("zh-CN", "简体中文"));
+            catalog.Register(CreateLanguage("ja-JP", "日本語"));
+            var choices = LanguageChoice.FromCatalog(catalog, "Auto（跟随游戏）");
+
+            Assert.Equal(new[] { "Auto", "zh-CN", "ja-JP", "ko-KR", "en-US", "fr-FR" }, choices.Select(x => x.Locale));
+            Assert.Equal(new[] { "Auto（跟随游戏）", "简体中文", "日本語", "한국어", "English", "Français" }, choices.Select(x => x.DisplayName));
+            Assert.Equal(0, LanguageChoice.SelectedIndex(choices, " auto ", "fr-FR"));
+            Assert.Equal(5, LanguageChoice.SelectedIndex(choices, "fr-FR", "fr-FR"));
+            Assert.Equal(4, LanguageChoice.SelectedIndex(choices, "de-DE", "en-US"));
+            Assert.Single(LanguageChoice.FromCatalog(new LanguageCatalog(), "Auto"));
         }
 
         [Fact]
@@ -106,6 +141,9 @@ namespace InariOnline.Tests
         public void Missing_Keys_Use_English_Chinese_Then_Key_And_Report_Once()
         {
             var catalog = LoadPackagedCatalog();
+            catalog.Register(new LanguageTable(
+                new LanguageInfo(1, "zh-CN", "简体中文", "test"),
+                new Dictionary<string, string> { ["only.chinese"] = "only Chinese" }));
             int reportCount = 0;
             catalog.MissingKeyReporter = _ => reportCount++;
 
@@ -137,19 +175,20 @@ namespace InariOnline.Tests
 
             var registry = new LanguageRegistry(catalog);
             var languages = registry.GetLanguages();
-            Assert.Equal(4, languages.Count);
+            Assert.All(PackagedLocales, locale => Assert.Contains(languages, info => info.Locale == locale));
             Assert.True(registry.TryGet("ja", out var japanese));
             Assert.Equal("日本語", japanese.DisplayName);
-            Assert.Equal(100, japanese.StringCount);
+            Assert.True(japanese.StringCount >= 100);
         }
+
+        private static LanguageTable CreateLanguage(string locale, string name) =>
+            new LanguageTable(new LanguageInfo(1, locale, name, "test"), new Dictionary<string, string> { ["common.ok"] = name });
 
         private static LanguageCatalog LoadPackagedCatalog()
         {
             var catalog = LanguageCatalog.LoadFromDirectory(LanguageDirectory, out var reports);
-            Assert.Equal(4, reports.Count(report => report.Loaded));
-            catalog.Register(new LanguageTable(
-                new LanguageInfo(1, "zh-CN", "简体中文", "test"),
-                new Dictionary<string, string> { ["only.chinese"] = "only Chinese" }));
+            Assert.All(reports, report => Assert.True(report.Loaded, report.Error));
+            Assert.All(PackagedLocales, locale => Assert.Contains(locale, catalog.AvailableLocales));
             return catalog;
         }
 

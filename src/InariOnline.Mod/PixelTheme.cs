@@ -5,9 +5,9 @@ namespace InariOnline.Mod
 {
     /// <summary>
     /// 像素风 IMGUI 主题：与游戏气质一致的墨色底 + 金/紫描边 + 方角像素边框（9-slice 运行时生成，Point 过滤）。
-    /// 文字由 ZpixBitmapFont 使用预烘焙的 Zpix（最像素）位图图集绘制，不再依赖系统字体。
+    /// 文字由 Zpix 位图图集或当前语言的系统字体绘制。
     /// </summary>
-    public sealed class PixelTheme
+    public sealed class PixelTheme : IDisposable
     {
         public static readonly Color ColInk = new Color32(0x12, 0x10, 0x1A, 0xF2);
         public static readonly Color ColPanel = new Color32(0x1B, 0x17, 0x28, 0xF2);
@@ -41,6 +41,15 @@ namespace InariOnline.Mod
             var t = new PixelTheme();
             t.Build();
             return t;
+        }
+
+        internal void ApplyLanguage() => Text.ApplyLanguage(Localization.CurrentLocale);
+
+        public void Dispose()
+        {
+            Text?.Dispose();
+            foreach (var texture in new[] { _panelTex, _boxTex, _buttonTex, _buttonHoverTex, _buttonActiveTex, _buttonDisabledTex })
+                if (texture != null) UnityEngine.Object.Destroy(texture);
         }
 
         private void Build()

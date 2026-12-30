@@ -344,6 +344,7 @@ namespace InariOnline.Mod
         private void OnGUI()
         {
             if (_theme == null) _theme = PixelTheme.Create();
+            _theme.ApplyLanguage();
             // 记录 IMGUI 坐标系（左上原点，与 _lobbyRect/_settingsRect 同坐标系）下的指针位置，供鼠标劫持命中判定使用
             try
             {
@@ -433,6 +434,8 @@ namespace InariOnline.Mod
             if (Keyboard.current != null) Keyboard.current.onTextInput -= OnPromptTextInput;
             if (_chatDisabledGameInput) { _chatDisabledGameInput = false; SetGameInputable(true); }
         }
+
+        private void OnDestroy() => _theme?.Dispose();
 
         private void SetGameInputable(bool value)
         {
@@ -1381,6 +1384,14 @@ namespace InariOnline.Mod
 
             if (_settingsTab == 0)
             {
+                var languages = Localization.Languages;
+                int languageIndex = Localization.SelectedIndex;
+                if (ChoiceRow(0f, ref y, W, $"语言：{languages[languageIndex].DisplayName}（点击切换）", step) && languages.Count > 1)
+                {
+                    cfg.Language.Value = languages[(languageIndex + 1) % languages.Count].Locale;
+                    Localization.ApplyLanguage();
+                    SaveSettings();
+                }
                 if (ChoiceRow(0f, ref y, W, $"联机面板字号：{PanelScale}x（{(PanelScale == 1 ? "小" : PanelScale == 2 ? "标准" : "大")}）点击切换", step))
                 {
                     cfg.PanelFontScale.Value = cfg.PanelFontScale.Value % 3 + 1;

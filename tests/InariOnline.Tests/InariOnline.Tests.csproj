@@ -14,5 +14,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\InariOnline.Core\InariOnline.Core.csproj" />
     <ProjectReference Include="..\..\src\InariOnline.Transport\InariOnline.Transport.csproj" />
+    <Compile Include="..\..\src\InariOnline.Mod\FontPolicy.cs" Link="FontPolicy.cs" />
+    <Compile Include="..\..\src\InariOnline.Mod\LanguageChoice.cs" Link="LanguageChoice.cs" />
   </ItemGroup>
 </Project>

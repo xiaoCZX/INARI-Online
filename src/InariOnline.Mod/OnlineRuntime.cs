@@ -2049,6 +2049,7 @@ namespace InariOnline.Mod
                 Status = "Steam 已就绪";
                 InariOnlinePlugin.Log.LogInfo($"[Online] Steam 已附着：appId={SteamGateway.AppId} overlay={SteamGateway.IsOverlayEnabled} relay={relayText}");
                 Attached = true;
+                Localization.ApplyLanguage();
                 ParseLaunchArgsOnce();
             }
             catch (Exception ex)
