@@ -30,8 +30,8 @@ namespace InariOnline.Tests
         {
             using (var h = new SessionHarness())
             {
-                Assert.Equal(21, ProtocolConstants.Version);
-                var c = h.AddClient(1, o => o.ProtocolVersion = 20);
+                Assert.Equal(22, ProtocolConstants.Version);
+                var c = h.AddClient(1, o => o.ProtocolVersion = 21);
                 Assert.Equal(SessionState.Closed, c.Session.State);
                 Assert.Contains("VersionMismatch", c.Game.Ended.Single().Message);
                 Assert.Empty(h.HostGame.Joined);

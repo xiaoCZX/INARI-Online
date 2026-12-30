@@ -419,7 +419,7 @@ namespace InariOnline.Mod
 
         private static void GuestReceiveCutscene(CutsceneSyncMsg msg)
         {
-            if (!RoomCoopCutscene || _pendingHostMigrating != null || _migrationWaiting || msg.SyncId == 0 || string.IsNullOrWhiteSpace(msg.Key)) return;
+            if (!RoomCoopCutscene || _migrationWaiting || msg.SyncId == 0 || string.IsNullOrWhiteSpace(msg.Key)) return;
             if (_finishedGuestCutscenes.TryGetValue(msg.Key, out uint finished) && msg.SyncId <= finished)
             {
                 if (msg.Action == CutsceneSyncMsg.Play && msg.SyncId == finished && CutsceneSync.HasConfirmed(msg.Key))
@@ -496,7 +496,7 @@ namespace InariOnline.Mod
 
         private static bool TrySendGuestRule(byte[] data, bool warn = true)
         {
-            if (_clientSession?.State != SessionState.InGame || _clientHostPeer == null) return false;
+            if (_clientSession?.State != SessionState.InGame || _clientAdapter?.IsConnected != true) return false;
             try { _clientSession.SendControl(data); return true; }
             catch (Exception ex)
             {

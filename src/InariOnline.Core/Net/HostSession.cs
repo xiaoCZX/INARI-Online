@@ -22,11 +22,14 @@ namespace InariOnline.Core.Net
         public Func<float> CombatAttackPower;
         /// <summary>房间密码校验值；非空时 JoinRequest 必须携带匹配的 PasswordProof。</summary>
         public byte[] RequiredPasswordProof = Array.Empty<byte>();
+        public LobbyAdmission Admission;
     }
 
     public sealed class HostPeerState
     {
         public byte PlayerId;
+        public HostConnection Connection { get; internal set; }
+        public ulong SteamId => Connection.SteamId;
         public bool Connected = true;
         public bool Joined;
         public bool Ready;
@@ -67,9 +70,11 @@ namespace InariOnline.Core.Net
     public sealed class HostSession
     {
         private readonly IPacketTransport _transport;
+        private readonly IHostPacketTransport _hostTransport;
         private readonly IHostGame _game;
         private readonly HostOptions _options;
         private readonly Dictionary<byte, HostPeerState> _peers = new Dictionary<byte, HostPeerState>();
+        private readonly ulong[] _latestGeneration = new ulong[byte.MaxValue + 1];
         private readonly byte[] _tokenScratch = new byte[16];
         private float _clock;
         private float _tickAccumulator;
@@ -83,6 +88,7 @@ namespace InariOnline.Core.Net
         private byte _loadMode;
         private bool _disposed;
         private uint _combatRound, _combatConnection, _combatScene, _combatVisit, _combatSequence;
+        private ulong _legacyGeneration;
 
         private sealed class PeerRate
         {
@@ -141,18 +147,36 @@ namespace InariOnline.Core.Net
         public HostSession(IPacketTransport transport, IHostGame game, HostOptions options)
         {
             _transport = transport ?? throw new ArgumentNullException(nameof(transport));
+            _hostTransport = transport as IHostPacketTransport;
             _game = game ?? throw new ArgumentNullException(nameof(game));
             _options = options ?? new HostOptions();
             if (_options.Rules == null) _options.Rules = new SessionRules();
-            if (_options.Rules.MaxPlayers == 0) _options.Rules.MaxPlayers = _options.MaxPlayers;
+            _options.Rules.MaxPlayers = _options.MaxPlayers;
             if (_options.TickRate < 10 || _options.TickRate > 120) _options.TickRate = 60;
             if (_options.SnapshotHz < 1 || _options.SnapshotHz > _options.TickRate) _options.SnapshotHz = 20;
-            _transport.PeerConnected += OnPeerConnected;
-            _transport.PeerDisconnected += OnPeerDisconnected;
-            _transport.PacketReceived += OnPacketReceived;
+            if (_hostTransport != null)
+            {
+                _hostTransport.ConnectionOpened += OnConnectionOpened;
+                _hostTransport.ConnectionClosed += OnConnectionClosed;
+                _hostTransport.ConnectionPacketReceived += OnConnectionPacket;
+            }
+            else
+            {
+                _transport.PeerConnected += OnPeerConnected;
+                _transport.PeerDisconnected += OnPeerDisconnected;
+                _transport.PacketReceived += OnPacketReceived;
+            }
         }
 
         public bool TryGetPeer(byte playerId, out HostPeerState peer) => _peers.TryGetValue(playerId, out peer);
+
+        public HostPeerState FindMigrationCandidate(Func<ulong, bool> canHost)
+        {
+            for (byte id = 1; id < _options.MaxPlayers; id++)
+                if (_peers.TryGetValue(id, out var peer) && peer.Joined && peer.Connected && peer.SteamId != 0 && canHost(peer.SteamId))
+                    return peer;
+            return null;
+        }
 
         private bool TryGetRoundPeer(byte peerId, uint roundId, out HostPeerState peer) =>
             _peers.TryGetValue(peerId, out peer) && peer.Joined && peer.Connected &&
@@ -160,17 +184,25 @@ namespace InariOnline.Core.Net
 
         // ------------------------------------------------------------------ 传输事件
 
-        private void OnPeerConnected(byte peerId)
+        private void OnPeerConnected(byte peerId) => OnConnectionOpened(new HostConnection(peerId, 0, ++_legacyGeneration, 0));
+
+        private void OnConnectionOpened(HostConnection connection)
         {
-            if (!_peers.TryGetValue(peerId, out var peer))
-            {
-                peer = new HostPeerState { PlayerId = peerId };
-                _peers[peerId] = peer;
-            }
-            peer.Connected = true;
-            peer.KickedOrLeft = 0;
-            peer.KickedDisconnectAt = -1f;
-            _rates.Remove(peerId);
+            if (_latestGeneration[connection.PlayerId] >= connection.Generation) return;
+            _latestGeneration[connection.PlayerId] = connection.Generation;
+            if (_peers.TryGetValue(connection.PlayerId, out var previous)) RemovePeer(previous, DisconnectReasonCode.TransportClosed);
+            _peers[connection.PlayerId] = new HostPeerState { PlayerId = connection.PlayerId, Connection = connection };
+        }
+
+        private void OnConnectionClosed(HostConnection connection, DisconnectReasonCode reason)
+        {
+            if (_peers.TryGetValue(connection.PlayerId, out var peer) && peer.Connection.Matches(connection)) RemovePeer(peer, reason);
+        }
+
+        private void OnConnectionPacket(HostConnection connection, PacketChannel channel, byte[] payload)
+        {
+            if (_peers.TryGetValue(connection.PlayerId, out var peer) && peer.Connection.Matches(connection))
+                OnPacketReceived(connection.PlayerId, channel, payload);
         }
 
         private PeerRate RateFor(byte peerId)
@@ -197,21 +229,38 @@ namespace InariOnline.Core.Net
 
         private void OnPeerDisconnected(byte peerId, DisconnectReasonCode reason)
         {
-            if (!_peers.TryGetValue(peerId, out var peer)) return;
+            if (_peers.TryGetValue(peerId, out var peer)) RemovePeer(peer, reason);
+        }
+
+        private void RemovePeer(HostPeerState peer, DisconnectReasonCode reason)
+        {
+            byte peerId = peer.PlayerId;
             peer.Connected = false;
-            if (!peer.Joined) return;
-            peer.Joined = false;
-            _game.OnPlayerLeft(peerId, reason);
-            PlayerLeft?.Invoke(peerId, reason);
-            if (State == SessionState.Loading && AllJoinedLoaded())
+            bool wasJoined = peer.Joined;
+            try
             {
-                StartSession();
+                if (wasJoined)
+                {
+                    peer.Joined = false;
+                    try { _game.OnPlayerLeft(peerId, reason); }
+                    finally { PlayerLeft?.Invoke(peerId, reason); }
+                    if (State == SessionState.Loading && AllJoinedLoaded()) StartSession();
+                }
+            }
+            finally
+            {
+                if (_peers.TryGetValue(peerId, out var current) && ReferenceEquals(peer, current))
+                {
+                    _peers.Remove(peerId);
+                    _rates.Remove(peerId);
+                }
             }
         }
 
         private void OnPacketReceived(byte peerId, PacketChannel channel, byte[] payload)
         {
             if (_disposed || payload == null || payload.Length == 0) { InvalidPackets++; return; }
+            if (!_peers.TryGetValue(peerId, out var peer) || !peer.Connected) return;
             var rate = RateFor(peerId);
             switch (channel)
             {
@@ -541,7 +590,13 @@ namespace InariOnline.Core.Net
                 RejectJoin(peerId, JoinRejectReason.GameBuildMismatch, $"game build {req.GameBuildHash:x8} != {_options.GameBuildHash:x8}");
                 return;
             }
-            if (_options.RequiredPasswordProof != null && _options.RequiredPasswordProof.Length > 0 &&
+            var admissionRejection = _options.Admission?.ValidateJoin(peer.Connection, req);
+            if (admissionRejection.HasValue)
+            {
+                RejectJoin(peerId, admissionRejection.Value, "lobby admission denied");
+                return;
+            }
+            if (_options.Admission == null && _options.RequiredPasswordProof != null && _options.RequiredPasswordProof.Length > 0 &&
                 !RoomPassword.ProofEquals(req.PasswordProof, _options.RequiredPasswordProof))
             {
                 RejectJoin(peerId, JoinRejectReason.InvalidPassword, "room password required");
@@ -572,6 +627,8 @@ namespace InariOnline.Core.Net
             peer.Loaded = false;
             peer.Input.StaleAfterSeconds = _options.InputStaleSeconds;
             _game.OnPlayerJoined(peerId);
+            _options.Admission?.Joined(peer.Connection);
+            _hostTransport?.CompleteJoin(peer.Connection);
 
             var accepted = new JoinAcceptedMsg
             {
@@ -595,6 +652,11 @@ namespace InariOnline.Core.Net
 
         private void RejectJoin(byte peerId, JoinRejectReason reason, string message)
         {
+            if (_hostTransport != null && _peers.TryGetValue(peerId, out var peer))
+            {
+                _hostTransport.RejectJoin(peer.Connection, reason, message);
+                return;
+            }
             var frame = new JoinRejectedMsg { Reason = reason, Message = message };
             var bytes = frame.Encode();
             _transport.Send(peerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, bytes);
@@ -602,18 +664,26 @@ namespace InariOnline.Core.Net
 
         // ------------------------------------------------------------------ 房主 API
 
-        public void SetRules(SessionRules rules) => _options.Rules = rules ?? new SessionRules();
+        public void SetRules(SessionRules rules)
+        {
+            _options.Rules = rules ?? new SessionRules();
+            _options.Rules.MaxPlayers = _options.MaxPlayers;
+        }
 
         /// <summary>把最新房间规则立即广播给所有已加入客人。</summary>
         public void BroadcastRulesUpdate(SessionRules rules)
         {
-            if (rules != null) _options.Rules = rules;
+            if (rules != null) SetRules(rules);
             if (State == SessionState.Closed) return;
             var bytes = new RulesUpdateMsg { Rules = _options.Rules }.Encode();
             Broadcast(PacketChannel.Control, PacketDelivery.ReliableOrdered, bytes);
         }
 
-        public void SetRequiredPasswordProof(byte[] proof) => _options.RequiredPasswordProof = proof ?? Array.Empty<byte>();
+        public void SetRequiredPasswordProof(byte[] proof)
+        {
+            _options.RequiredPasswordProof = proof ?? Array.Empty<byte>();
+            _options.Admission?.SetPassword(proof);
+        }
 
         /// <summary>开始加载场景：Lobby → Loading，广播 BeginLoad；所有已加入客人 LoadComplete 后自动 StartSession。</summary>
         public bool BeginLoad(string sceneId, byte mode = 0)
@@ -734,6 +804,11 @@ namespace InariOnline.Core.Net
 
         private void KickInternal(HostPeerState peer, string reason, JoinRejectReason code)
         {
+            if (_hostTransport != null)
+            {
+                _transport.DisconnectPeer(peer.PlayerId, DisconnectReasonCode.Kicked);
+                return;
+            }
             var kick = new KickMsg { PlayerId = peer.PlayerId, Reason = (byte)code, Message = reason ?? string.Empty };
             Send(peer.PlayerId, PacketChannel.Control, PacketDelivery.ReliableOrdered, kick.Encode());
             peer.Joined = false;
@@ -815,6 +890,11 @@ namespace InariOnline.Core.Net
             {
                 if (_peers.TryGetValue(id, out var p) && p.Joined)
                 {
+                    if (_hostTransport != null)
+                    {
+                        _transport.DisconnectPeer(id, DisconnectReasonCode.SessionEnded);
+                        continue;
+                    }
                     p.Joined = false;
                     _transport.DisconnectPeer(id, DisconnectReasonCode.SessionEnded);
                     _game.OnPlayerLeft(id, DisconnectReasonCode.SessionEnded);
@@ -829,15 +909,18 @@ namespace InariOnline.Core.Net
         {
             if (_disposed || dtSeconds <= 0f) return;
             _clock += dtSeconds;
+            List<byte> kicked = null;
             foreach (var kv in _peers)
             {
                 var kp = kv.Value;
                 if (kp.KickedDisconnectAt >= 0f && _clock >= kp.KickedDisconnectAt)
                 {
                     kp.KickedDisconnectAt = -1f;
-                    try { _transport.DisconnectPeer(kp.PlayerId, DisconnectReasonCode.Kicked); } catch (Exception) { }
+                    (kicked ??= new List<byte>()).Add(kp.PlayerId);
                 }
             }
+            if (kicked != null)
+                foreach (byte id in kicked) _transport.DisconnectPeer(id, DisconnectReasonCode.Kicked);
 
             if (State == SessionState.Loading && _clock - _loadStartedAt > _options.LoadTimeoutSeconds)
             {
@@ -992,9 +1075,18 @@ namespace InariOnline.Core.Net
             if (_disposed) return;
             _disposed = true;
             _rates.Clear();
-            _transport.PeerConnected -= OnPeerConnected;
-            _transport.PeerDisconnected -= OnPeerDisconnected;
-            _transport.PacketReceived -= OnPacketReceived;
+            if (_hostTransport != null)
+            {
+                _hostTransport.ConnectionOpened -= OnConnectionOpened;
+                _hostTransport.ConnectionClosed -= OnConnectionClosed;
+                _hostTransport.ConnectionPacketReceived -= OnConnectionPacket;
+            }
+            else
+            {
+                _transport.PeerConnected -= OnPeerConnected;
+                _transport.PeerDisconnected -= OnPeerDisconnected;
+                _transport.PacketReceived -= OnPacketReceived;
+            }
         }
     }
 }

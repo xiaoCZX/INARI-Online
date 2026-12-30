@@ -4,7 +4,7 @@ using System.Text;
 
 namespace InariOnline.Core.Protocol
 {
-    /// <summary>房间密码校验值：SHA256(UTF8(password) + nonce(8字节小端)) 的前 8 字节（十六进制 16 位写入大厅 io_pw）。</summary>
+    /// <summary>房间密码校验值为 SHA256(UTF8(password) + 大厅密码盐) 的前 8 字节。迁移后沿用同一个盐。</summary>
     public static class RoomPassword
     {
         public const int ProofBytes = 8;

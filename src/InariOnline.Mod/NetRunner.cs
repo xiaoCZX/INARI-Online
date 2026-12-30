@@ -3,12 +3,14 @@ using System.Collections.Generic;
 using System.Globalization;
 using InariOnline.Core.GameBuild;
 using InariOnline.Core.Input;
+using InariOnline.Core.Net;
 using InariOnline.Core.Protocol;
 using InariOnline.Core.Rules;
 using InariOnline.Game;
 using InariOnline.Game.Coop;
 using InariOnline.Game.Input;
 using InariOnline.Steam;
+using InariOnline.Transport;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using UnityEngine.InputSystem.LowLevel;
@@ -41,6 +43,7 @@ namespace InariOnline.Mod
         private float WinW => ContentW + 2f * GroupX + ScrollbarWidth;
 
         private bool _showOverlay;
+        private JoinApproval _displayedJoinRequest;
         private int _f8Mode; // 0=隐藏 1=房间面板 2=留言板
         private bool _showFriendList;
         private bool _chatInputActive;
@@ -80,6 +83,8 @@ namespace InariOnline.Mod
         internal static GamepadInputService GamepadInput { get; private set; }
         private bool TextInputOpen => _promptActive || _chatInputActive;
         private bool GamepadPanelOpen => _f8Mode != 0 || _showOverlay || TextInputOpen;
+        private JoinApproval GamepadJoinRequest => _displayedJoinRequest != null &&
+            ReferenceEquals(_displayedJoinRequest, OnlineRuntime.PendingJoinRequest) ? _displayedJoinRequest : null;
         private bool GamepadGatherAvailable => _f8Mode != 1 && _f8Mode != 3 && OnlineRuntime.PendingInvite != null &&
             Time.unscaledTime < OnlineRuntime.PendingInviteDeadline && OnlineRuntime.LocalInGameplay;
 
@@ -109,9 +114,8 @@ namespace InariOnline.Mod
             }
             try
             {
-                OnlineRuntime.JoinPasswordPrompt = (lobbyId, message) =>
+                OnlineRuntime.JoinPasswordPrompt = (lobbyId, incorrect) =>
                 {
-                    bool incorrect = message?.Contains("密码错误", StringComparison.Ordinal) == true;
                     OpenPrompt(() => incorrect ? Localization.T("prompt.retry_room_password") : Localization.T("ui.launcher.enter_room_password"),
                         true, pwd => OnlineRuntime.JoinFromUi(lobbyId, pwd));
                 };
@@ -346,10 +350,10 @@ namespace InariOnline.Mod
                     // Q 快捷键：收到召集时 Q = 同意前往；自己在 BOSS 战中时 Q = 发起召集（F8 面板/设置页/聊天输入时无效）
                     if (kb.qKey.wasPressedThisFrame && _f8Mode != 1 && _f8Mode != 3) TryQuickGatherKey();
                     // 房主处理被踢客人加入申请：Y 同意 / N 拒绝（10 秒有效；聊天输入/弹窗时不触发）
-                    if (OnlineRuntime.HasPendingJoinRequest)
+                    if (_displayedJoinRequest != null)
                     {
-                        if (kb.yKey.wasPressedThisFrame) OnlineRuntime.RespondJoinRequestFromUi(true);
-                        else if (kb.nKey.wasPressedThisFrame) OnlineRuntime.RespondJoinRequestFromUi(false);
+                        if (kb.yKey.wasPressedThisFrame) OnlineRuntime.RespondJoinRequestFromUi(_displayedJoinRequest, true);
+                        else if (kb.nKey.wasPressedThisFrame) OnlineRuntime.RespondJoinRequestFromUi(_displayedJoinRequest, false);
                     }
                 }
             }
@@ -381,7 +385,7 @@ namespace InariOnline.Mod
             return action switch
             {
                 GamepadAction.PanelToggle or GamepadAction.Diagnostics => true,
-                GamepadAction.JoinRequestApprove or GamepadAction.JoinRequestReject => OnlineRuntime.HasPendingJoinRequest,
+                GamepadAction.JoinRequestApprove or GamepadAction.JoinRequestReject => GamepadJoinRequest != null,
                 GamepadAction.GatherAccept => GamepadGatherAvailable,
                 GamepadAction.VoicePushToTalk or GamepadAction.SelfMute => !GamepadPanelOpen,
                 _ => GamepadPanelOpen
@@ -420,10 +424,11 @@ namespace InariOnline.Mod
             }
 
             // The default North binding is shared. One press handles the visible join request first.
-            if (OnlineRuntime.HasPendingJoinRequest)
+            var joinRequest = GamepadJoinRequest;
+            if (joinRequest != null)
             {
-                if (input.WasPressed(GamepadAction.JoinRequestApprove)) { OnlineRuntime.RespondJoinRequestFromUi(true); return; }
-                if (input.WasPressed(GamepadAction.JoinRequestReject)) { OnlineRuntime.RespondJoinRequestFromUi(false); return; }
+                if (input.WasPressed(GamepadAction.JoinRequestApprove)) { OnlineRuntime.RespondJoinRequestFromUi(joinRequest, true); return; }
+                if (input.WasPressed(GamepadAction.JoinRequestReject)) { OnlineRuntime.RespondJoinRequestFromUi(joinRequest, false); return; }
             }
             if (GamepadGatherAvailable && input.WasPressed(GamepadAction.GatherAccept)) OnlineRuntime.RespondInviteFromUi(true);
         }
@@ -968,9 +973,12 @@ namespace InariOnline.Mod
 
         private void DrawJoinRequestHud(float respawnHudHeight)
         {
-            if (!OnlineRuntime.HasPendingJoinRequest) return;
+            if (Event.current.type == EventType.Repaint) _displayedJoinRequest = OnlineRuntime.PendingJoinRequest;
+            var request = _displayedJoinRequest;
+            if (request == null) return;
             float u = U;
-            string prompt = Localization.T("hud.join_request", OnlineRuntime.PendingJoinRequestName, Number(OnlineRuntime.PendingJoinRequestRemaining),
+            string remaining = Math.Max(0, request.Deadline - Time.unscaledTime).ToString("0", CultureInfo.InvariantCulture);
+            string prompt = Localization.T("hud.join_request", SteamGateway.GetPersonaName(request.SteamId), remaining,
                 Hex(PixelTheme.ColGold), Hex(PixelTheme.ColDanger), LineBreak);
             float w = Mathf.Min(620f * u, Mathf.Max(240f, Screen.width - 40f));
             float x = (Screen.width - w) * 0.5f;
@@ -979,7 +987,7 @@ namespace InariOnline.Mod
             if (respawnHudHeight > 0f) y += respawnHudHeight + 8f * u;
             string approve = Localization.T("ui.with_shortcut", Localization.T("ui.lobby.approve"), "Y");
             string deny = Localization.T("ui.with_shortcut", Localization.T("ui.lobby.deny"), "N");
-            DrawHudPrompt(x, y, w, prompt, approve, deny, OnlineRuntime.RespondJoinRequestFromUi);
+            DrawHudPrompt(x, y, w, prompt, approve, deny, accept => OnlineRuntime.RespondJoinRequestFromUi(request, accept));
         }
 
         private float DrawHudPrompt(float x, float y, float width, string prompt, string approve, string deny, Action<bool> respond)
@@ -1732,7 +1740,8 @@ namespace InariOnline.Mod
                         () => { cfg.BalancePoisePerExtraPlayer.Value = Mathf.Max(0f, cfg.BalancePoisePerExtraPlayer.Value - 5f); SaveSettings(); },
                         () => { cfg.BalancePoisePerExtraPlayer.Value = Mathf.Min(1000f, cfg.BalancePoisePerExtraPlayer.Value + 5f); SaveSettings(); });
                 }
-                Label(0f, ref y, W, Muted(Localization.T("settings.balance.effect", DescribeBalance(cfg.BuildBalanceOptions(), cfg.MaxPlayers.Value))), PanelScale, null, 6f);
+                var roomRules = OnlineRuntime.DisplayRoomRules;
+                Label(0f, ref y, W, Muted(Localization.T("settings.balance.effect", DescribeBalance(roomRules.ToBalance(), roomRules.MaxPlayers))), PanelScale, null, 6f);
             }
             else if (_settingsTab == 3)
             {
@@ -1855,10 +1864,19 @@ namespace InariOnline.Mod
                 CoopNetRole.Guest => Localization.T("common.guest"),
                 _ => Localization.T("diag.offline")
             };
-            Label(0f, ref y, W, Localization.T("diag.heading", PluginInfo.Version, PluginInfo.ProtocolVersion, Gold(role)), PanelScale, null, 8f);
+            Label(0f, ref y, W, Localization.T("diag.heading", PluginInfo.Version, PluginInfo.ProtocolVersion, Gold(role), PumpProtocol.Version), PanelScale, null, 8f);
             var input = GamepadInput;
             if (input != null)
-                Label(0f, ref y, W, $"Input: {input.CurrentDevice} | Gamepad: {input.HasGamepad} | Conflicts: {input.ConflictCount}", PanelScale, null, 4f);
+            {
+                string device = input.CurrentDevice switch
+                {
+                    InputDeviceKind.KeyboardMouse => Localization.T("input.keyboard_mouse"),
+                    InputDeviceKind.Gamepad => Localization.T("input.gamepad"),
+                    _ => Localization.T("input.unknown")
+                };
+                string connection = input.HasGamepad ? Localization.T("session.connected") : Localization.T("session.disconnected");
+                Label(0f, ref y, W, Localization.T("diag.input_devices", device, connection, input.ConflictCount), PanelScale, null, 4f);
+            }
 
             var gate = plugin.Gate;
             if (gate != null)
@@ -1901,23 +1919,24 @@ namespace InariOnline.Mod
                 Localization.T("diag.status", OnlineRuntime.Status ?? string.Empty),
                 string.IsNullOrEmpty(OnlineRuntime.TunnelInfo) ? Dim(" ") : OnlineRuntime.TunnelInfo);
 
-            string penalty = cfg.DeathPenaltyEnabled.Value
-                ? Localization.T("diag.death_penalty", Number(cfg.DeathPenaltyBaseSeconds.Value, "0.#"),
-                    Number(cfg.DeathPenaltyIncrementSeconds.Value, "0.#"), Number(cfg.DeathPenaltyMaxSeconds.Value, "0.#"))
+            var roomRules = OnlineRuntime.DisplayRoomRules;
+            string penalty = roomRules.DeathPenaltyEnabled
+                ? Localization.T("diag.death_penalty", Number(roomRules.DeathPenaltyBaseSeconds, "0.#"),
+                    Number(roomRules.DeathPenaltyIncrementSeconds, "0.#"), Number(roomRules.DeathPenaltyMaxSeconds, "0.#"))
                 : Localization.T("diag.no_death_penalty");
-            string limit = cfg.CatchUpLimit.Value switch
+            string limit = roomRules.CatchUpLimitMode switch
             {
-                CatchUpLimitMode.PerHour => Localization.T("diag.catch_up_per_hour", cfg.CatchUpPerHourLimit.Value),
-                CatchUpLimitMode.PerSave => Localization.T("diag.catch_up_per_save", cfg.CatchUpPerSaveLimit.Value),
+                CatchUpLimitMode.PerHour => Localization.T("diag.catch_up_per_hour", roomRules.CatchUpPerHourLimit),
+                CatchUpLimitMode.PerSave => Localization.T("diag.catch_up_per_save", roomRules.CatchUpPerSaveLimit),
                 _ => Localization.T("common.unlimited")
             };
-            string forced = cfg.ForceTeleportEnabled.Value
-                ? Localization.T("diag.forced_on", cfg.ForceTeleportGapThreshold.Value, Number(cfg.ForceTeleportCountdownSeconds.Value, "0.#"))
+            string forced = roomRules.ForceTeleportEnabled
+                ? Localization.T("diag.forced_on", roomRules.ForceTeleportGapThreshold, Number(roomRules.ForceTeleportCountdownSeconds, "0.#"))
                 : Localization.T("common.off");
             Box(0f, ref y, W,
-                Localization.T("diag.death_rule", (int)cfg.DeathMode.Value, penalty, Hex(PixelTheme.ColGold)),
-                Localization.T("diag.catch_up_rule", OnOff(cfg.CatchUpEnabled.Value), cfg.CatchUpGapThreshold.Value, limit, forced),
-                Localization.T("diag.balance_rule", DescribeBalance(cfg.BuildBalanceOptions(), cfg.MaxPlayers.Value)),
+                Localization.T("diag.death_rule", (int)roomRules.DeathMode, penalty, Hex(PixelTheme.ColGold)),
+                Localization.T("diag.catch_up_rule", OnOff(roomRules.CatchUpEnabled), roomRules.CatchUpGapThreshold, limit, forced),
+                Localization.T("diag.balance_rule", DescribeBalance(roomRules.ToBalance(), roomRules.MaxPlayers)),
                 Localization.T("diag.story_rule", OnOff(cfg.SyncStoryWithHost.Value), OnOff(OnlineRuntime.RoomCoopCutscene)),
                 Localization.T("diag.mark_ownership", OnOff(CoopRuntime.AuthoritativeMarkRules), CoopRuntime.Marks.GetAllOwners().Count));
 

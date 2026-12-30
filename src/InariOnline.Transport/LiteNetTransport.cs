@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using InariOnline.Core.Protocol;
 using LiteNetLib;
 using LiteNetLib.Utils;
@@ -56,12 +58,20 @@ namespace InariOnline.Transport
     /// </summary>
     public sealed class LiteNetTransport : INetEventListener, ITransport
     {
+        internal sealed class PeerComparer : IEqualityComparer<NetPeer>
+        {
+            public static readonly PeerComparer Instance = new PeerComparer();
+            public bool Equals(NetPeer a, NetPeer b) => ReferenceEquals(a, b);
+            public int GetHashCode(NetPeer peer) => RuntimeHelpers.GetHashCode(peer);
+        }
+
         public const int Mtu = 1024;
         public const byte ChannelCount = 7; // Control/Events/Snapshots/Input/Baseline/Avatar/Voice
 
         private NetManager _net;
         private IPeerTokenSource _tokens;
         private NetPeer _pendingClientPeer;
+        private readonly Dictionary<NetPeer, string> _acceptedTokens = new Dictionary<NetPeer, string>(PeerComparer.Instance);
         private bool _disposed;
 
         public bool IsHost { get; private set; }
@@ -131,6 +141,22 @@ namespace InariOnline.Transport
             _net.PollEvents();
         }
 
+        internal bool IsCurrentClientPeer(NetPeer peer) => peer != null && ReferenceEquals(_pendingClientPeer, peer);
+        internal bool TryGetAcceptedToken(NetPeer peer, out string token) => _acceptedTokens.TryGetValue(peer, out token);
+
+        internal void Disconnect(NetPeer peer)
+        {
+            _acceptedTokens.Remove(peer);
+            _net?.DisconnectPeerForce(peer);
+        }
+
+        internal void DisconnectClient()
+        {
+            var peer = _pendingClientPeer;
+            _pendingClientPeer = null;
+            if (peer != null) Disconnect(peer);
+        }
+
         public void Send(NetPeer peer, TransportChannel channel, TransportDelivery delivery, byte[] data, int offset, int length)
         {
             if (_disposed || _net == null) return;
@@ -151,6 +177,8 @@ namespace InariOnline.Transport
             if (_net == null) return;
             try { _net.Stop(); } catch { /* ignore */ }
             _net = null;
+            _pendingClientPeer = null;
+            _acceptedTokens.Clear();
         }
 
         public void Dispose()
@@ -186,6 +214,7 @@ namespace InariOnline.Transport
 
         void INetEventListener.OnPeerDisconnected(NetPeer peer, DisconnectInfo disconnectInfo)
         {
+            if (peer != null) _acceptedTokens.Remove(peer);
             PeerDisconnected?.Invoke(peer, disconnectInfo.Reason);
         }
 
@@ -224,7 +253,8 @@ namespace InariOnline.Transport
             {
                 if (_tokens.TryGetToken(request.RemoteEndPoint, out var token) && !string.IsNullOrEmpty(token))
                 {
-                    request.AcceptIfKey(token);
+                    var peer = request.AcceptIfKey(token);
+                    if (peer != null) _acceptedTokens[peer] = token;
                 }
                 else
                 {

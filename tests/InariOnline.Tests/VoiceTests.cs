@@ -407,9 +407,10 @@ namespace InariOnline.Tests
         [InlineData(18)]
         [InlineData(19)]
         [InlineData(20)]
+        [InlineData(21)]
         public void Older_Protocol_Is_Rejected(byte version)
         {
-            Assert.Equal((byte)21, ProtocolConstants.Version);
+            Assert.Equal((byte)22, ProtocolConstants.Version);
             using var h = new SessionHarness();
             var client = h.AddClient(1, options => options.ProtocolVersion = version);
             Assert.Equal(SessionState.Closed, client.Session.State);

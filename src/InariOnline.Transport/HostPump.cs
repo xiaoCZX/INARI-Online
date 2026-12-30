@@ -1,247 +1,279 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
+using InariOnline.Core.Net;
+using InariOnline.Core.Protocol;
 
 namespace InariOnline.Transport
 {
-    /// <summary>
-    /// 房主侧回环数据报泵：
-    /// - 监听 SNS 连接；通过 PumpHello/PumpWelcome 可靠握手校验并分配 PlayerId 与 pumpToken；
-    /// - 为每个通过握手的客人创建一个独立的 127.0.0.1:0 UDP socket 去和本机 LiteNetLib 监听端口通信，
-    ///   这样 LiteNetLib 看到的每个 NetPeer 都有唯一的回环源端口；
-    /// - SNS 收到的数据报 → 对应客人的回环 socket → LiteNetLib；
-    ///   LiteNetLib 回发的数据报 → 对应回环 socket → SNS 不可靠消息。
-    /// 所有方法必须在同一线程调用（主线程 Poll 或专用泵线程，二选一）。
-    /// </summary>
+    /// <summary>同一线程驱动 SNS 与每位客人的独立回环 UDP 隧道。</summary>
     public sealed class HostPump : IPeerTokenSource, IDisposable
     {
-        private sealed class Tunnel
-        {
-            public LinkState State;
-            public PlayerIdValue PlayerId;
-            public ulong RemoteSteamId;
-            public string Token;
-            public Socket Loopback;
-            public IPEndPoint LoopbackEndPoint;
-            public IPEndPoint LnlEndPoint;
-            public bool OpenNotified;
-        }
-
         private sealed class LinkState
         {
             public ISnsLink Link;
-            public Tunnel Tunnel;
+            public double Deadline;
+            public int BytesRemaining;
             public bool Dead;
+            public bool Joined;
+            public HostConnection Connection;
+            public string Token;
+            public Socket Loopback;
+            public IPEndPoint EndPoint;
         }
 
         private readonly ISnsLinkListener _listener;
         private readonly IPumpHandshakeValidator _validator;
-        private readonly int _maxPlayers;
+        private readonly Func<double> _now;
         private readonly List<LinkState> _links = new List<LinkState>();
-        private readonly Dictionary<IPEndPoint, Tunnel> _tunnelsByEndPoint = new Dictionary<IPEndPoint, Tunnel>();
-        private readonly Dictionary<ulong, Tunnel> _tunnelsByConn = new Dictionary<ulong, Tunnel>();
-        private readonly byte[] _snsBuffer = new byte[2048];
-        private readonly byte[] _loopBuffer = new byte[2048];
-        private IPEndPoint _lnlEndPoint;
+        private readonly Dictionary<IPEndPoint, LinkState> _endpoints = new Dictionary<IPEndPoint, LinkState>();
+        private readonly LinkState[] _slots;
+        private readonly byte[] _snsBuffer = new byte[PumpProtocol.MaxDatagramBytes];
+        private readonly byte[] _loopBuffer = new byte[PumpProtocol.MaxDatagramBytes + 1];
+        private ulong _generation;
         private bool _disposed;
 
         public TunnelMetrics Metrics { get; } = new TunnelMetrics();
-        public int ActiveTunnelCount => _tunnelsByConn.Count;
-        public IPEndPoint LiteNetEndPoint => _lnlEndPoint;
+        public int ActiveTunnelCount { get; private set; }
+        public IPEndPoint LiteNetEndPoint { get; private set; }
 
         public event Action<PlayerIdValue, ulong> PeerOpened;
         public event Action<PlayerIdValue, ulong, string> PeerClosed;
         public event Action<ulong, PumpRejectReason> HandshakeRejected;
+        internal event Action<HostConnection, DisconnectReasonCode> TunnelClosing;
 
-        public HostPump(ISnsLinkListener listener, IPumpHandshakeValidator validator, int maxPlayers)
+        public HostPump(ISnsLinkListener listener, IPumpHandshakeValidator validator, int maxPlayers, Func<double> now = null)
         {
             _listener = listener ?? throw new ArgumentNullException(nameof(listener));
             _validator = validator ?? throw new ArgumentNullException(nameof(validator));
-            if (maxPlayers < 2 || maxPlayers > 4) throw new ArgumentOutOfRangeException(nameof(maxPlayers), "maxPlayers must be 2..4");
-            _maxPlayers = maxPlayers;
+            if (maxPlayers < 2 || maxPlayers > 4) throw new ArgumentOutOfRangeException(nameof(maxPlayers));
+            _slots = new LinkState[maxPlayers];
+            _now = now ?? (() => (double)Stopwatch.GetTimestamp() / Stopwatch.Frequency);
         }
 
-        /// <summary>在 LiteNetLib 房主 NetManager 成功绑定回环端口后调用。</summary>
         public void AttachLiteNet(IPEndPoint lnlEndPoint)
         {
             if (lnlEndPoint == null) throw new ArgumentNullException(nameof(lnlEndPoint));
             if (!IPAddress.IsLoopback(lnlEndPoint.Address)) throw new ArgumentException("LiteNetLib endpoint must be loopback", nameof(lnlEndPoint));
-            _lnlEndPoint = lnlEndPoint;
+            LiteNetEndPoint = lnlEndPoint;
         }
 
-        /// <summary>供 LiteNetLib 的 OnConnectionRequest 校验连接 key（pumpToken）。</summary>
-        public bool TryGetToken(IPEndPoint remoteEndPoint, out string token)
+        public bool TryGetToken(IPEndPoint endpoint, out string token)
         {
             token = null;
-            if (remoteEndPoint == null) return false;
-            if (_tunnelsByEndPoint.TryGetValue(remoteEndPoint, out var tunnel))
-            {
-                token = tunnel.Token;
-                return true;
-            }
-            return false;
+            if (endpoint == null || !_endpoints.TryGetValue(endpoint, out var state)) return false;
+            token = state.Token;
+            return true;
         }
 
-        /// <summary>供上层把 LiteNetLib 的 NetPeer 映射回 PlayerId。</summary>
-        public bool TryGetPlayerId(IPEndPoint remoteEndPoint, out PlayerIdValue playerId)
+        public bool TryGetPlayerId(IPEndPoint endpoint, out PlayerIdValue playerId)
         {
-            if (remoteEndPoint != null && _tunnelsByEndPoint.TryGetValue(remoteEndPoint, out var tunnel))
-            {
-                playerId = tunnel.PlayerId;
-                return true;
-            }
             playerId = default;
-            return false;
+            if (endpoint == null || !_endpoints.TryGetValue(endpoint, out var state)) return false;
+            playerId = new PlayerIdValue(state.Connection.PlayerId);
+            return true;
         }
 
-        /// <summary>按 SteamID 查当前已通过隧道握手的客人 PlayerId（房主踢人用）。</summary>
-        public bool TryGetPlayerIdBySteam(ulong remoteSteamId, out PlayerIdValue playerId)
+        internal bool TryGetConnection(IPEndPoint endpoint, string token, out HostConnection connection)
         {
-            foreach (var t in _tunnelsByConn.Values)
-            {
-                if (t.RemoteSteamId == remoteSteamId) { playerId = t.PlayerId; return true; }
-            }
-            playerId = default;
-            return false;
+            connection = default;
+            if (!_endpoints.TryGetValue(endpoint, out var state) || state.Token != token) return false;
+            connection = state.Connection;
+            return true;
         }
 
-        /// <summary>按 PlayerId 反查 SteamID（语音设置按 SteamID 持久化静音/音量用）。</summary>
-        public bool TryGetSteamIdByPlayerId(byte playerId, out ulong remoteSteamId)
+        public bool TryGetPlayerIdBySteam(ulong steamId, out PlayerIdValue playerId)
         {
-            foreach (var t in _tunnelsByConn.Values)
+            var state = FindTunnel(steamId);
+            playerId = state == null ? default : new PlayerIdValue(state.Connection.PlayerId);
+            return state != null;
+        }
+
+        public bool TryGetSteamIdByPlayerId(byte playerId, out ulong steamId)
+        {
+            steamId = playerId < _slots.Length ? _slots[playerId]?.Connection.SteamId ?? 0 : 0;
+            return steamId != 0;
+        }
+
+        private LinkState FindTunnel(ulong steamId) => Array.Find(_slots, link => link != null && link.Connection.SteamId == steamId);
+
+        internal void CompleteJoin(HostConnection connection)
+        {
+            var state = _slots[connection.PlayerId];
+            if (state != null && state.Connection.Matches(connection)) state.Joined = true;
+        }
+
+        public bool Revoke(ulong steamId)
+        {
+            bool closed = false;
+            foreach (var state in _links)
             {
-                if (t.PlayerId.Value == playerId) { remoteSteamId = t.RemoteSteamId; return true; }
+                if (!state.Dead && state.Link.RemoteSteamId == steamId)
+                {
+                    RejectAndClose(state, PumpRejectReason.Kicked, "removed by host", DisconnectReasonCode.Kicked);
+                    closed = true;
+                }
             }
-            remoteSteamId = 0;
-            return false;
+            return closed;
+        }
+
+        public void MemberLeft(ulong steamId)
+        {
+            foreach (var state in _links)
+                if (!state.Dead && state.Link.RemoteSteamId == steamId)
+                    CloseLink(state, DisconnectReasonCode.RemoteClosed, "left Steam lobby");
+        }
+
+        internal void CloseTunnel(HostConnection connection, DisconnectReasonCode reason)
+        {
+            var state = _slots[connection.PlayerId];
+            if (state == null || !state.Connection.Matches(connection)) return;
+            if (reason == DisconnectReasonCode.Kicked)
+                RejectAndClose(state, PumpRejectReason.Kicked, "removed by host", reason);
+            else if (reason == DisconnectReasonCode.SessionEnded)
+                RejectAndClose(state, PumpRejectReason.SessionClosed, "host closed the room", reason);
+            else
+                CloseLink(state, reason, reason.ToString());
+        }
+
+        internal void RejectJoin(HostConnection connection, JoinRejectReason reason, string message)
+        {
+            var state = _slots[connection.PlayerId];
+            if (state == null || !state.Connection.Matches(connection)) return;
+            var pumpReason = reason switch
+            {
+                JoinRejectReason.VersionMismatch => PumpRejectReason.VersionMismatch,
+                JoinRejectReason.GameBuildMismatch => PumpRejectReason.GameBuildMismatch,
+                JoinRejectReason.InvalidPassword => PumpRejectReason.InvalidPassword,
+                JoinRejectReason.GameInProgress => PumpRejectReason.GameInProgress,
+                JoinRejectReason.Kicked => PumpRejectReason.Kicked,
+                JoinRejectReason.LobbyFull => PumpRejectReason.LobbyFull,
+                _ => PumpRejectReason.InvalidHandshake
+            };
+            RejectAndClose(state, pumpReason, message, reason == JoinRejectReason.Kicked ? DisconnectReasonCode.Kicked : DisconnectReasonCode.TransportClosed);
         }
 
         public void Poll()
         {
             if (_disposed) return;
             _listener.Poll();
-
-            ISnsLink accepted;
-            while ((accepted = _listener.AcceptPending()) != null)
-            {
-                _links.Add(new LinkState { Link = accepted });
-            }
-
+            double now = _now();
+            int pending = 0;
             for (int i = _links.Count - 1; i >= 0; i--)
             {
                 var state = _links[i];
+                if (!state.Dead) PollLink(state, now);
                 if (_disposed) return;
-                if (state.Dead) { _links.RemoveAt(i); continue; }
+                if (state.Dead) _links.RemoveAt(i);
+                else if (state.EndPoint == null) pending++;
+            }
 
-                if (!state.Link.IsConnected)
+            for (int i = 0; i < 2 * PumpProtocol.MaxPendingLinks; i++)
+            {
+                var accepted = _listener.AcceptPending();
+                if (accepted == null) break;
+                if (pending >= PumpProtocol.MaxPendingLinks)
                 {
-                    CloseLink(state, "sns-closed");
-                    _links.RemoveAt(i);
+                    accepted.Close(0, "too many pending tunnels");
                     continue;
                 }
-
-                // 1) 从 SNS 连接读取消息
-                int guard = 0;
-                while (state.Link.IsConnected && guard++ < 256)
-                {
-                    int n;
-                    bool reliable;
-                    int lane;
-                    try
-                    {
-                        n = state.Link.Receive(_snsBuffer, out reliable, out lane);
-                    }
-                    catch (Exception)
-                    {
-                        CloseLink(state, "sns-receive-error");
-                        break;
-                    }
-                    if (n <= 0) break;
-                    if (lane != 0) continue; // 泳道 1 是语音（由语音层处理），泵只处理泳道 0
-                    HandleSnsMessage(state, reliable, n);
-                    if (state.Dead) break;
-                }
-
-                if (state.Dead)
-                {
-                    _links.RemoveAt(i);
-                    continue;
-                }
-
-                // 2) 从 LiteNetLib 方向读取回环数据报并送往 SNS
-                if (state.Tunnel != null)
-                {
-                    DrainLoopback(state.Tunnel);
-                    if (!state.Link.IsConnected)
-                    {
-                        CloseLink(state, "sns-closed");
-                        _links.RemoveAt(i);
-                    }
-                }
+                var state = new LinkState { Link = accepted, Deadline = now + PumpProtocol.HelloTimeoutSeconds, BytesRemaining = PumpProtocol.HelloByteBudget };
+                _links.Add(state);
+                PollLink(state, now);
+                if (_disposed) return;
+                if (state.Dead) _links.Remove(state);
+                else if (state.EndPoint == null) pending++;
             }
         }
 
-        private void HandleSnsMessage(LinkState state, bool reliable, int length)
+        private void PollLink(LinkState state, double now)
         {
-            if (state.Tunnel != null)
+            if (!state.Link.IsConnected || (!state.Joined && now >= state.Deadline))
             {
-                if (length < 1 || length > PumpProtocol.MaxDatagramBytes)
+                CloseLink(state, DisconnectReasonCode.TransportClosed, state.Link.IsConnected ? "handshake timed out" : "sns-closed");
+                return;
+            }
+
+            for (int i = 0; i < 256 && !state.Dead; i++)
+            {
+                int length;
+                bool reliable;
+                int lane;
+                try { length = state.Link.Receive(_snsBuffer, out reliable, out lane); }
+                catch (Exception)
                 {
-                    Metrics.DropTooLarge++;
+                    CloseLink(state, DisconnectReasonCode.TransportClosed, "sns-receive-error");
                     return;
                 }
-                try
+                if (length == 0) break;
+                if (!ChargePending(state, length < 0 ? PumpProtocol.MaxDatagramBytes : length)) return;
+                if (!SnsMessageLimits.Fits(length, _snsBuffer.Length)) { Metrics.DropTooLarge++; continue; }
+                if (lane != 0) continue;
+
+                if (state.EndPoint == null)
                 {
-                    state.Tunnel.Loopback.SendTo(_snsBuffer, 0, length, SocketFlags.None, state.Tunnel.LnlEndPoint);
-                    Metrics.SnsToLnlMessages++;
+                    if (!reliable) { Metrics.DropNotOpen++; continue; }
+                    if (PumpCodec.TryDecodeHello(_snsBuffer, 0, length, out var hello)) OnHello(state, hello, now);
+                    else RejectAndClose(state, PumpRejectReason.InvalidHandshake, "invalid pump hello");
                 }
-                catch (SocketException)
+                else if (!reliable)
                 {
-                    // 非阻塞 socket 发送队列满：丢弃，LiteNetLib 会重传可靠包
-                    Metrics.SnsSendDropped++;
+                    try
+                    {
+                        state.Loopback.SendTo(_snsBuffer, 0, length, SocketFlags.None, LiteNetEndPoint);
+                        Metrics.SnsToLnlMessages++;
+                    }
+                    catch (SocketException) { Metrics.SnsSendDropped++; }
                 }
-                return;
             }
 
-            // 未 Open：只接受可靠的握手消息
-            if (!reliable)
-            {
-                Metrics.DropNotOpen++;
-                return;
-            }
-            if (!PumpCodec.TryDecodeHello(_snsBuffer, 0, length, out var hello))
-            {
-                // 畸形握手：直接拒绝，不进入隧道
-                RejectAndClose(state, PumpRejectReason.InvalidHandshake, "invalid pump hello");
-                return;
-            }
-            OnHello(state, hello);
+            if (state.Dead) return;
+            if (!state.Link.IsConnected) CloseLink(state, DisconnectReasonCode.TransportClosed, "sns-closed");
+            else if (state.Loopback != null) DrainLoopback(state);
         }
 
-        private void OnHello(LinkState state, PumpHello hello)
+        private bool ChargePending(LinkState state, int bytes)
         {
-            if (_lnlEndPoint == null)
+            if (state.Joined) return true;
+            state.BytesRemaining -= bytes;
+            if (state.BytesRemaining >= 0) return true;
+            CloseLink(state, DisconnectReasonCode.TransportClosed, "handshake byte budget exceeded");
+            return false;
+        }
+
+        private void OnHello(LinkState state, PumpHello hello, double now)
+        {
+            if (LiteNetEndPoint == null)
             {
                 RejectAndClose(state, PumpRejectReason.InternalError, "host transport not ready");
                 return;
             }
             if (hello.PumpVersion != PumpProtocol.Version)
             {
-                RejectAndClose(state, PumpRejectReason.VersionMismatch, $"pump protocol {hello.PumpVersion} != {PumpProtocol.Version}");
+                RejectAndClose(state, PumpRejectReason.VersionMismatch, "pump version mismatch");
+                return;
+            }
+            ulong steamId = state.Link.RemoteSteamId;
+            if (FindTunnel(steamId) != null)
+            {
+                RejectAndClose(state, PumpRejectReason.LobbyFull, "this Steam member already has a tunnel");
                 return;
             }
 
+            int freeSlot = Array.IndexOf(_slots, null, 1);
             PumpValidationResult result;
             try
             {
                 result = _validator.Validate(new PumpHandshakeRequest
                 {
                     Hello = hello,
-                    RemoteSteamId = state.Link.RemoteSteamId,
-                    CurrentGuestCount = _tunnelsByConn.Count,
-                    MaxPlayers = _maxPlayers
+                    RemoteSteamId = steamId,
+                    CurrentGuestCount = ActiveTunnelCount,
+                    MaxPlayers = _slots.Length,
+                    FreePlayerId = new PlayerIdValue(freeSlot < 0 ? (byte)0 : (byte)freeSlot)
                 });
             }
             catch (Exception ex)
@@ -249,151 +281,96 @@ namespace InariOnline.Transport
                 RejectAndClose(state, PumpRejectReason.InternalError, "validator error: " + ex.GetType().Name);
                 return;
             }
-
             if (result == null || !result.Accepted)
             {
-                var reason = result?.Reason ?? PumpRejectReason.InternalError;
-                RejectAndClose(state, reason, result?.Message ?? "rejected");
+                RejectAndClose(state, result?.Reason ?? PumpRejectReason.InternalError, result?.Message ?? "rejected");
                 return;
             }
-            if (result.PlayerId.Value == 0)
+            byte player = result.PlayerId.Value;
+            if (player == 0 || player >= _slots.Length || _slots[player] != null)
             {
-                RejectAndClose(state, PumpRejectReason.InvalidHandshake, "player id 0 is reserved for host");
-                return;
-            }
-            foreach (var existing in _tunnelsByConn.Values)
-            {
-                if (existing.PlayerId == result.PlayerId)
-                {
-                    RejectAndClose(state, PumpRejectReason.InvalidHandshake, "player id already in use");
-                    return;
-                }
-            }
-            if (_tunnelsByConn.Count >= _maxPlayers - 1)
-            {
-                RejectAndClose(state, PumpRejectReason.LobbyFull, "room is full");
+                RejectAndClose(state, PumpRejectReason.LobbyFull, "no free player slot");
                 return;
             }
 
-            Socket sock = null;
             try
             {
-                sock = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp)
+                state.Loopback = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp) { Blocking = false };
+                state.Loopback.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+                var token = new byte[PumpProtocol.TokenBytes];
+                using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(token);
+                var welcome = PumpCodec.EncodeWelcome(new PumpWelcome { PlayerId = result.PlayerId, PumpToken = token });
+                if (!state.Link.Send(welcome, welcome.Length, reliable: true))
                 {
-                    Blocking = false,
-                    SendBufferSize = 1 << 20,
-                    ReceiveBufferSize = 1 << 20
-                };
-                sock.Bind(new IPEndPoint(IPAddress.Loopback, 0));
-
-                var tokenBytes = new byte[PumpProtocol.TokenBytes];
-                using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(tokenBytes);
-                var token = ToHex(tokenBytes);
-
-                var tunnel = new Tunnel
-                {
-                    State = state,
-                    PlayerId = result.PlayerId,
-                    RemoteSteamId = state.Link.RemoteSteamId,
-                    Token = token,
-                    Loopback = sock,
-                    LoopbackEndPoint = (IPEndPoint)sock.LocalEndPoint,
-                    LnlEndPoint = _lnlEndPoint
-                };
-
-                var welcomeBytes = PumpCodec.EncodeWelcome(new PumpWelcome
-                {
-                    PlayerId = tunnel.PlayerId,
-                    PumpToken = tokenBytes,
-                    HostTick = 0
-                });
-                if (!state.Link.Send(welcomeBytes, welcomeBytes.Length, reliable: true))
-                {
-                    sock.Dispose();
                     RejectAndClose(state, PumpRejectReason.InternalError, "failed to send welcome");
                     return;
                 }
 
-                state.Tunnel = tunnel;
-                _tunnelsByConn[state.Link.ConnectionId] = tunnel;
-                _tunnelsByEndPoint[tunnel.LoopbackEndPoint] = tunnel;
-                tunnel.OpenNotified = true;
+                state.Connection = new HostConnection(player, steamId, ++_generation, hello.ClientNonce);
+                state.Token = ToHex(token);
+                state.EndPoint = (IPEndPoint)state.Loopback.LocalEndPoint;
+                state.Deadline = now + PumpProtocol.JoinTimeoutSeconds;
+                state.BytesRemaining = PumpProtocol.JoinByteBudget;
+                _endpoints.Add(state.EndPoint, state);
+                _slots[player] = state;
+                ActiveTunnelCount++;
                 Metrics.HandshakesAccepted++;
-                PeerOpened?.Invoke(tunnel.PlayerId, tunnel.RemoteSteamId);
             }
             catch (Exception ex)
             {
-                sock?.Dispose();
-                Metrics.HandshakesRejected++;
                 RejectAndClose(state, PumpRejectReason.InternalError, "tunnel setup failed: " + ex.GetType().Name);
+                return;
             }
+            PeerOpened?.Invoke(result.PlayerId, steamId);
         }
 
-        private void RejectAndClose(LinkState state, PumpRejectReason reason, string message)
+        private void RejectAndClose(LinkState state, PumpRejectReason reason, string message, DisconnectReasonCode code = DisconnectReasonCode.TransportClosed)
         {
             Metrics.HandshakesRejected++;
-            var bytes = PumpCodec.EncodeReject(new PumpReject { Reason = reason, Message = message });
-            try { state.Link.Send(bytes, bytes.Length, reliable: true); } catch { /* ignore */ }
-            HandshakeRejected?.Invoke(state.Link.RemoteSteamId, reason);
-            try { state.Link.Close((int)reason, message); } catch { /* ignore */ }
-            state.Dead = true;
-        }
-
-        private void DrainLoopback(Tunnel tunnel)
-        {
-            if (tunnel.Loopback == null) return;
-            int guard = 0;
+            bool sent = false;
             try
             {
-                while (guard++ < 256)
-                {
-                    if (tunnel.Loopback.Available <= 0) break;
-                    EndPoint from = new IPEndPoint(IPAddress.Any, 0);
-                    int n = tunnel.Loopback.ReceiveFrom(_loopBuffer, ref from);
-                    if (n <= 0) break;
-                    if (!(from is IPEndPoint fromEp) || !fromEp.Equals(tunnel.LnlEndPoint))
-                    {
-                        // 只接受 LiteNetLib 监听端点的回包，防止本机其他进程注入
-                        Metrics.DropUnexpectedSource++;
-                        continue;
-                    }
-                    if (n > PumpProtocol.MaxDatagramBytes)
-                    {
-                        Metrics.DropTooLarge++;
-                        continue;
-                    }
-                    if (!tunnel.State.Link.Send(_loopBuffer, n, reliable: false))
-                    {
-                        Metrics.SnsSendDropped++;
-                    }
-                    else
-                    {
-                        Metrics.LnlToSnsMessages++;
-                    }
-                }
+                var bytes = PumpCodec.EncodeReject(new PumpReject { Reason = reason, Message = message });
+                sent = state.Link.Send(bytes, bytes.Length, reliable: true);
             }
-            catch (SocketException)
+            catch (Exception) { }
+            finally { CloseLink(state, code, message, (int)reason, sent); }
+            HandshakeRejected?.Invoke(state.Link.RemoteSteamId, reason);
+        }
+
+        private void DrainLoopback(LinkState state)
+        {
+            for (int i = 0; i < 256; i++)
             {
-                // WouldBlock 等：留待下次 Poll
-            }
-            catch (ObjectDisposedException)
-            {
+                EndPoint from = new IPEndPoint(IPAddress.Any, 0);
+                int length;
+                try { length = state.Loopback.ReceiveFrom(_loopBuffer, ref from); }
+                catch (SocketException ex) when (ex.SocketErrorCode == SocketError.MessageSize) { Metrics.DropTooLarge++; continue; }
+                catch (SocketException) { return; }
+
+                if (!LiteNetEndPoint.Equals(from)) { Metrics.DropUnexpectedSource++; continue; }
+                if (!ChargePending(state, length)) return;
+                if (!SnsMessageLimits.Fits(length, _loopBuffer.Length)) { Metrics.DropTooLarge++; continue; }
+                if (state.Link.Send(_loopBuffer, length, reliable: false)) Metrics.LnlToSnsMessages++;
+                else Metrics.SnsSendDropped++;
             }
         }
 
-        private void CloseLink(LinkState state, string reason)
+        private void CloseLink(LinkState state, DisconnectReasonCode reason, string message, int snsReason = 0, bool linger = false)
         {
+            if (state.Dead) return;
             state.Dead = true;
-            var tunnel = state.Tunnel;
-            if (tunnel == null) return;
+            try { state.Link.Close(snsReason, message, linger); } catch (Exception) { }
+            state.Loopback?.Dispose();
+            if (state.Connection.PlayerId == 0 || _slots[state.Connection.PlayerId] != state) return;
 
-            _tunnelsByConn.Remove(state.Link.ConnectionId);
-            _tunnelsByEndPoint.Remove(tunnel.LoopbackEndPoint);
-            state.Tunnel = null;
-            try { tunnel.Loopback?.Dispose(); } catch { /* ignore */ }
-            if (tunnel.OpenNotified)
+            _endpoints.Remove(state.EndPoint);
+            try { TunnelClosing?.Invoke(state.Connection, reason); }
+            finally
             {
-                PeerClosed?.Invoke(tunnel.PlayerId, tunnel.RemoteSteamId, reason);
+                _slots[state.Connection.PlayerId] = null;
+                ActiveTunnelCount--;
+                PeerClosed?.Invoke(new PlayerIdValue(state.Connection.PlayerId), state.Connection.SteamId, message);
             }
         }
 
@@ -401,20 +378,11 @@ namespace InariOnline.Transport
         {
             if (_disposed) return;
             _disposed = true;
-            foreach (var state in _links)
-            {
-                if (state.Tunnel != null)
-                {
-                    CloseLink(state, "pump-disposed");
-                }
-                try { state.Link.Close(0, "host shutting down"); } catch { /* ignore */ }
-            }
+            foreach (var state in _links) CloseLink(state, DisconnectReasonCode.LocalClosed, "pump-disposed");
             _links.Clear();
-            _tunnelsByConn.Clear();
-            _tunnelsByEndPoint.Clear();
         }
 
-        private static string ToHex(byte[] bytes)
+        internal static string ToHex(byte[] bytes)
         {
             var chars = new char[bytes.Length * 2];
             const string alphabet = "0123456789abcdef";

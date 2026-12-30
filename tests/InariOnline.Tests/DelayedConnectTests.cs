@@ -19,7 +19,8 @@ namespace InariOnline.Tests
         public bool IsClosed => ClosedFlag || (ConnectedFlag && _inner.IsClosed);
         public bool Send(byte[] data, int length, bool reliable) => ConnectedFlag && _inner.Send(data, length, reliable);
         public int Receive(byte[] buffer, out bool reliable, out int lane) => _inner.Receive(buffer, out reliable, out lane);
-        public void Close(int reason, string debug) => _inner.Close(reason, debug);
+        public int RemoteCloseReason => _inner.RemoteCloseReason;
+        public void Close(int reason, string debug, bool linger = false) => _inner.Close(reason, debug, linger);
     }
 
     public class DelayedConnectTests

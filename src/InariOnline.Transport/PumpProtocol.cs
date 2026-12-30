@@ -1,5 +1,6 @@
 using System;
 using System.Text;
+using InariOnline.Core.Protocol;
 using LiteNetLib.Utils;
 
 namespace InariOnline.Transport
@@ -8,8 +9,13 @@ namespace InariOnline.Transport
     {
         /// <summary>ASCII "IOP1" 的小端表示。</summary>
         public const uint Magic = 0x314F5049;
-        public const ushort Version = 2;
+        public const ushort Version = 3;
         public const int MaxDatagramBytes = 1500;
+        public const int MaxPendingLinks = 8;
+        public const int HelloTimeoutSeconds = 5;
+        public const int JoinTimeoutSeconds = 12;
+        public const int HelloByteBudget = 4 * MaxDatagramBytes;
+        public const int JoinByteBudget = 64 * MaxDatagramBytes;
         public const int TokenBytes = 16;
         public const int GameTagBytes = 8;
         public const int MaxModVersionLength = 32;
@@ -34,7 +40,14 @@ namespace InariOnline.Transport
         InvalidHandshake = 7,
         GameBuildMismatch = 8,
         /// <summary>曾被房主踢出的客人已提交加入申请，等待房主在 10 秒内按 Y 同意 / N 拒绝。</summary>
-        PendingApproval = 9
+        PendingApproval = 9,
+        ApprovalRejected = 10,
+        Kicked = 11,
+        InvalidPassword = 12,
+        SessionClosed = 13,
+        ApprovalExpired = 14,
+        ApprovalCancelled = 15,
+        ApprovalVanished = 16
     }
 
     public sealed class PumpHello
@@ -46,6 +59,7 @@ namespace InariOnline.Transport
         /// <summary>游戏指纹前 8 字节（对应 16 位十六进制 ShortTag）。</summary>
         public byte[] GameFingerprintTag { get; set; } = new byte[PumpProtocol.GameTagBytes];
         public string ModVersion { get; set; } = string.Empty;
+        public byte[] PasswordProof { get; set; } = Array.Empty<byte>();
 
         public static byte[] TagFromHex(string shortHex16)
         {
@@ -105,6 +119,10 @@ namespace InariOnline.Transport
             w.Put(tag);
             w.Put((byte)modBytes.Length);
             w.Put(modBytes);
+            var proof = hello.PasswordProof ?? Array.Empty<byte>();
+            if (proof.Length != 0 && proof.Length != RoomPassword.ProofBytes) throw new ArgumentException("invalid password proof length");
+            w.Put((byte)proof.Length);
+            w.Put(proof);
             return w.CopyData();
         }
 
@@ -114,7 +132,7 @@ namespace InariOnline.Transport
             try
             {
                 var r = new NetDataReader(data, offset, offset + length);
-                if (r.AvailableBytes < 35) return false;
+                if (r.AvailableBytes < 41) return false;
                 if (r.GetUInt() != PumpProtocol.Magic) return false;
                 if (r.GetByte() != (byte)PumpMessageType.Hello) return false;
                 var version = r.GetUShort();
@@ -128,7 +146,10 @@ namespace InariOnline.Transport
                 var modBytes = new byte[modLen];
                 r.GetBytes(modBytes, modLen);
                 var mod = Utf8.GetString(modBytes);
-                if (r.AvailableBytes != 0) return false;
+                int proofLen = r.GetByte();
+                if ((proofLen != 0 && proofLen != RoomPassword.ProofBytes) || r.AvailableBytes != proofLen) return false;
+                var proof = new byte[proofLen];
+                r.GetBytes(proof, proofLen);
                 hello = new PumpHello
                 {
                     PumpVersion = version,
@@ -136,7 +157,8 @@ namespace InariOnline.Transport
                     SessionNonce = sessionNonce,
                     ClientNonce = clientNonce,
                     GameFingerprintTag = tag,
-                    ModVersion = mod
+                    ModVersion = mod,
+                    PasswordProof = proof
                 };
                 return true;
             }
@@ -184,7 +206,12 @@ namespace InariOnline.Transport
         public static byte[] EncodeReject(PumpReject reject)
         {
             var bytes = Utf8.GetBytes(reject.Message ?? string.Empty);
-            if (bytes.Length > PumpProtocol.MaxRejectMessageLength) bytes = Utf8.GetBytes((reject.Message ?? string.Empty).Substring(0, 30));
+            if (bytes.Length > PumpProtocol.MaxRejectMessageLength)
+            {
+                int length = PumpProtocol.MaxRejectMessageLength;
+                while ((bytes[length] & 0xC0) == 0x80) length--;
+                Array.Resize(ref bytes, length);
+            }
             var w = new NetDataWriter(true, 32 + bytes.Length);
             w.Put(PumpProtocol.Magic);
             w.Put((byte)PumpMessageType.Reject);

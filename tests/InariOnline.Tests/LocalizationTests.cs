@@ -41,10 +41,11 @@ namespace InariOnline.Tests
         public void Mod_Ui_Literal_Keys_Exist_In_Every_Packaged_Language()
         {
             var keys = new HashSet<string>(StringComparer.Ordinal) { LanguageChoice.AutoLabelKey };
-            foreach (string file in new[] { "NetRunner.cs", "VoiceEngine.cs", "ZpixBitmapFont.cs" })
+            foreach (string file in new[] { "NetRunner.cs", "OnlineRuntime.cs", "VoiceEngine.cs", "ZpixBitmapFont.cs",
+                Path.Combine("..", "InariOnline.Steam", "SteamLobbyService.cs") })
             {
                 string source = File.ReadAllText(Path.Combine(ModSourceDirectory, file));
-                var calls = Regex.Matches(source, @"\bLocalization\.T\s*\(\s*""([^""]+)""");
+                var calls = Regex.Matches(source, @"\b(?:Localization\.T|_localize)\s*\(\s*""([^""]+)""");
                 Assert.NotEmpty(calls);
                 keys.UnionWith(calls.Select(call => call.Groups[1].Value));
             }
@@ -68,7 +69,7 @@ namespace InariOnline.Tests
             // These operands classify legacy runtime messages and are never drawn.
             string[] comparisons =
             {
-                "message?.Contains(\"密码错误\"", "OnlineRuntime.Status != \"Steam 已就绪\"",
+                "OnlineRuntime.Status != \"Steam 已就绪\"",
                 "reason.Contains(\"协议\"", "reason.Contains(\"模式\"", "reason.Contains(\"游戏版本\"", "reason.Contains(\"房主\""
             };
             var hardcoded = new List<string>();

@@ -15,6 +15,33 @@ namespace InariOnline.Core.Net
         void DisconnectPeer(byte peerId, DisconnectReasonCode reason);
     }
 
+    public readonly struct HostConnection
+    {
+        public readonly byte PlayerId;
+        public readonly ulong SteamId;
+        public readonly ulong Generation;
+        public readonly ulong AttemptId;
+
+        public HostConnection(byte playerId, ulong steamId, ulong generation, ulong attemptId)
+        {
+            PlayerId = playerId;
+            SteamId = steamId;
+            Generation = generation;
+            AttemptId = attemptId;
+        }
+
+        public bool Matches(HostConnection other) => PlayerId == other.PlayerId && SteamId == other.SteamId && Generation == other.Generation;
+    }
+
+    public interface IHostPacketTransport : IPacketTransport
+    {
+        event Action<HostConnection> ConnectionOpened;
+        event Action<HostConnection, DisconnectReasonCode> ConnectionClosed;
+        event Action<HostConnection, PacketChannel, byte[]> ConnectionPacketReceived;
+        void CompleteJoin(HostConnection connection);
+        void RejectJoin(HostConnection connection, JoinRejectReason reason, string message);
+    }
+
     /// <summary>房主侧游戏模拟接口（M5 由 Unity 适配器实现；M4 测试用桩实现）。</summary>
     public interface IHostGame
     {
