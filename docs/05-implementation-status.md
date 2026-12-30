@@ -673,4 +673,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/run-test-game.ps1
   - 同时加固客人原生攻击转发：只转发 `IHitShapeQuery` 形状判定器（Box/Circle/Ray/BoxCast/MultiBox），忽略 TriggerSink/SingleTarget 判定器，避免纯视觉苦无被误当成本地攻击发给房主。
 - 补丁登记新增 `CreateShuriken coop fx` 与 `ShurikenTeleport coop fx`（`PatchRegistry` 共 27 项）。
 - 单测 119 通过 / 0 失败（新增 ShurikenFxMsg 编解码/截断/会话路由与房主重写 Owner 测试）。
-- 当前测试包使用协议 **v19**，两端须同时更新。
+- 该批次测试包使用协议 **v19**。
+
+## 3.55 战斗、记号与苦无特效（协议 v20）
+
+- 房主按回合、连接代次、双方在场代次、姿态和时效授权客人攻击，限制伤害和形状，并按序号和帧限频。受击包绑定目标、场景及在场代次，客人丢弃重复和过期命中。
+- 使用原生命中激活通知支持首个激活帧。房主用客人身份结算攻击；记号归属绑定连接，原生重置确认后消费共享层数。
+- 远端投掷使用独立精灵池。投掷和闪现成功后上报，房主只向同场玩家转发。房主和客人均须更新至 v20。

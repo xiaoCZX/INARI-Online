@@ -3,24 +3,16 @@ using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using Inari.Hit;
 using InariOnline.Core.Protocol;
+using InariOnline.Core.Rules;
 using UnityEngine;
 
 namespace InariOnline.Game.Coop
 {
-    /// <summary>
-    /// 协作攻击同步：
-    /// 1) 客人 → 房主：客人本地主角的原生攻击命中框（Inari.Hit）进入有效判定窗口时，把命中框形状/伤害/攻击类型上报房主，
-    ///    房主在权威世界用同一形状判定敌人/BOSS 受击框并结算伤害（支持原生判定盒/多段连击/冲刺/苦无冲刺/爆炸等）；
-    ///    普通投掷苦无暂用状态近似范围兜底。
-    /// 2) 房主 → 客人：房主世界中的怪物/BOSS 攻击判定（Inari.Hit 命中框）与客人显示代理的受击框重叠时，向该客人下发受击事件，
-    ///    客人本地走原生 PlayerInGameEntity.RequestDamage 流程（扣血/无敌帧/受击/击退/死亡与复活规则）。
-    /// </summary>
     public static class CombatSyncRuntime
     {
-        public static Action<CombatAttackMsg> OnGuestAttack;
-        /// <summary>房主端回调：把受击事件发送给指定客人（由 OnlineRuntime 接到 HostSession.SendControl）。</summary>
-        public static Action<byte, PlayerHurtMsg> OnHostSendHurt;
-        private static int _lastAttackSeq;
+        public static Func<uint, CombatAttackMsg, bool> OnGuestAttack;
+        public static Func<byte, uint, PlayerHurtMsg, bool> OnHostSendHurt;
+        public static Func<byte, uint, AvatarStateMsg> GetHostCombatPose;
         public static int GuestAttacksSent { get; private set; }
         public static int HostAttacksApplied { get; private set; }
         public static int HostHurtsSent { get; private set; }
@@ -32,10 +24,32 @@ namespace InariOnline.Game.Coop
         public const byte ShapeRaycast = 3;
         public const byte ShapeBoxCast = 4;
 
+        private sealed class GuestDamageSender : DamageSender
+        {
+            public readonly MarkOwner Owner;
+
+            public GuestDamageSender(float damage, PlayerInGameEntity source, MarkOwner owner) : base(damage, source)
+            {
+                Owner = owner;
+            }
+        }
+
+        internal static MarkOwner? RemoteOwner(DamageSender sender) => (sender as GuestDamageSender)?.Owner;
+        [ThreadStatic] private static DamageSender _resolvingDamage;
+        internal static bool IsResolvingGuestAttack => _resolvingDamage is GuestDamageSender;
+
+        internal static DamageSender BeginDamageResolution(DamageSender sender)
+        {
+            var previous = _resolvingDamage;
+            _resolvingDamage = sender;
+            return previous;
+        }
+
+        internal static void EndDamageResolution(DamageSender previous) => _resolvingDamage = previous;
+
         private sealed class HitInstanceState
         {
             public int Generation = -1;
-            public int ActiveFrame = -1;
             public bool AttackSent;
             public readonly HashSet<byte> HitPlayers = new HashSet<byte>();
         }
@@ -43,52 +57,47 @@ namespace InariOnline.Game.Coop
         private static readonly ConditionalWeakTable<HitInstance, HitInstanceState> _hitStates =
             new ConditionalWeakTable<HitInstance, HitInstanceState>();
 
-        private static HitInstanceState GetState(HitInstance inst)
-        {
-            return _hitStates.GetValue(inst, _ => new HitInstanceState());
-        }
+        public static void Reset() => _hitStates.Clear();
 
-        /// <summary>由 IHitLifetime.TryTick 补丁调用：记录该命中框在本帧处于激活判定窗口。</summary>
-        public static void OnLifetimeTicked(HitInstance inst, bool active)
+        public static uint GetLocalScene()
         {
-            if (inst == null || !active) return;
-            try { GetState(inst).ActiveFrame = Time.frameCount; }
-            catch (Exception) { }
-        }
-
-        /// <summary>由 HitInstance.Tick 后置补丁调用：房主端检测怪物命中客人；客人端抓取本地主角原生攻击框并上报。</summary>
-        public static void OnHitInstanceTick(HitInstance inst)
-        {
-            if (inst == null) return;
+            var gm = Singleton<GameManager>.Instance;
             try
             {
+                var scenes = gm != null ? gm.SceneTranslationManager : null;
+                if (!CoopRuntime.InSession || gm == null || gm.PlayerStateMachine == null ||
+                    (scenes != null && (scenes.IsLoadingScene || scenes.IsTransitionInProgress || scenes.IsWorldSuspended))) return 0;
+                var entity = gm.PlayerStateMachine.Entity;
+                if (CoopRuntime.Role == CoopNetRole.Guest && (entity == null || entity.IsDead)) return 0;
+                return AvatarStateUtil.GetLocalSceneHash(gm);
+            }
+            catch (Exception) { return 0; }
+        }
+
+        public static void OnHitActive(HitInstance inst)
+        {
+            if (inst == null || (OnHostSendHurt == null && OnGuestAttack == null)) return;
+            try
+            {
+                var state = _hitStates.GetValue(inst, _ => new HitInstanceState());
+                if (state.Generation != inst.Generation)
+                {
+                    state.Generation = inst.Generation;
+                    state.AttackSent = false;
+                    state.HitPlayers.Clear();
+                }
                 if (OnHostSendHurt != null)
-                {
-                    OnHostHitInstanceTick(inst);
-                    return;
-                }
-                if (OnGuestAttack != null)
-                {
-                    OnGuestHitInstanceTick(inst);
-                }
+                    OnHostHitInstanceTick(inst, state);
+                else
+                    OnGuestHitInstanceTick(inst, state);
             }
             catch (Exception ex) { CoopLog.W("[Combat] 命中框同步异常：" + ex.Message); }
         }
 
         // ------------------------------------------------------------------ 房主端：怪物/BOSS → 客人
 
-        private static void OnHostHitInstanceTick(HitInstance inst)
+        private static void OnHostHitInstanceTick(HitInstance inst, HitInstanceState state)
         {
-            var state = GetState(inst);
-            if (state.Generation != inst.Generation)
-            {
-                state.Generation = inst.Generation;
-                state.ActiveFrame = -1;
-                state.AttackSent = false;
-                state.HitPlayers.Clear();
-            }
-            if (state.ActiveFrame != Time.frameCount) return; // 本帧不在有效攻击判定窗口
-
             var src = inst.Source;
             if (src == null || src.IsDead) return;
             bool isEnemy = src is EnemyInGameEntity;
@@ -98,10 +107,8 @@ namespace InariOnline.Game.Coop
             IHitShapeQuery shape = inst.Lifetime?.Detector as IHitShapeQuery;
             if (shape == null) return;
 
-            var gm = Singleton<GameManager>.Instance;
-            if (gm == null) return;
-            uint hostHash = AvatarStateUtil.GetLocalSceneHash(gm);
-            if (hostHash == 0) return;
+            uint hostHash = GetLocalScene();
+            if (hostHash == 0 || !IsInScene(src, hostHash)) return;
 
             Vector3 srcPos = src.transform.position;
             float dirX = 0f;
@@ -132,13 +139,13 @@ namespace InariOnline.Game.Coop
             {
                 var h = clones[i];
                 if (h == null || !h.IsProxy || !h.Visible || h.Root == null || !h.HasAvatarState) continue;
-                if (h.SceneHash != hostHash) continue;
-                if (h.LastAvatar != null && h.LastAvatar.Hp <= 0f) continue;
                 if (state.HitPlayers.Contains(h.PlayerId)) continue;
-                if (!TryGetHurtBox(h, out var min, out var max)) continue;
+                var pose = GetHostCombatPose?.Invoke(h.PlayerId, hostHash);
+                if (pose == null) continue;
+                var min = new Vector2(pose.PosX - 0.4f, pose.PosY - 0.2f);
+                var max = new Vector2(pose.PosX + 0.4f, pose.PosY + 1.9f);
                 if (!shape.OverlapsAabb(inst, min, max)) continue;
 
-                state.HitPlayers.Add(h.PlayerId);
                 float useDir = Mathf.Abs(dirX) > 0.01f ? Mathf.Sign(dirX) : Mathf.Sign(min.x + max.x - srcPos.x * 2f);
                 if (Mathf.Abs(useDir) < 0.01f) useDir = 1f;
                 var msg = new PlayerHurtMsg
@@ -151,43 +158,17 @@ namespace InariOnline.Game.Coop
                     SourceX = srcPos.x,
                     SourceY = srcPos.y
                 };
+                if (!OnHostSendHurt(h.PlayerId, hostHash, msg)) continue;
+                state.HitPlayers.Add(h.PlayerId);
                 HostHurtsSent++;
-                OnHostSendHurt.Invoke(h.PlayerId, msg);
                 CoopLog.I($"[Combat] 房主怪物 {src.name} 命中客人 P{h.PlayerId}：伤害 {dmg:0.#} 击退 {msg.KnockbackPower:0.#}×{msg.KnockbackDuration:0.##}s 类型={at}");
             }
-        }
-
-        private static bool TryGetHurtBox(CloneHandle h, out Vector2 min, out Vector2 max)
-        {
-            min = default(Vector2);
-            max = default(Vector2);
-            try
-            {
-                var root = h.Root;
-                if (root == null) return false;
-                Vector3 pos = root.transform.position;
-                var col = root.GetComponentInChildren<Collider2D>(true);
-                if (col != null)
-                {
-                    var b = col.bounds;
-                    if (b.size.x > 0.05f && b.size.y > 0.05f)
-                    {
-                        min = new Vector2(b.min.x, b.min.y);
-                        max = new Vector2(b.max.x, b.max.y);
-                        return true;
-                    }
-                }
-                min = new Vector2(pos.x - 0.4f, pos.y - 0.2f);
-                max = new Vector2(pos.x + 0.4f, pos.y + 1.9f);
-                return true;
-            }
-            catch (Exception) { return false; }
         }
 
         /// <summary>客人端：应用房主下发的怪物命中（原生 RequestDamage 流程：扣血、无敌帧、受击硬直、击退、死亡）。</summary>
         public static void ApplyGuestHurt(PlayerHurtMsg msg)
         {
-            if (msg == null) return;
+            if (msg == null || CoopRuntime.Role != CoopNetRole.Guest || msg.Stamp.SceneHash == 0 || msg.Stamp.SceneHash != GetLocalScene()) return;
             try
             {
                 var gm = Singleton<GameManager>.Instance;
@@ -229,31 +210,20 @@ namespace InariOnline.Game.Coop
 
         // ------------------------------------------------------------------ 客人端：本地原生攻击框 → 房主
 
-        private static void OnGuestHitInstanceTick(HitInstance inst)
+        private static void OnGuestHitInstanceTick(HitInstance inst, HitInstanceState state)
         {
-            var state = GetState(inst);
-            if (state.Generation != inst.Generation)
-            {
-                state.Generation = inst.Generation;
-                state.ActiveFrame = -1;
-                state.AttackSent = false;
-                state.HitPlayers.Clear();
-            }
             if (state.AttackSent) return;
-            if (state.ActiveFrame != Time.frameCount) return;
 
             var gm = Singleton<GameManager>.Instance;
             if (gm == null || gm.PlayMode != PlayMode.GameMode || gm.PlayerStateMachine == null) return;
             var localEntity = gm.PlayerStateMachine.Entity;
-            if (localEntity == null || inst.Source == null || inst.Source != localEntity) return;
-            // 只转发真正的攻击判定框（Box/Circle/Ray/BoxCast/MultiBox）；忽略投射物 TriggerSink/SingleTarget 判定器，
-            // 否则远处同步的纯视觉苦无（Source 也挂在本地主角上）会被误当成玩家攻击转发给房主。
+            if (localEntity == null || localEntity.IsDead || inst.Source != localEntity) return;
+            // TriggerSink and SingleTarget are handled by their native action paths.
             if (!(inst.Lifetime?.Detector is IHitShapeQuery)) return;
 
             state.AttackSent = true;
             if (!TryBuildNativeAttack(inst, gm.PlayerStateMachine, out var msg)) return;
-            GuestAttacksSent++;
-            OnGuestAttack.Invoke(msg);
+            SendGuestAttack(msg);
         }
 
         private static bool TryBuildNativeAttack(HitInstance inst, PlayerStateMachine machine, out CombatAttackMsg msg)
@@ -314,47 +284,37 @@ namespace InariOnline.Game.Coop
             catch (Exception) { msg = null; return false; }
         }
 
-        private static AttackType MapAttackType(PlayerStateType st)
+        internal static void SendGuestThrow(PlayerStateMachine machine, Vector2 origin, float angle)
         {
-            switch (st)
+            if (machine?.CombatProfile == null) return;
+            float radians = angle * Mathf.Deg2Rad;
+            SendGuestAttack(new CombatAttackMsg
             {
-                case PlayerStateType.Throw: return AttackType.ProjectileShuriken;
-                default: return AttackType.CommonAttack;
-            }
+                Shape = ShapeRaycast, X = origin.x, Y = origin.y, Facing = 1,
+                AttackType = (byte)AttackType.ProjectileShuriken, Damage = Mathf.Max(1f, machine.CombatProfile.ShurikenDamage),
+                P3 = Mathf.Cos(radians), P4 = Mathf.Sin(radians), P5 = 7f
+            });
         }
 
-        /// <summary>
-        /// 客人端每帧观察本地主角状态：目前仅用于“投掷苦无”兜底（飞行投射物无本地傀儡碰撞，
-        /// 用朝向侧近似范围上报房主；近战/冲刺/苦无冲刺等由原生 HitInstance 命中框精确上报）。
-        /// </summary>
-        public static void ObserveGuestAttack(PlayerStateMachine machine)
+        internal static void SendGuestKunaiTeleport(PlayerStateMachine machine, Vector2 origin, Vector2 landing, Vector2 impact)
         {
-            if (machine == null) return;
-            try
+            if (machine?.CombatProfile == null) return;
+            SendGuestAttack(new CombatAttackMsg
             {
-                int seq = machine.StateChangeSequence;
-                if (seq == _lastAttackSeq) return;
-                _lastAttackSeq = seq;
-                PlayerStateType st = machine.CurrentStateType;
-                if (st != PlayerStateType.Throw) return;
-                Vector3 pos = machine.transform.position;
-                float dmg = 10f;
-                try { dmg = machine.Entity.StatComponent.GetFinalStat(StatType.AttackDamage); } catch (Exception) { }
-                if (dmg <= 0f) dmg = 10f;
-                int facing = 1; try { facing = machine.GetFaceDirection(); } catch (Exception) { }
-                GuestAttacksSent++;
-                OnGuestAttack?.Invoke(new CombatAttackMsg
-                {
-                    Shape = ShapeStateBox,
-                    X = pos.x, Y = pos.y, Damage = dmg,
-                    Facing = (byte)(facing < 0 ? 0 : 1),
-                    AttackType = (byte)MapAttackType(st)
-                });
-            }
-            catch (Exception) { }
+                Shape = CombatAttackMsg.KunaiTeleportShape, X = origin.x, Y = origin.y, Facing = (byte)(landing.x >= origin.x ? 1 : 0),
+                AttackType = (byte)AttackType.ShurikenDash, Damage = Mathf.Max(1f, machine.CombatProfile.ShurikenDashDamage),
+                P1 = landing.x, P2 = landing.y, P3 = impact.x, P4 = impact.y
+            });
         }
 
-        public static void ResetGuestSeq() { _lastAttackSeq = 0; }
+        private static void SendGuestAttack(CombatAttackMsg msg)
+        {
+            if (OnGuestAttack == null || CoopRuntime.Role != CoopNetRole.Guest) return;
+            uint scene = GetLocalScene();
+            if (scene == 0) return;
+            msg.Frame = unchecked((uint)Time.frameCount);
+            if (OnGuestAttack(scene, msg)) GuestAttacksSent++;
+        }
 
         // ------------------------------------------------------------------ 房主端：客人攻击形状 → 敌人/BOSS 结算
 
@@ -363,6 +323,8 @@ namespace InariOnline.Game.Coop
             switch (at)
             {
                 case AttackType.Dash: range = 3.4f; halfHeight = 1.4f; return;
+                case AttackType.ShurikenDash:
+                case AttackType.ShurikenDashAttack: range = 4f; halfHeight = 1.8f; return;
                 case AttackType.JumpAttack: range = 2.6f; halfHeight = 1.8f; return;
                 case AttackType.StaminaDrainAttack: range = 2.8f; halfHeight = 1.5f; return;
                 case AttackType.ProjectileShuriken:
@@ -449,79 +411,72 @@ namespace InariOnline.Game.Coop
             return e != null;
         }
 
-        /// <summary>房主端：按客人上报的原生攻击形状（或投掷近似范围）对房主世界敌人/BOSS 结算伤害（每个目标一次）。</summary>
         public static void ApplyGuestAttack(byte pid, CombatAttackMsg msg)
         {
-            if (msg == null) return;
+            if (msg == null || CoopRuntime.Role != CoopNetRole.Host || msg.Stamp.SceneHash == 0 || msg.Stamp.SceneHash != GetLocalScene()) return;
             try
             {
-                var gm = Singleton<GameManager>.Instance;
-                if (gm == null) return;
-                // 场景一致性：客人代理若已存在且处于不同场景，本次攻击不应结算到房主当前世界的敌人
-                uint hostHash = AvatarStateUtil.GetLocalSceneHash(gm);
                 var proxy = PlayerCloneService.Find(pid);
-                if (hostHash != 0 && proxy != null && proxy.IsProxy && proxy.HasAvatarState && proxy.SceneHash != 0 && proxy.SceneHash != hostHash)
+                var source = proxy != null && proxy.IsProxy && proxy.Machine != null ? proxy.Machine.Entity : null;
+                var owner = new MarkOwner(new PlayerId(pid), msg.Stamp.Connection);
+                if (!CoopRuntime.Players.IsCurrent(owner)) return;
+                if (!CoopRuntime.Players.TryResolveOwner(source, out var sourceOwner) || !sourceOwner.Equals(owner)) source = null;
+                bool kunaiTeleport = msg.Shape == CombatAttackMsg.KunaiTeleportShape;
+                Vector2 impact = new Vector2(msg.P3, msg.P4);
+                var targets = UnityEngine.Object.FindObjectsByType<WeaktableCharacterInGameEntity>(FindObjectsSortMode.None);
+                WeaktableCharacterInGameEntity kunaiTarget = null;
+                float nearest = 1.25f * 1.25f;
+                foreach (var target in targets)
                 {
-                    CoopLog.I($"[Combat] 客人 P{pid} 与房主不在同一场景（客人 0x{proxy.SceneHash:x8} / 房主 0x{hostHash:x8}），忽略本次攻击");
-                    return;
+                    if (target == null || target.IsDead ||
+                        !(target is EnemyInGameEntity || target is BossInGameEntity) || !IsInScene(target, msg.Stamp.SceneHash) ||
+                        !TryGetEntityBounds(target, out var min, out var max)) continue;
+                    if (kunaiTeleport)
+                    {
+                        var closest = new Vector2(Mathf.Clamp(impact.x, min.x, max.x), Mathf.Clamp(impact.y, min.y, max.y));
+                        float distance = (impact - closest).sqrMagnitude + ((min + max) * 0.5f - impact).sqrMagnitude * 0.0001f;
+                        if (distance > nearest) continue;
+                        nearest = distance;
+                        kunaiTarget = target;
+                        continue;
+                    }
+                    if (MatchesAttack(msg, min, max)) ApplyToEntity(target, msg, source, owner);
                 }
-                AttackType at = (AttackType)msg.AttackType;
-                if (msg.AttackType == 0) at = AttackType.CommonAttack;
-                Vector2 p = new Vector2(msg.X, msg.Y);
-                float face = msg.Facing == 0 ? -1f : 1f;
-                float dmg = Mathf.Max(1f, msg.Damage);
-                var source = gm.PlayerStateMachine != null ? gm.PlayerStateMachine.Entity : null;
-
-                float stateRange = 0f, stateHalfH = 0f;
-                if (msg.Shape == ShapeStateBox) GetStateAttackBox(at, out stateRange, out stateHalfH);
-
-                int applied = 0;
-                var enemies = UnityEngine.Object.FindObjectsByType<EnemyInGameEntity>(FindObjectsSortMode.None);
-                for (int i = 0; i < enemies.Length; i++)
-                {
-                    var e = enemies[i]; if (e == null || e.IsDead) continue;
-                    if (!TryGetEntityBounds(e, out var min, out var max)) continue;
-                    if (!MatchesAttack(msg, face, at, stateRange, stateHalfH, p, min, max, 0.8f, 1.6f)) continue;
-                    ApplyToEntity(e, dmg, at, source, pid, out bool ok);
-                    if (ok) applied++;
-                }
-                var bosses = UnityEngine.Object.FindObjectsByType<BossInGameEntity>(FindObjectsSortMode.None);
-                for (int i = 0; i < bosses.Length; i++)
-                {
-                    var b = bosses[i]; if (b == null || b.IsDead) continue;
-                    if (!TryGetEntityBounds(b, out var min, out var max)) continue;
-                    if (!MatchesAttack(msg, face, at, stateRange, stateHalfH, p, min, max, 1.5f, 2.5f)) continue;
-                    ApplyToEntity(b, dmg, at, source, pid, out bool ok);
-                    if (ok) applied++;
-                }
-                if (applied == 0)
-                    CoopLog.I($"[Combat] 客人 P{pid} 攻击（{at}，形状 {msg.Shape}）未命中任何存活敌人/BOSS");
+                if (kunaiTarget == null) return;
+                if (kunaiTarget is EnemyInGameEntity enemy && !enemy.BuffComponent.CanShurikenHit()) return;
+                Patches.MarkHookLogic.ApplyGuestMark(kunaiTarget, owner, msg.Facing == 0 ? 180f : 0f);
+                ApplyToEntity(kunaiTarget, msg, source, owner);
             }
             catch (Exception ex) { CoopLog.W("[Combat] 客人攻击结算异常：" + ex.Message); }
         }
 
-        private static bool MatchesAttack(CombatAttackMsg msg, float face, AttackType at, float stateRange, float stateHalfH,
-            Vector2 p, Vector2 min, Vector2 max, float bossRangeBonus, float bossHalfBonus)
+        private static bool IsInScene(InGameEntity entity, uint scene)
         {
-            if (msg.Shape != ShapeStateBox)
-                return ShapeOverlaps(msg, face, min, max);
-            // 近似状态框：以敌人中心（优先受击框中心）做朝向侧矩形判定
-            Vector2 c = (min + max) * 0.5f;
-            Vector2 d = c - p;
-            if (d.x * face < -0.5f || d.x * face > stateRange + bossRangeBonus) return false;
-            if (Mathf.Abs(d.y) > stateHalfH + bossHalfBonus) return false;
-            return true;
+            string name = entity.gameObject.scene.name;
+            return !AvatarStateUtil.IsValidGameplaySceneName(name) || AvatarStateUtil.HashScene(name) == scene;
         }
 
-        private static void ApplyToEntity(WeaktableCharacterInGameEntity entity, float dmg, AttackType at, InGameEntity source, byte pid, out bool ok)
+        private static bool MatchesAttack(CombatAttackMsg msg, Vector2 min, Vector2 max)
         {
-            ok = false;
-            if (entity == null || entity.IsDead) return;
-            var sender = new DamageSender(dmg, source) { AttackType = at };
+            float face = msg.Facing == 0 ? -1f : 1f;
+            if (msg.Shape != ShapeStateBox)
+                return ShapeOverlaps(msg, face, min, max);
+            GetStateAttackBox((AttackType)msg.AttackType, out float range, out float halfHeight);
+            return HitShapeMath.BoxOverlapsAabb(new Vector2(msg.X + (range - 0.5f) * 0.5f * face, msg.Y),
+                new Vector2(range + 0.5f, halfHeight * 2f), 0f, min, max);
+        }
+
+        private static void ApplyToEntity(WeaktableCharacterInGameEntity entity, CombatAttackMsg msg, PlayerInGameEntity source, MarkOwner owner)
+        {
+            float direction = Mathf.Sign(entity.transform.position.x - msg.X);
+            var sender = new GuestDamageSender(msg.Damage, source, owner)
+            {
+                AttackType = (AttackType)msg.AttackType, DirectionX = direction, Angle = direction < 0f ? 180f : 0f,
+                HitOrigin = new Vector2(msg.X, msg.Y)
+            };
             entity.RequestDamage(sender);
             HostAttacksApplied++;
-            ok = true;
-            CoopLog.I($"[Combat] 客人 P{pid} 攻击（{at}）结算到 {entity.name}：伤害 {dmg:0.#}（剩余血量 {entity.Health:0.#}）");
+            CoopLog.I($"[Combat] {owner.Player} 攻击（{sender.AttackType}）命中 {entity.name}，剩余血量 {entity.Health:0.#}");
         }
     }
 }
