@@ -4,7 +4,7 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot
 $gameDir = Join-Path $root ".tools\game-run"
 $exe = Join-Path $gameDir "Inari.exe"
-if (-not (Test-Path $exe)) { throw "Test copy not found: $exe (run tools/build.ps1 first)" }
+if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Test copy not found: $exe (prepare .tools/game-run, then run tools/build.ps1 -DeployTestCopy)" }
 $env:SteamAppId = "5573140"
 $env:SteamGameId = "5573140"
 Start-Process -FilePath $exe -WorkingDirectory $gameDir

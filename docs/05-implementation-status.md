@@ -134,7 +134,7 @@
 - **主菜单残留名牌**：`DrawNameplates` 现在只在 `PlayMode == GameMode` 且对象激活时绘制；退出存档/回主菜单/加载中不再显示玩家名字、信号与气泡。
 - **房主退出存档 → 客人自动退出**：房主端检测到 `GameMode → MenuMode`（退出存档回主菜单）时向客人发 `SessionEnd("房主结束了游戏")` + 系统留言，0.8 秒后关闭房间；客人收到会话结束/连接关闭后在游戏中自动发布 `GameInGame2MainMenuScenarioEvent` 回到主菜单，并自动离开房间。房主直接关闭游戏进程时，客人由 SNS 断开触发同样的自动退出。
 - **客人端显示房主操控的角色**：`CoopRemotePlayerView` 在客人端克隆一个只做显示的房主角色镜像（关闭玩法/输入/碰撞/物理/相机，仅保留外观），位置/朝向由快照 `PlayerId=0` 驱动；房主名牌、四格信号与发言气泡也显示在这个镜像角色头顶。客人离开/会话结束/退出存档时销毁镜像。
-- 场景/位置同步、全员共同剧情等保持 3.12 的行为；测试 92 通过。注意：若本机测试目录仍开着游戏，`tools/build.ps1` 的自动部署会因文件占用失败，重新解压新测试包或关掉游戏后再运行 `tools/build.ps1` 即可。
+- 场景/位置同步、全员共同剧情等保持 3.12 的行为；测试 92 通过。现行构建默认仅产出文件，部署方式见第 5 节。
 
 ## 3.14 标题页名牌、房主角色名牌、房间保留与“进入游戏”按钮（2026-12-29）
 
@@ -442,29 +442,27 @@
 
 ## 5. 如何构建与验证
 
-工作区已放置本地 .NET 8 SDK（`.tools/dotnet`）与 BepInEx 参考/测试副本（`.tools/` 已被 git 忽略）：
+主仓库的 `.tools` 下已有 .NET 8 SDK 与 BepInEx。独立 worktree 可以引用主仓库的游戏和加载器文件。
 
 ```powershell
-$env:DOTNET_ROOT = "D:\project\INARI-Online\.tools\dotnet"
-$env:PATH = "$env:DOTNET_ROOT;$env:PATH"
-
-# 运行全部测试（97 项）
-dotnet test tests\InariOnline.Tests\InariOnline.Tests.csproj -c Release
-
-# 构建插件（默认引用 Game.bak 与 .tools/bepinex 下的程序集，可用 INARI_GAME_DIR / BepInExCoreDir 覆盖）
-dotnet build src\InariOnline.Mod\InariOnline.Mod.csproj -c Release
+$main = 'D:/project/INARI-Online'
+$env:INARI_GAME_DIR = Join-Path $main 'Game.bak'
+$bepinex = Join-Path $main '.tools/bepinex'
+$env:BepInExCoreDir = Join-Path $bepinex 'BepInEx/core'
+$sdk = Join-Path $main '.tools/dotnet/dotnet.exe'
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/build.ps1 -DotnetPath $sdk -OutputDir dist/release-audit
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/pack-test.ps1 -BepInExDir $bepinex -OutputDir dist/release-audit
 ```
 
-产物：`src/InariOnline.Mod/bin/Release/netstandard2.1/` 下的 `InariOnline.Mod.dll`、`InariOnline.Core.dll`、`InariOnline.Transport.dll`、`InariOnline.Steam.dll`、`InariOnline.Game.dll` + `LiteNetLib.dll`（NuGet 1.3.5）+ `zpix.ttf`，放入 `<游戏>/BepInEx/plugins/InariOnline/`。
+`build.ps1` 先检查游戏及加载器引用，运行单元测试和构建，再从编译输出暂存五个插件 DLL 与 `LiteNetLib.dll`。`InariOnline/BepInEx/plugins/InariOnline/manifest.json` 记录各文件的字节数与 SHA-256。`pack-test.ps1` 用同一目录作为输入，校验清单、白名单、加载器和说明文件，校验 ZIP 后输出大小与 SHA-256。默认输出目录是 `dist/`。Windows 测试包附带 BepInEx 5.4.23.5 x64 和 Doorstop 4.5.0，分发时请同时提供 [对应 Doorstop 源码](../THIRD-PARTY-NOTICES.md)。
 
-测试副本 `.tools/game-run` 已装好 BepInEx 5.4.23.5 + 插件，可在 Steam 运行时用如下方式启动（不修改 Steam 安装目录）：
+需要部署时，向 `build.ps1` 传入 `-DeployTestCopy`，选择当前工作区的 `.tools/game-run`。部署到其他已经存在的游戏目录时，使用 `-DeployGameDir <游戏根目录> -ConfirmGameDeploy`。脚本校验暂存文件后只替换 `BepInEx/plugins/InariOnline/`。先退出目标游戏，以免模组文件被占用。
 
 ```powershell
-$env:SteamAppId = "5573140"; $env:SteamGameId = "5573140"
-Start-Process "D:\project\INARI-Online\.tools\game-run\Inari.exe" -WorkingDirectory "D:\project\INARI-Online\.tools\game-run"
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/run-test-game.ps1
 ```
 
-游戏内：`F9` 诊断面板，`F8` 联机大厅面板；`Debug.AutoHostLobby=true` 可自动创建大厅（仅测试）。日志：`.tools/game-run/BepInEx/LogOutput.log`。
+`F8` 显示联机入口及禁用原因，`F9` 显示版本状态、必需补丁计数和失败详情。版本门禁和必需补丁检查通过后，模组才附着 Steam，并允许搜索、自动开房及邀请入房。`Debug.AllowUnverifiedGameBuild` 只放行未登记的构建，必需补丁仍须通过。日志位于测试副本的 `BepInEx/LogOutput.log`。
 
 ## 3.40 协作攻击同步第二版：怪物/BOSS 命中客人回传受击 + 客人攻击多目标/攻击类型/场景校验（2026-12-29，协议 v12）
 

@@ -68,6 +68,23 @@ namespace InariOnline.Tests
             Assert.False(result.OnlineAllowed);
         }
 
+        [Theory]
+        [InlineData(true, VersionGateStatus.Supported, true, false)]
+        [InlineData(true, VersionGateStatus.Supported, false, true)]
+        [InlineData(true, VersionGateStatus.DevOverride, true, false)]
+        [InlineData(true, VersionGateStatus.DevOverride, false, true)]
+        [InlineData(true, VersionGateStatus.UnsupportedGameBuild, true, true)]
+        [InlineData(true, VersionGateStatus.ProbeFailed, true, true)]
+        [InlineData(true, null, true, true)]
+        [InlineData(false, VersionGateStatus.Supported, true, true)]
+        public void OnlineEntry_RequiresEnabledCompatibleBuildAndRequiredPatches(
+            bool enabled, VersionGateStatus? status, bool requiredPatchesApplied, bool blocked)
+        {
+            var version = status.HasValue ? new VersionGateResult(status.Value, Make(), null, "版本检查详情") : null;
+            var reason = VersionGate.GetOnlineEntryBlockReason(enabled, version, requiredPatchesApplied);
+            Assert.Equal(blocked, !string.IsNullOrWhiteSpace(reason));
+        }
+
         [Fact]
         public void Compatibility_Requires_Exact_Protocol_And_Fingerprint()
         {

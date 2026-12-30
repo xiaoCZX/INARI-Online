@@ -60,6 +60,15 @@ namespace InariOnline.Core.GameBuild
                 $"当前游戏构建 {fingerprint.ShortTag} 尚未通过联机适配验证（可能是游戏刚更新）。联机功能已禁用，单机不受影响；请等待模组更新。");
         }
 
+        public static string GetOnlineEntryBlockReason(bool enabled, VersionGateResult version, bool allRequiredPatchesApplied)
+        {
+            if (!enabled) return "联机模组已在配置中关闭。";
+            if (version == null) return "尚未识别当前游戏版本。";
+            if (!version.OnlineAllowed) return string.IsNullOrEmpty(version.Message) ? "当前游戏版本不支持联机。" : version.Message;
+            if (!allRequiredPatchesApplied) return "必需的联机补丁校验或应用失败，详情请查看 F9 或日志。";
+            return null;
+        }
+
         /// <summary>两端是否允许进入同一会话：协议版本、游戏指纹都必须完全一致。</summary>
         public static bool AreCompatible(int localProtocolVersion, string localFingerprint, int remoteProtocolVersion, string remoteFingerprint)
         {

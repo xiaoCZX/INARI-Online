@@ -16,8 +16,8 @@ namespace InariOnline.Mod
         public VersionGateResult Gate;
         public PatchReport Patches;
         public string ProbeError;
-        /// <summary>联机入口是否可用：版本门禁通过 + 必需补丁全部应用 + 模组启用。后续还会叠加 Steam/大厅就绪状态。</summary>
-        public bool OnlineEntryAvailable;
+        public string OnlineEntryBlockReason { get; internal set; } = "正在检查联机兼容性。";
+        public bool OnlineEntryAvailable => OnlineEntryBlockReason == null;
     }
 
     [BepInPlugin(PluginInfo.Guid, PluginInfo.Name, PluginInfo.Version)]
@@ -40,9 +40,6 @@ namespace InariOnline.Mod
             CoopLog.Error = msg => Log.LogError(msg);
 
             Log.LogInfo($"INARI Online {PluginInfo.Version} (protocol {PluginInfo.ProtocolVersion}) loading | Unity {Application.unityVersion} | dataPath={Application.dataPath}");
-
-            _harmony = new Harmony(PluginInfo.Guid);
-            State.Patches = PatchRegistry.ApplyAll(_harmony);
 
             // ---- 游戏版本门禁：M0 已核实为 Mono / Unity 6000.3.9f1 / Steamworks.NET 2025.165.0 ----
             if (GameBuildFingerprint.TryProbe(Application.dataPath, out var fp, out var probeError))
@@ -67,8 +64,15 @@ namespace InariOnline.Mod
                 else Log.LogWarning($"[Gate] {State.Gate.Status}: {State.Gate.Message}");
             }
 
-            State.OnlineEntryAvailable = Cfg.Enabled.Value && State.Gate != null && State.Gate.OnlineAllowed && State.Patches.AllRequiredApplied;
-            Log.LogInfo($"[Gate] onlineEntryAvailable={State.OnlineEntryAvailable} (enabled={Cfg.Enabled.Value}, gate={State.Gate?.Status}, patches={State.Patches.AppliedCount}/{State.Patches.Entries.Count})");
+            if (Cfg.Enabled.Value && State.Gate.OnlineAllowed)
+            {
+                _harmony = new Harmony(PluginInfo.Guid);
+                State.Patches = PatchRegistry.ApplyAll(_harmony);
+            }
+            State.OnlineEntryBlockReason = VersionGate.GetOnlineEntryBlockReason(Cfg.Enabled.Value, State.Gate,
+                State.Patches?.AllRequiredApplied == true);
+            if (State.OnlineEntryAvailable) Log.LogInfo("[Gate] 联机入口可用，必需补丁已全部应用。");
+            else Log.LogWarning("[Gate] 联机入口禁用：" + State.OnlineEntryBlockReason);
 
             if (Cfg.Enabled.Value)
             {
@@ -82,6 +86,7 @@ namespace InariOnline.Mod
             OnlineRuntime.Shutdown();
             _harmony?.UnpatchSelf();
             CoopRuntime.ResetSession();
+            State = new PluginState();
             Log.LogInfo("INARI Online unloaded.");
         }
     }
