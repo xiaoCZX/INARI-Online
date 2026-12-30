@@ -1235,6 +1235,11 @@ namespace InariOnline.Mod
                     status = Teal("房主已经开始游戏，你还在标题页");
                     sub = Muted("点击上方“进入游戏”即可回到房主的游戏中。");
                 }
+                else if (OnlineRuntime.GuestSaveEntryNotice is string notice)
+                {
+                    status = Teal("已加入房间，当前仍在普通存档");
+                    sub = Muted(notice);
+                }
                 else if (OnlineRuntime.ClientInGame)
                 {
                     status = Success("已进入游戏：你的操作正在同步给房主");
