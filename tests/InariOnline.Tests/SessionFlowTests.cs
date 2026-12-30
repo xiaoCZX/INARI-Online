@@ -31,7 +31,7 @@ namespace InariOnline.Tests
             using (var h = new SessionHarness())
             {
                 Assert.Equal(22, ProtocolConstants.Version);
-                var c = h.AddClient(1, o => o.ProtocolVersion = 19);
+                var c = h.AddClient(1, o => o.ProtocolVersion = 21);
                 Assert.Equal(SessionState.Closed, c.Session.State);
                 Assert.Contains("VersionMismatch", c.Game.Ended.Single().Message);
                 Assert.Empty(h.HostGame.Joined);
@@ -209,6 +209,8 @@ namespace InariOnline.Tests
             // 迟到加入：JoinAccepted → StartSession（直接进入 InGame 会话）→ 基线
             Assert.Equal(SessionState.InGame, c2.Session.State);
             Assert.Equal((byte)2, c2.Session.LocalPlayerId);
+            Assert.NotEqual(0u, c1.Session.RoundId);
+            Assert.Equal(c1.Session.RoundId, c2.Session.RoundId);
             Assert.Equal(2, h.Host.JoinedPlayerCount);
             Assert.NotEmpty(c2.Game.Baselines);
             Assert.Equal(h.HostGame.Baseline, c2.Game.Baselines[0]);

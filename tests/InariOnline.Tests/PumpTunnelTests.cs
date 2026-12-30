@@ -32,7 +32,7 @@ namespace InariOnline.Tests
             Assert.Equal(hello.GameFingerprintTag, decoded.GameFingerprintTag);
             Assert.Equal(hello.ModVersion, decoded.ModVersion);
             Assert.Equal(hello.PasswordProof, decoded.PasswordProof);
-            Assert.Equal(PumpProtocol.Version, decoded.PumpVersion);
+            Assert.Equal((ushort)3, decoded.PumpVersion);
         }
 
         [Fact]

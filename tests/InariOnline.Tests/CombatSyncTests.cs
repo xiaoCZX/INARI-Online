@@ -14,7 +14,7 @@ namespace InariOnline.Tests
         internal static void ReportPose(SessionHarness h, SessionHarness.ClientNode c, uint scene, ushort seq = 1,
             byte flags = 1, byte hp = 100, float x = 1f, float y = 2f)
         {
-            c.Session.SendControl(new PlayerPresenceMsg { InGame = true }.Encode());
+            c.Session.SendControl(new PlayerPresenceMsg { RoundId = c.Session.RoundId, InSave = true, InGame = true }.Encode());
             c.Session.SetCombatScene(scene);
             h.Network.DeliverAll();
             c.Session.SendCombatAvatar(new AvatarStateMsg { SceneHash = scene, Seq = seq, Flags = flags, Hp = hp, PosX = x, PosY = y });
@@ -107,7 +107,12 @@ namespace InariOnline.Tests
             h.Network.DeliverAll();
             Assert.Equal(SessionState.InGame, c.Session.State);
             h.Host.SetCombatScene(Scene);
+            AvatarStateMsg receivedPose = null;
+            h.Host.AvatarStateReceived += (_, pose) => receivedPose = pose;
             ReportPose(h, c, Scene);
+            Assert.True(h.Host.TryGetCombatPose(1, Scene, out var combatPose));
+            Assert.Same(receivedPose, combatPose);
+            Assert.Equal(h.Host.RoundId, combatPose.RoundId);
 
             CombatAttackMsg hostGot = null; byte hostPid = 255;
             h.Host.CombatAttackReceived += (pid, m) => { hostPid = pid; hostGot = m; };
@@ -186,7 +191,7 @@ namespace InariOnline.Tests
             h.Network.Host.RaisePacket(1, PacketChannel.Control, forged.Encode());
             Assert.Equal(2, accepted); // Same scene hash, previous guest visit.
 
-            c.Session.SendControl(new PlayerPresenceMsg { InGame = false }.Encode());
+            c.Session.SendControl(new PlayerPresenceMsg { RoundId = c.Session.RoundId, InSave = true, InGame = false }.Encode());
             var away = Attack(3);
             Assert.True(c.Session.SendCombatAttack(Scene, away));
             h.Network.DeliverAll();

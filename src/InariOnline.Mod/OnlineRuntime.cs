@@ -27,7 +27,7 @@ namespace InariOnline.Mod
     /// 全部在主线程 Update 中轮询，不阻塞游戏。
     /// 目前只建立“可用的 P2P 隧道”，游戏世界同步（M4+）尚未接入。
     /// </summary>
-    public static class OnlineRuntime
+    public static partial class OnlineRuntime
     {
         private sealed class LobbyValidator : IPumpHandshakeValidator
         {
@@ -81,11 +81,11 @@ namespace InariOnline.Mod
             if (request == null || Role != LobbyRole.Host) return;
             if (_admission?.Respond(request.SteamId, request.Id, accept) != true)
             {
-                Status = "加入申请已失效";
+                Status = Localization.T("lobby.approval_stale");
                 return;
             }
             string name = SteamGateway.GetPersonaName(request.SteamId);
-            Status = accept ? $"已同意 {name} 的加入申请，等待连接" : $"已拒绝 {name} 的加入申请";
+            Status = accept ? Localization.T("lobby.approval_granted", name) : Localization.T("lobby.approval_denied", name);
             HostBroadcastSystemChat(Status);
         }
 
@@ -136,22 +136,8 @@ namespace InariOnline.Mod
         private static readonly Dictionary<byte, byte> _lastGatherStateSent = new Dictionary<byte, byte>();
         private static readonly Dictionary<byte, CatchUpStateMsg> _lastCatchUpStateSent = new Dictionary<byte, CatchUpStateMsg>();
         private static ulong _kickedLobbyId;
-        private static string _pendingRemoteCutsceneKey;
-        private static float _pendingRemoteCutsceneUntil;
         private static HostMigratingMsg _hostHandoffNotice;
         private static string _pendingHostGoneReason;
-        private static readonly Dictionary<byte, bool> _guestDead = new Dictionary<byte, bool>();
-        private static readonly Dictionary<byte, bool> _guestPresent = new Dictionary<byte, bool>();
-        private static readonly Dictionary<byte, float> _guestAvatarAt = new Dictionary<byte, float>();
-        private static bool _teamWipeTriggered;
-        private sealed class CutsceneGate
-        {
-            public readonly HashSet<byte> Expected = new HashSet<byte>();
-            public readonly HashSet<byte> Triggered = new HashSet<byte>();
-            public float Deadline;
-        }
-        private static readonly Dictionary<string, CutsceneGate> _cutsceneGates = new Dictionary<string, CutsceneGate>();
-        private static readonly HashSet<string> _cutscenePlayedKeys = new HashSet<string>();
         private static bool _migrationWaiting;
         private static float _migrationDeadline;
         private static float _migrationReconnectDeadline;
@@ -178,11 +164,13 @@ namespace InariOnline.Mod
             public float Deadline;
             public float ReadyAt;
             public bool MoveRequested;
+            public bool CrossedScene;
             public bool IsInvite;
             public byte InviteId;
             public bool GoToBoss;
             public bool IsCatchUp;
             public bool Forced;
+            public ulong CatchUpReservationId;
             public string RoleTag = string.Empty;
             public float RetryUntil;
         }
@@ -191,9 +179,6 @@ namespace InariOnline.Mod
         // ---- 追赶传送 ----
         private static RespawnRuleEngine _catchUpEngine;
         private static float _nextCatchUpPoll;
-        private static int _latestRespawnIndex;
-        private static string _latestRespawnScene = string.Empty;
-        private static float _latestRespawnX, _latestRespawnY;
         public static bool CatchUpCanUse { get; private set; }
         public static int CatchUpRemainingUses { get; private set; }
         public static int CatchUpGap { get; private set; }
@@ -224,7 +209,7 @@ namespace InariOnline.Mod
         private static float _joinApprovalRetryAt;
         private static bool _joinApprovalWaiting;
         private static float _joinApprovalStartedAt;
-        public static Action<ulong, string> JoinPasswordPrompt;
+        public static Action<ulong, bool> JoinPasswordPrompt;
         public static bool RoomIsPublic => _roomIsPublic;
         /// <summary>本机是否被该大厅的房主踢出过（在加入前直接拦截，避免反复加入大厅再被隧道握手拒绝）。</summary>
         public static bool IsKickedFromLobby(ulong lobbyId) => _kickedLobbyId != 0 && lobbyId == _kickedLobbyId;
@@ -663,7 +648,7 @@ namespace InariOnline.Mod
                 if (steamId != 0) return SteamGateway.GetPersonaName(steamId);
             }
             catch (Exception) { }
-            return $"队友 {playerId}";
+            return Localization.T("lobby.teammate", playerId);
         }
 
         private static void ResetGatherState()
@@ -672,8 +657,6 @@ namespace InariOnline.Mod
             _guestSceneNames.Clear();
             _pendingHostTp.Active = false;
             _pendingGuestTp.Active = false;
-            _pendingRemoteCutsceneKey = null;
-            _pendingRemoteCutsceneUntil = 0f;
             _gather.Cancel();
             _lastGatherStateSent.Clear();
             _lastCatchUpStateSent.Clear();
@@ -702,67 +685,6 @@ namespace InariOnline.Mod
             foreach (var id in _joinedScratch) _hostSession.SendControl(id, bytes);
         }
 
-        private static void HostBroadcastRespawnActivated(RespawnActivatedMsg msg, byte skipPid = 255)
-        {
-            if (_hostSession == null || msg == null) return;
-            try
-            {
-                var bytes = msg.Encode();
-                _hostSession.GetJoinedPlayerIds(_joinedScratch);
-                foreach (var id in _joinedScratch)
-                {
-                    if (id == skipPid) continue;
-                    _hostSession.SendControl(id, bytes);
-                }
-            }
-            catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[Rules] 广播重生点激活失败：" + ex.Message); }
-        }
-
-        // ---- 追赶传送（房主权威） ----
-
-        private static void RebuildCatchUpEngine(SessionRules rules)
-        {
-            if (_hostSession == null || rules == null) return;
-            try
-            {
-                var old = _catchUpEngine;
-                var players = new List<PlayerId> { PlayerId.Host };
-                _hostSession.GetJoinedPlayerIds(_joinedScratch);
-                foreach (var pid in _joinedScratch) if (pid != 0) players.Add(new PlayerId(pid));
-                var eng = new RespawnRuleEngine(rules.DeathMode, rules.ToPenalty(), players, rules.ToCatchUp());
-                if (old != null) eng.CopyProgressFrom(old);
-                _catchUpEngine = eng;
-                UpdateHostCatchUpUi(Time.unscaledTime);
-                InariOnlinePlugin.Log.LogInfo($"[CatchUp] 规则更新后重建追赶引擎：enabled={eng.CatchUp.Enabled} gap>={eng.CatchUp.GapThreshold} limit={eng.CatchUp.LimitMode} force={eng.CatchUp.ForceTeleportEnabled} forceGap>{eng.CatchUp.ForceGapThreshold}");
-            }
-            catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[CatchUp] 重建引擎异常：" + ex.Message); }
-        }
-
-        private static void InitCatchUpEngine()
-        {
-            _latestRespawnIndex = 0;
-            _latestRespawnScene = string.Empty;
-            _latestRespawnX = 0f; _latestRespawnY = 0f;
-            _nextCatchUpPoll = 0f;
-            try
-            {
-                var rules = _hostSession?.Rules ?? BuildRules();
-                var players = new List<PlayerId> { PlayerId.Host };
-                if (_hostSession != null)
-                {
-                    _hostSession.GetJoinedPlayerIds(_joinedScratch);
-                    foreach (var pid in _joinedScratch) if (pid != 0) players.Add(new PlayerId(pid));
-                }
-                _catchUpEngine = new RespawnRuleEngine(rules.DeathMode, rules.ToPenalty(), players, rules.ToCatchUp());
-                InariOnlinePlugin.Log.LogInfo($"[CatchUp] 追赶传送规则已初始化：enabled={_catchUpEngine.CatchUp.Enabled} gap>={_catchUpEngine.CatchUp.GapThreshold} limit={_catchUpEngine.CatchUp.LimitMode} force={_catchUpEngine.CatchUp.ForceTeleportEnabled} forceGap>{_catchUpEngine.CatchUp.ForceGapThreshold}");
-            }
-            catch (Exception ex)
-            {
-                _catchUpEngine = null;
-                InariOnlinePlugin.Log.LogWarning("[CatchUp] 初始化异常：" + ex.Message);
-            }
-        }
-
         private static void ClearCatchUpUi()
         {
             CatchUpCanUse = false; CatchUpRemainingUses = 0; CatchUpGap = 0;
@@ -772,7 +694,7 @@ namespace InariOnline.Mod
 
         private static CatchUpStateMsg BuildCatchUpState(PlayerId player, float now)
         {
-            var msg = new CatchUpStateMsg { RemainingUses = 0 };
+            var msg = new CatchUpStateMsg { RoundId = _hostSession?.RoundId ?? 0 };
             if (_catchUpEngine == null) return msg;
             try
             {
@@ -782,8 +704,10 @@ namespace InariOnline.Mod
                 int self = ps.RespawnPointIndex;
                 int gap = Math.Max(0, active - self);
                 int remaining = _catchUpEngine.CatchUp.LimitMode == CatchUpLimitMode.None ? -1 : _catchUpEngine.GetRemainingTeleports(player, now);
-                float? force = _catchUpEngine.GetForceTeleportRemaining(player, now);
-                bool can = _catchUpEngine.CheckCatchUpTeleport(player, now).Success && _latestRespawnIndex > 0;
+                bool ready = CanStartCatchUp(player.Value, now);
+                float? force = ready ? _catchUpEngine.GetForceTeleportRemaining(player, now) : null;
+                bool can = _catchUpEngine.ActiveCheckpoint.Index > 0 && ready &&
+                    _catchUpEngine.CheckCatchUpTeleport(player, now).Success;
                 msg.SelfIndex = self; msg.ActiveIndex = active; msg.Gap = gap; msg.RemainingUses = remaining;
                 msg.ForceRemainingMs = (ushort)Mathf.Clamp(Mathf.RoundToInt((force ?? 0f) * 1000f), 0, 65535);
                 msg.Flags = (byte)((can ? 1 : 0) | (force.HasValue ? 2 : 0));
@@ -802,178 +726,10 @@ namespace InariOnline.Mod
             CatchUpForceRemaining = st.ForceRemainingMs / 1000f;
         }
 
-        private static void UpdateHostCatchUpUi(float now)
-        {
-            ApplyCatchUpUiState(BuildCatchUpState(PlayerId.Host, now));
-        }
-
-        private static void HostRecordCheckpoint(byte pid, RespawnActivatedMsg msg, float now)
-        {
-            if (_catchUpEngine == null || msg == null) return;
-            try
-            {
-                var player = new PlayerId(pid);
-                _catchUpEngine.EnsurePlayer(player);
-                int idx = Math.Max(0, (int)msg.Index);
-                if (idx > 0) _catchUpEngine.SetPlayerRespawnPointIndex(player, idx, now);
-                if (idx > 0 && idx >= _latestRespawnIndex)
-                {
-                    _latestRespawnIndex = idx;
-                    _latestRespawnScene = msg.SceneName ?? string.Empty;
-                    _latestRespawnX = msg.X; _latestRespawnY = msg.Y;
-                }
-                InariOnlinePlugin.Log.LogInfo($"[CatchUp] 记录 P{pid} 重生点：index={idx} scene={msg.SceneName} pos=({msg.X:0.0},{msg.Y:0.0})；最新={_latestRespawnIndex}@{_latestRespawnScene}({_latestRespawnX:0.0},{_latestRespawnY:0.0})");
-            }
-            catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[CatchUp] 记录重生点异常：" + ex.Message); }
-        }
-
-        private static void HostExecuteCatchUpTeleport(PlayerId player, bool forced, float now)
-        {
-            if (_latestRespawnIndex <= 0 || string.IsNullOrEmpty(_latestRespawnScene))
-            {
-                if (player.Value == 0) SetGatherNotice("无法追赶传送：尚未有可用的最新重生点", 6f);
-                return;
-            }
-            float x = _latestRespawnX, y = _latestRespawnY;
-            string scene = _latestRespawnScene;
-            InariOnlinePlugin.Log.LogInfo($"[CatchUp] 执行{(forced ? "强制" : "主动")}追赶传送：P{player.Value} -> 最新重生点 #{_latestRespawnIndex} {scene} ({x:0.0},{y:0.0})");
-            if (player.Value == 0)
-            {
-                if (!SameSceneName(LocalSceneName(), scene))
-                {
-                    SetGatherNotice($"正在切换到最新重生点所在场景 {scene} 后传送……", 30f);
-                    ScheduleHostTeleport(scene, x, y, isInvite: false, inviteId: 0, goToBoss: false, isCatchUp: true, forced: forced);
-                    return;
-                }
-                bool ok = CoopWorldQuery.TeleportPlayer(PlayerId.Host, new Vector3(x, y, 0f));
-                SetGatherNotice(ok ? (forced ? "已被强制传送到最新重生点" : "已追赶传送到最新重生点") : "追赶传送失败：目的地没有可站立的地面（最新重生点区域可能尚未在本地加载）", 6f);
-                return;
-            }
-            try { CoopWorldQuery.TeleportPlayer(player, new Vector3(x, y, 0f)); } catch (Exception) { }
-            try
-            {
-                _hostSession?.SendControl(player.Value, new CatchUpTeleportMsg { X = x, Y = y, Forced = (byte)(forced ? 1 : 0), SceneName = scene }.Encode());
-            }
-            catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[CatchUp] 发送追赶传送失败：" + ex.Message); }
-        }
-
-        private static void HostHandleCatchUpRequest(byte pid)
-        {
-            if (_catchUpEngine == null) { if (pid == 0) SetGatherNotice("追赶传送不可用", 4f); return; }
-            var player = new PlayerId(pid);
-            float now = Time.unscaledTime;
-            _catchUpEngine.EnsurePlayer(player);
-            var res = _catchUpEngine.TryCatchUpTeleport(player, now);
-            if (!res.Success)
-            {
-                string why;
-                switch (res.Reason)
-                {
-                    case CatchUpReason.FeatureDisabled: why = "追赶传送未开启"; break;
-                    case CatchUpReason.GapTooSmall: why = $"与最新重生点相差 {res.ToRespawnPointIndex - res.FromRespawnPointIndex} 个，尚未达到 {_catchUpEngine.CatchUp.GapThreshold} 个"; break;
-                    case CatchUpReason.NoRemainingUses: why = "本周期追赶传送次数已用完"; break;
-                    default: why = res.Reason.ToString(); break;
-                }
-                InariOnlinePlugin.Log.LogInfo($"[CatchUp] P{pid} 主动追赶传送被拒绝：{why}");
-                if (pid == 0) SetGatherNotice("无法追赶传送：" + why, 5f);
-                else { try { _hostSession?.SendControl(pid, BuildCatchUpState(player, now).Encode()); } catch (Exception) { } }
-                return;
-            }
-            if (pid == 0) UpdateHostCatchUpUi(now);
-            HostExecuteCatchUpTeleport(player, false, now);
-        }
-
-        public static void RequestCatchUpFromUi()
-        {
-            if (Role == LobbyRole.Host) HostHandleCatchUpRequest(0);
-            else if (Role == LobbyRole.Guest && _clientSession != null)
-            {
-                _clientSession.SendControl(SimpleExtraMessages.CatchUpRequest());
-                SetGatherNotice("正在请求追赶传送到最新重生点……", 3f);
-            }
-        }
-
         private static bool SameCatchUpState(CatchUpStateMsg a, CatchUpStateMsg b)
         {
             return a != null && b != null && a.SelfIndex == b.SelfIndex && a.ActiveIndex == b.ActiveIndex && a.Gap == b.Gap &&
                    a.RemainingUses == b.RemainingUses && a.ForceRemainingMs == b.ForceRemainingMs && a.Flags == b.Flags;
-        }
-
-        /// <summary>
-        /// 模式1（观战到新重生点激活）：如果全体在场玩家都阵亡，则不再无限等待新重生点，
-        /// 由房主统一触发全体在上一重生点复活并通知所有客人。
-        /// </summary>
-        private static void HostPollTeamWipe()
-        {
-            try
-            {
-                if (_hostSession == null || _hostSession.State == SessionState.Closed) { _teamWipeTriggered = false; return; }
-                var rules = CoopRuntime.Rules;
-                if (rules == null || rules.DeathMode != DeathMode.SpectateUntilNextRespawnPoint) { _teamWipeTriggered = false; return; }
-                if (!IsLocalInGameMode()) { _teamWipeTriggered = false; return; }
-                bool allDead = RespawnRuleRuntime.WaitingRespawn && RespawnRuleRuntime.Spectating;
-                if (allDead)
-                {
-                    float now = Time.unscaledTime;
-                    _hostSession.GetJoinedPlayerIds(_joinedScratch);
-                    for (int i = 0; i < _joinedScratch.Count; i++)
-                    {
-                        byte pid = _joinedScratch[i];
-                        // 仅统计仍在关卡游戏中的客人（标题页/未进入游戏的客人不计入“全体阵亡”）
-                        if (!_guestPresent.TryGetValue(pid, out bool present) || !present) continue;
-                        if (!_guestAvatarAt.TryGetValue(pid, out float at) || now - at > 2f) continue;
-                        if (!_guestDead.TryGetValue(pid, out bool dead) || !dead) { allDead = false; break; }
-                    }
-                }
-                if (!allDead) { _teamWipeTriggered = false; return; }
-                if (_teamWipeTriggered) return;
-                _teamWipeTriggered = true;
-                InariOnlinePlugin.Log.LogInfo("[Rules] 死亡模式1：全体玩家均已阵亡，统一在上一重生点复活");
-                RespawnRuleRuntime.OnTeamWipeRespawn();
-                try { _hostSession.BroadcastTeamRespawn(); } catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[Rules] 广播全体复活失败：" + ex.Message); }
-            }
-            catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[Rules] 全体阵亡检测异常：" + ex.Message); }
-        }
-
-        private static void HostPollCatchUp(float now)
-        {
-            if (_catchUpEngine == null || _hostSession == null || Lobby == null || Lobby.Role != LobbyRole.Host) return;
-            // 只有会话真正处于游戏进行中才发送追赶状态；房主回到标题/房间里时不向客人发送游戏内 HUD 数据
-            if (_hostSession.State != SessionState.InGame)
-            {
-                if (CatchUpCanUse || CatchUpForceActive) ClearCatchUpUi();
-                _lastCatchUpStateSent.Clear();
-                return;
-            }
-            try
-            {
-                if (_catchUpEngine.CatchUp.Enabled && _catchUpEngine.CatchUp.ForceTeleportEnabled)
-                {
-                    var tick = _catchUpEngine.Update(now);
-                    if (tick.ForcedTeleports.Count > 0)
-                    {
-                        foreach (var p in tick.ForcedTeleports) HostExecuteCatchUpTeleport(p, true, now);
-                    }
-                    _catchUpEngine.RefreshForceCountdowns(now);
-                }
-            }
-            catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[CatchUp] 轮询异常：" + ex.Message); }
-            if (now < _nextCatchUpPoll) return;
-            _nextCatchUpPoll = now + 0.25f;
-            UpdateHostCatchUpUi(now);
-            _hostSession.GetJoinedPlayerIds(_joinedScratch);
-            foreach (var pid in _joinedScratch)
-            {
-                if (pid == 0) continue;
-                try
-                {
-                    var st = BuildCatchUpState(new PlayerId(pid), now);
-                    if (_lastCatchUpStateSent.TryGetValue(pid, out var last) && SameCatchUpState(last, st)) continue;
-                    _lastCatchUpStateSent[pid] = st;
-                    _hostSession.SendControl(pid, st.Encode());
-                }
-                catch (Exception) { }
-            }
         }
 
         // ---- 房间可见性 / 密码 / 踢人 ----
@@ -1008,7 +764,7 @@ namespace InariOnline.Mod
             if (Role != LobbyRole.Host || Lobby == null || Busy) return;
             string requested = password ?? string.Empty;
             byte[] proof = requested.Length == 0 ? Array.Empty<byte>() : RoomPassword.ComputeProof(requested, Lobby.PasswordSalt);
-            if (!Lobby.UpdatePassword(proof)) { Status = "更新房间密码失败"; return; }
+            if (!Lobby.UpdatePassword(proof)) { Status = Localization.T("lobby.password_update_failed"); return; }
             _roomPassword = requested;
             _admission?.SetPassword(proof);
             HostBroadcastSystemChat(_roomPassword.Length > 0 ? "房主设置了房间密码，新加入的玩家需要输入密码" : "房主清除了房间密码，新加入的玩家可直接进入");
@@ -1023,118 +779,14 @@ namespace InariOnline.Mod
             string name = string.IsNullOrEmpty(displayName) ? steamId.ToString(CultureInfo.InvariantCulture) : displayName;
             if (!Lobby.IsMember(steamId) && !_hostPump.TryGetPlayerIdBySteam(steamId, out _))
             {
-                Status = $"{name} 已离开房间";
+                Status = Localization.T("lobby.member_gone", name);
                 return;
             }
             _admission.Kick(steamId);
             _hostGame?.ForgetReconnectPosition(steamId);
             bool closed = _hostPump.Revoke(steamId);
-            Status = closed ? $"已移出 {name}，重新加入需申请" : $"已限制 {name} 的加入权限，接入需申请";
+            Status = closed ? Localization.T("lobby.kick_member", name) : Localization.T("lobby.restrict_member", name);
             HostBroadcastSystemChat(Status);
-        }
-
-        // ---- 全员共同剧情（CutsceneSync） ----
-
-        private static void OnLocalCutscenePlayed(string key)
-        {
-            if (string.IsNullOrEmpty(key)) return;
-            if (Role == LobbyRole.Host) HostHandleCutsceneTriggered(0, key);
-            else if (Role == LobbyRole.Guest && _clientSession != null)
-            {
-                _clientSession.SendControl(new CutsceneTriggerMsg { Key = key }.Encode());
-                InariOnlinePlugin.Log.LogInfo($"[Cutscene] 客人本地上报剧情触发：{key}（等待所有玩家触发后共同播放）");
-            }
-        }
-
-        private static void HostHandleCutsceneTrigger(byte pid, CutsceneTriggerMsg msg)
-        {
-            if (msg != null) HostHandleCutsceneTriggered(pid, msg.Key);
-        }
-
-        /// <summary>房主收集触发进度：房间内所有玩家都触发同一剧情 key 后才共同播放（带超时兜底）。</summary>
-        private static void HostHandleCutsceneTriggered(byte pid, string key)
-        {
-            if (_hostSession == null || string.IsNullOrEmpty(key)) return;
-            var rules = CoopRuntime.Rules;
-            if (rules == null || !rules.CoopCutsceneAllPlayers)
-            {
-                InariOnlinePlugin.Log.LogInfo($"[Cutscene] 全员共同剧情未开启，忽略剧情同步 {key}");
-                return;
-            }
-            if (_cutscenePlayedKeys.Contains(key))
-            {
-                InariOnlinePlugin.Log.LogInfo($"[Cutscene] 剧情 {key} 已共同播放过，忽略重复触发 P{pid}" + (pid != 0 ? "（向该客人补发共同播放指令）" : string.Empty));
-                if (pid != 0)
-                {
-                    try { _hostSession.SendControl(pid, new CutsceneSyncMsg { Action = 0, Key = key }.Encode()); } catch (Exception) { }
-                }
-                return;
-            }
-            if (!_cutsceneGates.TryGetValue(key, out var gate))
-            {
-                gate = new CutsceneGate { Deadline = Time.unscaledTime + 15f };
-                gate.Expected.Add(0); // 房主
-                _hostSession.GetJoinedPlayerIds(_joinedScratch);
-                for (int i = 0; i < _joinedScratch.Count; i++) gate.Expected.Add(_joinedScratch[i]);
-                _cutsceneGates[key] = gate;
-            }
-            gate.Triggered.Add(pid);
-            HostTryResolveCutsceneGate(key, gate);
-        }
-
-        private static void HostPollCutsceneGates()
-        {
-            if (_cutsceneGates.Count == 0) return;
-            float now = Time.unscaledTime;
-            List<string> keys = null;
-            foreach (var kv in _cutsceneGates) { if (now >= kv.Value.Deadline) { if (keys == null) keys = new List<string>(); keys.Add(kv.Key); } }
-            if (keys == null) return;
-            for (int i = 0; i < keys.Count; i++)
-            {
-                if (_cutsceneGates.TryGetValue(keys[i], out var gate))
-                {
-                    InariOnlinePlugin.Log.LogWarning($"[Cutscene] 剧情 {keys[i]} 等待全员触发超时（{gate.Triggered.Count}/{gate.Expected.Count}），强制开始共同播放");
-                    HostResolveCutsceneGate(keys[i], gate);
-                }
-            }
-        }
-
-        private static void HostRecheckCutsceneGatesAfterPlayerLeft(byte pid)
-        {
-            if (_cutsceneGates.Count == 0) return;
-            List<string> keys = new List<string>(_cutsceneGates.Keys);
-            for (int i = 0; i < keys.Count; i++)
-            {
-                if (!_cutsceneGates.TryGetValue(keys[i], out var gate)) continue;
-                gate.Expected.Remove(pid);
-                gate.Triggered.Remove(pid);
-                HostTryResolveCutsceneGate(keys[i], gate);
-            }
-        }
-
-        private static void HostTryResolveCutsceneGate(string key, CutsceneGate gate)
-        {
-            int missing = 0;
-            foreach (var p in gate.Expected) if (!gate.Triggered.Contains(p)) missing++;
-            InariOnlinePlugin.Log.LogInfo($"[Cutscene] 剧情 {key} 触发进度：{gate.Triggered.Count}/{gate.Expected.Count}（还需 {missing} 位玩家触发）");
-            if (missing > 0) return;
-            HostResolveCutsceneGate(key, gate);
-        }
-
-        private static void HostResolveCutsceneGate(string key, CutsceneGate gate)
-        {
-            _cutsceneGates.Remove(key);
-            if (!_cutscenePlayedKeys.Add(key)) return;
-            // 房主本地播放（房主本地 Play 之前已被拦截；若房主自己还未加载出 timeline 则重试机制会处理）
-            try { CutsceneSync.PlayRemote(key); } catch (Exception) { }
-            var bytes = new CutsceneSyncMsg { Action = 0, Key = key }.Encode();
-            _hostSession.GetJoinedPlayerIds(_joinedScratch);
-            int sent = 0;
-            foreach (var id in _joinedScratch)
-            {
-                try { _hostSession.SendControl(id, bytes); sent++; } catch (Exception) { }
-            }
-            InariOnlinePlugin.Log.LogInfo($"[Cutscene] 全员已触发剧情 {key}，开始共同播放并通知 {sent} 位客人");
         }
 
         private static string LocalSceneName()
@@ -1185,40 +837,46 @@ namespace InariOnline.Mod
             catch (Exception) { return false; }
         }
 
-        private static void ScheduleHostTeleport(string sceneName, float x, float y, bool isInvite, byte inviteId, bool goToBoss, bool isCatchUp = false, bool forced = false)
+        private static void ScheduleHostTeleport(string sceneName, float x, float y, bool isInvite, byte inviteId, bool goToBoss, bool isCatchUp = false, bool forced = false, ulong catchUpReservationId = 0)
         {
             var p = _pendingHostTp;
+            CancelPendingCatchUp(p, true);
             p.Active = true;
             p.Scene = sceneName ?? string.Empty;
             p.X = x; p.Y = y;
             p.Deadline = Time.unscaledTime + 35f;
             p.ReadyAt = 0f;
             p.MoveRequested = false;
+            p.CrossedScene = false;
             p.RetryUntil = 0f;
             p.IsInvite = isInvite;
             p.InviteId = inviteId;
             p.GoToBoss = goToBoss;
             p.IsCatchUp = isCatchUp;
             p.Forced = forced;
+            p.CatchUpReservationId = catchUpReservationId;
             p.RoleTag = "host";
             InariOnlinePlugin.Log.LogInfo($"[Gather] 房主跨场景传送已排队：目标场景={p.Scene} 坐标=({x:0.0},{y:0.0}) invite={isInvite} goToBoss={goToBoss}（等待场景加载完成后传送）");
         }
 
-        private static void ScheduleGuestTeleport(string sceneName, float x, float y, bool goToBoss, bool isCatchUp = false, bool forced = false)
+        private static void ScheduleGuestTeleport(string sceneName, float x, float y, bool goToBoss, bool isCatchUp = false, bool forced = false, ulong catchUpReservationId = 0)
         {
             var p = _pendingGuestTp;
+            CancelPendingCatchUp(p, false);
             p.Active = true;
             p.Scene = sceneName ?? string.Empty;
             p.X = x; p.Y = y;
             p.Deadline = Time.unscaledTime + 35f;
             p.ReadyAt = 0f;
             p.MoveRequested = false;
+            p.CrossedScene = false;
             p.RetryUntil = 0f;
             p.IsInvite = !goToBoss;
             p.InviteId = 0;
             p.GoToBoss = goToBoss;
             p.IsCatchUp = isCatchUp;
             p.Forced = forced;
+            p.CatchUpReservationId = catchUpReservationId;
             p.RoleTag = "guest";
             InariOnlinePlugin.Log.LogInfo($"[Gather] 客人跨场景传送已排队：目标场景={p.Scene} 坐标=({x:0.0},{y:0.0}) goToBoss={goToBoss}（等待场景加载完成后传送）");
         }
@@ -1233,6 +891,7 @@ namespace InariOnline.Mod
                 if (gm.SceneTranslationManager != null && gm.SceneTranslationManager.IsLoadingScene) return true; // 正在切换中：继续等待
                 InariOnlinePlugin.Log.LogInfo($"[Gather] 开始切换场景：{LocalSceneName()} -> {p.Scene}（{p.RoleTag}）");
                 p.MoveRequested = true;
+                p.CrossedScene = true;
                 gm.MoveScene(p.Scene, skipTransition: false, isLoad: true);
                 return true;
             }
@@ -1245,6 +904,7 @@ namespace InariOnline.Mod
 
         private static void FinishPendingTeleport(PendingLocalTeleport p, bool isHost, bool ok, string why)
         {
+            CompletePendingCatchUp(p, isHost, ok);
             p.Active = false;
             if (ok)
             {
@@ -1308,6 +968,12 @@ namespace InariOnline.Mod
         private static void TickPendingTeleport(PendingLocalTeleport p, bool isHost, float now)
         {
             if (!p.Active) return;
+            if (p.IsCatchUp && (CoopRuntime.Rules?.CatchUpEnabled != true ||
+                Singleton<GameManager>.Instance?.PlayerStateMachine?.CurrentStateType == PlayerStateType.Dead))
+            {
+                FinishPendingTeleport(p, isHost, false, "已取消追赶");
+                return;
+            }
             if (now > p.Deadline)
             {
                 FinishPendingTeleport(p, isHost, false, "切换场景超时");
@@ -1322,7 +988,7 @@ namespace InariOnline.Mod
             {
                 // 已经在目标场景且加载完成 → 不重复 MoveScene，直接等待落地
                 string cur = LocalSceneName();
-                bool alreadyThere = SameSceneName(cur, p.Scene) && IsSceneLoadedNow(p.Scene);
+                bool alreadyThere = (p.IsCatchUp ? cur == p.Scene : SameSceneName(cur, p.Scene)) && IsSceneLoadedNow(p.Scene);
                 if (!alreadyThere)
                 {
                     if (!TryStartPendingSceneMove(p)) { FinishPendingTeleport(p, isHost, false, "无法切换场景"); return; }
@@ -1333,6 +999,8 @@ namespace InariOnline.Mod
                 InariOnlinePlugin.Log.LogInfo($"[Gather] 已处于目标场景 {p.Scene}（{p.RoleTag}），无需切换，准备传送");
             }
             if (!IsGameSceneReadyNow(p.Scene)) return;
+            if (p.IsCatchUp && (!RespawnCheckpointObjects.TryGetActiveScene(Singleton<GameManager>.Instance, out var activeRoot) ||
+                activeRoot.SceneName != p.Scene)) return;
             if (p.ReadyAt <= 0f) { p.ReadyAt = now + 0.35f; return; } // 场景加载完成后稍等流式/物理稳定
             if (now < p.ReadyAt) return;
 
@@ -1348,22 +1016,23 @@ namespace InariOnline.Mod
                 ok = _clientGame != null && _clientGame.TeleportLocalPlayerTo(p.X, p.Y);
                 if (!ok) failWhy = "目的地没有可站立的地面（场景加载后仍无法落地）";
             }
+            if (ok && p.IsCatchUp) ok = ConfirmLocalLanding(p);
             if (!ok)
             {
                 // 场景刚加载时流式/物理碰撞可能尚未稳定：短暂重试目标坐标；期间若角色不在可行走地面（旧场景坐标留在新场景会掉虚空），先救回当前场景默认出生点
                 if (p.RetryUntil <= 0f) p.RetryUntil = now + 2.5f;
                 if (now < p.RetryUntil)
                 {
-                    if (!IsLocalPlayerOnGround()) TryRescueToSceneSpawn(isHost);
+                    if ((!p.IsCatchUp || p.CrossedScene) && !IsLocalPlayerOnGround()) TryRescueToSceneSpawn(isHost);
                     p.ReadyAt = now + 0.4f;
                     return;
                 }
                 // 重试后仍无地面（或坐标本身在本地世界不可站立）：回退到当前场景默认出生点，绝不回滚到旧场景坐标导致掉虚空
-                if (TryTeleportToSceneSpawn(isHost, out float sx, out float sy))
+                if ((!p.IsCatchUp || p.CrossedScene) && TryTeleportToSceneSpawn(isHost, out float sx, out float sy))
                 {
                     InariOnlinePlugin.Log.LogWarning($"[Gather] 目的地 ({p.X:0.0},{p.Y:0.0}) 无地面，已回退到场景默认出生点 ({sx:0.0},{sy:0.0})（{p.RoleTag} scene={p.Scene}）");
                     SetGatherNotice("目的地无可站立地面，已传送到场景默认出生点", 6f);
-                    FinishPendingTeleport(p, isHost, true, null);
+                    FinishPendingTeleport(p, isHost, !p.IsCatchUp, "已回退到场景默认出生点");
                     return;
                 }
             }
@@ -1634,7 +1303,7 @@ namespace InariOnline.Mod
                 if (settings.AsSpan().SequenceEqual(_localRuleSettings)) return;
                 _localRuleSettings = settings;
                 _hostSession.BroadcastRulesUpdate(newRules);
-                CoopRuntime.Rules = newRules;
+                ApplyGameplayRules(newRules);
                 RebuildCatchUpEngine(newRules);
                 try { InariOnline.Game.Coop.CoopBalanceRuntime.RefreshAllInScene(); } catch (Exception) { }
                 InariOnlinePlugin.Log.LogInfo("[Session] 房主更新房间规则并已实时下发给客人（全员共同剧情=" + (RoomCoopCutscene ? "开" : "关") + "）");
@@ -1746,40 +1415,42 @@ namespace InariOnline.Mod
                 }
                 RegisterHostPlayerIfNeeded();
                 HostPollGather();
-                HostPollCatchUp(Time.unscaledTime);
-                HostPollCutsceneGates();
-                HostPollTeamWipe();
-                TickPendingHostTeleport(Time.unscaledTime);
                 bool inGame = IsHostInGameScene(out var sceneName);
                 if (inGame && !_hostWasInGameMode)
                 {
                     InariOnlinePlugin.Log.LogInfo($"[Session] 检测到房主进入游戏模式（场景 {sceneName}），会话状态={(_hostSession != null ? _hostSession.State.ToString() : "null")}");
                     if (_hostSession != null && _hostSession.State == SessionState.Lobby) TryBeginHostLoad(sceneName);
                 }
-                if (!inGame && _hostWasInGameMode)
+                if (!inGame && (_hostWasInGameMode || _catchUpEngine != null || _hostSession?.State == SessionState.Loading || HostInGame))
                 {
-                    bool hostReturnedToMenu = IsMainMenuSceneLoaded();
-                    if (!hostReturnedToMenu)
+                    var gm = Singleton<GameManager>.Instance;
+                    bool hostReturnedToMenu = gm?.PlayMode == PlayMode.MenuMode && gm.SceneTranslationManager?.IsLoadingScene != true;
+                    if (hostReturnedToMenu && _hostSession != null)
                     {
-                        try { var gm0 = Singleton<GameManager>.Instance; hostReturnedToMenu = gm0 != null && gm0.PlayMode == PlayMode.MenuMode; } catch (Exception) { }
-                    }
-                    if (hostReturnedToMenu && Lobby != null && Lobby.Role == LobbyRole.Host && _hostSession != null &&
-                        (_hostSession.State == SessionState.InGame || _hostSession.State == SessionState.Loading))
-                    {
-                        InariOnlinePlugin.Log.LogInfo("[Session] 检测到房主退出存档回到标题：本轮结束，房间保持开放（客人回到标题页但仍留在房间）");
-                        HostBroadcastSystemChat("房主结束了本轮游戏，房间保持开放");
-                        try { _hostSession.SuspendSessionToLobby("房主结束了本轮游戏"); } catch (Exception) { }
-                        try { _hostGame?.ResetRound(); } catch (Exception) { }
-                        _cutsceneGates.Clear();
-                        _cutscenePlayedKeys.Clear();
-                        try { CutsceneSync.ResetSession(); } catch (Exception) { }
-                        ResetGatherState();
-                        ClearCatchUpUi();
+                        ResetGameplayRound();
+                        _hostWasInGameMode = false;
                         _hostBeginLoadPending = false;
-                        Status = "房主已退出游戏，房间保持开放；再次开始游戏时好友可重新进入";
+                        if (_hostSession.State == SessionState.InGame || _hostSession.State == SessionState.Loading)
+                        {
+                            InariOnlinePlugin.Log.LogInfo("[Session] 检测到房主退出存档回到标题：本轮结束，房间保持开放（客人回到标题页但仍留在房间）");
+                            HostBroadcastSystemChat("房主结束了本轮游戏，房间保持开放");
+                            try { _hostSession.SuspendSessionToLobby("房主结束了本轮游戏"); } catch (Exception) { }
+                            try { _hostGame?.ResetRound(); } catch (Exception) { }
+                            ResetGatherState();
+                            Status = "房主已退出游戏，房间保持开放；再次开始游戏时好友可重新进入";
+                        }
                     }
                 }
-                _hostWasInGameMode = inGame;
+                if (inGame)
+                {
+                    _hostWasInGameMode = true;
+                    EnsureCatchUpEngine();
+                    HostPollCheckpoints(now);
+                }
+                HostPollTeamWipe(now);
+                HostPollCatchUp(now);
+                HostPollCutsceneGates(now);
+                TickPendingHostTeleport(now);
                 bool inHostScene = IsHostInGameScene(out var hostScene);
                 if (_hostBeginLoadPending && _hostSession != null && _hostSession.State == SessionState.Lobby && _hostSession.JoinedPlayerCount > 0 && inHostScene)
                 {
@@ -1800,7 +1471,7 @@ namespace InariOnline.Mod
                 {
                     if (now >= _joinApprovalStartedAt + LobbyAdmission.ApprovalSeconds + 3f)
                     {
-                        LeaveFromUi("加入申请已过期，请重新申请");
+                        LeaveFromUi(Localization.T("lobby.approval_expired"));
                         return;
                     }
                     if (_joinApprovalRetryAt > 0f && now >= _joinApprovalRetryAt)
@@ -1822,49 +1493,12 @@ namespace InariOnline.Mod
                     TryScheduleClientRetry("timeout");
                 }
                 _clientPump?.Poll();
-                _clientSession?.SetCombatScene(combatScene);
+                _clientSession?.SetCombatScene(_clientGame?.HasActiveTempSave == true && IsLocalInGameMode() ? combatScene : 0);
                 _clientTransport?.Poll();
                 _clientSession?.Tick(Time.deltaTime);
                 if (_clientSession?.State == SessionState.Loading || _clientSession?.State == SessionState.InGame)
                     _clientGame?.TickSaveEntry();
-                bool hasTempSave = _clientGame?.HasActiveTempSave == true;
-                if (hasTempSave) TickPendingGuestTeleport(Time.unscaledTime);
-                else _pendingGuestTp.Active = false;
-                if (!string.IsNullOrEmpty(_pendingRemoteCutsceneKey))
-                {
-                    if (Time.unscaledTime > _pendingRemoteCutsceneUntil)
-                    {
-                        InariOnlinePlugin.Log.LogWarning($"[Cutscene] 等待本地场景就绪超时，未补播剧情 {_pendingRemoteCutsceneKey}");
-                        _pendingRemoteCutsceneKey = null;
-                    }
-                    else if (hasTempSave && CutsceneSync.PlayRemote(_pendingRemoteCutsceneKey, pendingRetry: true))
-                    {
-                        InariOnlinePlugin.Log.LogInfo($"[Cutscene] 场景就绪后已补播房主同步剧情 {_pendingRemoteCutsceneKey}");
-                        _pendingRemoteCutsceneKey = null;
-                    }
-                }
-                // 客人在场状态上报：进入关卡 / 退出存档回标题（会话仍是 InGame，但房主需要据此显示/移除客人克隆角色）
-                if (_clientSession != null && _clientSession.State == SessionState.InGame && _clientGame != null)
-                {
-                    bool inGameMode = hasTempSave && IsLocalInGameMode();
-                    if (inGameMode != _guestPresenceInGame)
-                    {
-                        _guestPresenceInGame = inGameMode;
-                        try { _clientSession.SendControl(new PlayerPresenceMsg { InGame = inGameMode }.Encode()); } catch (Exception) { }
-                        InariOnlinePlugin.Log.LogInfo($"[Presence] 客人上报：{(inGameMode ? "已进入临时存档" : "未处于联机关卡")}");
-                    }
-                }
-                // 客人自身角色的权威姿态/动画状态上报（30Hz）：房主端据此驱动客人显示代理（位置平滑插值 + 状态动画）
-                if (_clientSession != null && _clientSession.State == SessionState.InGame && hasTempSave && Time.unscaledTime >= _nextAvatarSendAt)
-                {
-                    _nextAvatarSendAt = Time.unscaledTime + 1f / 30f;
-                    try
-                    {
-                        var avatar = _clientGame.BuildAvatarState(unchecked(++_avatarSeq));
-                        if (avatar != null) _clientSession.SendCombatAvatar(avatar);
-                    }
-                    catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[Avatar] 上报姿态异常：" + ex.Message); }
-                }
+                PollGuestGameplayRules(now, _clientGame?.HasActiveTempSave == true);
                 if (PendingInvite != null && Time.unscaledTime > PendingInviteDeadline) { PendingInvite = null; PendingInviteDeadline = 0f; }
                 if (_guestAutoLeaveAt > 0f && Time.unscaledTime >= _guestAutoLeaveAt)
                 {
@@ -1881,6 +1515,7 @@ namespace InariOnline.Mod
                     else _hostLostChecks = 0;
                 }
             }
+            CutsceneSync.Tick(now);
         }
 
         private static void TryAttach()
@@ -1900,7 +1535,7 @@ namespace InariOnline.Mod
                 {
                     try { _hostSession?.BroadcastDespawn(new EntityDespawnMsg { EntityId = id, Reason = reason }); } catch (Exception) { }
                 };
-                Lobby = new SteamLobbyService(state.Fingerprint.ShortTag);
+                Lobby = new SteamLobbyService(state.Fingerprint.ShortTag, Localization.T);
                 Lobby.InviteJoinRequested += OnInviteJoinRequested;
                 Lobby.MemberDeparted += OnSteamMemberDeparted;
                 _personaCallback = Callback<PersonaStateChange_t>.Create(OnPersonaStateChanged);
@@ -1909,6 +1544,7 @@ namespace InariOnline.Mod
                 Status = "Steam 已就绪";
                 InariOnlinePlugin.Log.LogInfo($"[Online] Steam 已附着：appId={SteamGateway.AppId} overlay={SteamGateway.IsOverlayEnabled} relay={relayText}");
                 Attached = true;
+                Localization.ApplyLanguage();
                 ParseLaunchArgsOnce();
             }
             catch (Exception ex)
@@ -1995,20 +1631,20 @@ namespace InariOnline.Mod
                 try
                 {
                     StartHostTunnel();
-                    if (!Lobby.OpenHostedLobby()) throw new InvalidOperationException("无法开放大厅加入入口");
-                    Status = $"大厅已就绪（{Lobby.MaxPlayers} 人合作）：{id}";
+                    if (!Lobby.OpenHostedLobby()) throw new InvalidOperationException(Localization.T("lobby.open_failed"));
+                    Status = Localization.T("lobby.ready", Lobby.MaxPlayers, id);
                 }
                 catch (Exception ex)
                 {
                     Lobby?.Leave();
                     LeaveLocalSession();
-                    Status = "P2P 监听初始化失败：" + ex.Message;
+                    Status = Localization.T("lobby.listener_failed", ex.Message);
                     InariOnlinePlugin.Log.LogError("[Online] StartHostTunnel 失败：" + ex);
                 }
             }
             catch (Exception ex)
             {
-                Status = "创建大厅失败：" + ex.Message;
+                Status = Localization.T("lobby.create_failed", ex.Message);
                 InariOnlinePlugin.Log.LogWarning("[Online] HostFromUi：" + ex.Message);
                 if (Lobby != null && Lobby.Role == LobbyRole.None) LeaveLocalSession();
             }
@@ -2059,14 +1695,12 @@ namespace InariOnline.Mod
             }
             catch (Exception ex)
             {
-                Status = "加入失败：" + ex.Message;
+                Status = Localization.T("lobby.join_failed", ex.Message);
                 InariOnlinePlugin.Log.LogWarning("[Online] JoinFromUi：" + ex.Message);
                 if (Lobby != null && Lobby.Role == LobbyRole.None) LeaveLocalSession();
-                string msg = ex.Message ?? string.Empty;
-                if (msg.Contains("密码"))
+                if (ex is LobbyPasswordException passwordError)
                 {
-                    // 房间需要密码或密码错误：弹出密码输入框，输入后重试加入
-                    try { JoinPasswordPrompt?.Invoke(lobbyId, msg); } catch (Exception) { }
+                    try { JoinPasswordPrompt?.Invoke(lobbyId, passwordError.Incorrect); } catch (Exception) { }
                 }
             }
             finally { Busy = false; }
@@ -2089,7 +1723,7 @@ namespace InariOnline.Mod
             if (Role == LobbyRole.Host)
             {
                 if (BeginHostHandoff(statusOverride)) return;
-                HostNotifyClose("房主关闭了房间");
+                HostNotifyClose(Localization.T("lobby.host_closed"));
             }
             else if (Role == LobbyRole.Guest)
             {
@@ -2117,7 +1751,7 @@ namespace InariOnline.Mod
             {
                 if (!Lobby.TryCreateHandoff(candidate.SteamId, _admission.GetKickedSteamIds(), _hostSession.Rules, out _outgoingHandoff))
                 {
-                    Status = "无法保存房间准入策略，房主仍在房间";
+                    Status = Localization.T("lobby.handoff_policy_failed");
                     return true;
                 }
                 Busy = true;
@@ -2128,12 +1762,12 @@ namespace InariOnline.Mod
                 _transferRequested = false;
                 _handoffAborting = !Lobby.PrepareHandoff(_outgoingHandoff);
                 if (!_handoffAborting) _hostSession.NotifyHostMigrating(_outgoingHandoff.Successor, _outgoingHandoff.PlanDigest);
-                Status = _handoffAborting ? "房主移交准备失败，正在恢复房间" : $"正在等待 P{candidate.PlayerId} 确认接管…";
+                Status = _handoffAborting ? Localization.T("lobby.handoff_restoring") : Localization.T("lobby.handoff_waiting_for_successor", candidate.PlayerId);
             }
             catch (Exception ex)
             {
                 _handoffAborting = true;
-                Status = "房主移交准备失败，房主仍在房间";
+                Status = Localization.T("lobby.handoff_prepare_failed");
                 InariOnlinePlugin.Log.LogWarning("[Migration] 准备移交失败：" + ex.Message);
             }
             return true;
@@ -2151,12 +1785,12 @@ namespace InariOnline.Mod
                     if (!Lobby.IsMember(SteamGateway.LocalSteamId) || Lobby.IsMember(_hostAwaitingOldLeave.OldHost)) return;
                     if (_hostAwaitingOldLeave.WasJoinable && !Lobby.OpenHostedLobby())
                     {
-                        Status = "已接管房间，正在重试开放加入入口";
+                        Status = Localization.T("lobby.handoff_open_retry");
                         return;
                     }
                     _hostAwaitingOldLeave = null;
                     Busy = false;
-                    Status = "你已成为新房主，等待好友重新连接";
+                    Status = Localization.T("lobby.handoff_new_host");
                     return;
                 }
 
@@ -2164,7 +1798,7 @@ namespace InariOnline.Mod
                 if (Lobby.ConfirmHandoff(handoff))
                 {
                     Lobby.LeaveForMigration();
-                    string result = _handoffLeaveStatus ?? "已离开房间，房主已移交";
+                    string result = _handoffLeaveStatus ?? Localization.T("lobby.handoff_left");
                     LeaveLocalSession();
                     Busy = false;
                     Status = result;
@@ -2174,7 +1808,7 @@ namespace InariOnline.Mod
                 ulong owner = Lobby.GetCurrentOwnerSteamId();
                 if (owner != handoff.OldHost)
                 {
-                    if (now >= _handoffDeadline) Status = "房主移交尚未确认，旧房主继续留在房间";
+                    if (now >= _handoffDeadline) Status = Localization.T("lobby.handoff_waiting_for_commit");
                     return;
                 }
 
@@ -2187,24 +1821,24 @@ namespace InariOnline.Mod
                     _handoffAborting = true;
                     if (!Lobby.RestoreHandoff(handoff))
                     {
-                        Status = "房主移交失败，正在重试恢复房间入口";
+                        Status = Localization.T("lobby.handoff_restore_retry");
                         return;
                     }
                     _outgoingHandoff = null;
                     _admission.Paused = false;
                     Busy = false;
-                    Status = "房主移交失败，原房主已恢复房间";
+                    Status = Localization.T("lobby.handoff_restored");
                     return;
                 }
                 if (_transferRequested || response != handoff.ReadyValue) return;
                 _transferRequested = Lobby.TransferLobbyOwnership(handoff);
                 _handoffAborting = !_transferRequested;
                 _handoffDeadline = now + 12f;
-                Status = _transferRequested ? "正在确认 Steam 所有权并等待新房主监听…" : "Steam 拒绝转交所有权，正在恢复房间";
+                Status = _transferRequested ? Localization.T("lobby.handoff_confirming_owner") : Localization.T("lobby.handoff_owner_refused");
             }
             catch (Exception ex)
             {
-                Status = "房主移交遇到错误，房主仍在房间";
+                Status = Localization.T("lobby.handoff_error");
                 InariOnlinePlugin.Log.LogWarning("[Migration] 移交处理失败：" + ex.Message);
                 _handoffRetryAt = now + 1f;
             }
@@ -2239,7 +1873,7 @@ namespace InariOnline.Mod
                 try { Lobby.CloseEntryAfterHostLoss(); }
                 catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[Migration] 无法关闭遗留大厅入口：" + ex.Message); }
             }
-            Status = "已确认原房主离开或移交，正在等待新房主就绪…";
+            Status = Localization.T("lobby.handoff_waiting_for_host");
             InariOnlinePlugin.Log.LogInfo("[Migration] " + reason);
             return true;
         }
@@ -2276,7 +1910,7 @@ namespace InariOnline.Mod
                         _hostHandoffNotice = null;
                         _migrationWaiting = false;
                         _migrationReconnectDeadline = now + 25f;
-                        Status = "新房主已就绪，正在重新连接…";
+                        Status = Localization.T("lobby.handoff_reconnecting");
                         StartClientTunnel();
                     }
                 }
@@ -2287,7 +1921,7 @@ namespace InariOnline.Mod
                     _hostHandoffNotice = null;
                     _guestHandoffFailed = false;
                     _migrationWaiting = false;
-                    Status = "房主移交已取消，原房间继续开放";
+                    Status = Localization.T("lobby.handoff_cancelled");
                     if (reconnect && _guestAutoLeaveAt == 0f && !_joinApprovalWaiting) StartClientTunnel(isRetry: true);
                 }
             }
@@ -2301,13 +1935,13 @@ namespace InariOnline.Mod
                 // A failed successor keeps trying to return ownership while the old host is still here.
                 if (_guestHandoffFailed && _guestHandoff != null && Lobby.IsMember(_guestHandoff.OldHost))
                 {
-                    Status = "接管失败，正在将大厅所有权交还原房主";
+                    Status = Localization.T("lobby.handoff_returning_owner");
                     return;
                 }
-                LeaveFromUi("房主迁移失败：未收到已确认的新房主，已离开房间");
+                LeaveFromUi(Localization.T("lobby.handoff_unconfirmed"));
             }
             else if (_migrationReconnectDeadline > 0f && now >= _migrationReconnectDeadline)
-                LeaveFromUi("房主已移交，重新连接新房主超时，已离开房间");
+                LeaveFromUi(Localization.T("lobby.handoff_reconnect_timeout"));
         }
 
         private static bool IsAuthorizedHandoff(LobbyHandoff handoff) => _guestHandoff?.Encoded == handoff.Encoded ||
@@ -2317,10 +1951,8 @@ namespace InariOnline.Mod
         {
             try { _clientGame?.ExitSaveToMainMenu(); } catch (Exception) { }
             DisposeClientTunnel();
-            RespawnRuleRuntime.ClearPending();
-            RespawnRuleRuntime.LocalCheckpointActivated = null;
             CoopRuntime.ResetSession();
-            ClearCatchUpUi();
+            CanGoToBoss = false; SelfInBossFight = false; BossFightActive = false;
             _joinApprovalWaiting = false;
             _joinApprovalRetryAt = 0f;
             _clientRetryAt = 0f;
@@ -2345,7 +1977,7 @@ namespace InariOnline.Mod
                 _migrationWaiting = false;
                 Busy = true;
                 _handoffRetryAt = 0f;
-                Status = "接管已就绪，等待原房主离开…";
+                Status = Localization.T("lobby.handoff_waiting_for_departure");
             }
             catch (Exception ex)
             {
@@ -2355,7 +1987,7 @@ namespace InariOnline.Mod
                 _migrationWaiting = true;
                 _migrationDeadline = now + 15f;
                 _handoffRetryAt = now;
-                Status = "接管失败，正在将大厅所有权交还原房主";
+                Status = Localization.T("lobby.handoff_returning_owner");
                 InariOnlinePlugin.Log.LogWarning("[Migration] 接管失败：" + ex.Message);
                 Lobby.RespondToHandoff(handoff, ready: false);
                 Lobby.ReturnHandoffOwnership(handoff);
@@ -2375,7 +2007,7 @@ namespace InariOnline.Mod
             _admission.Requested += request =>
             {
                 string name = SteamGateway.GetPersonaName(request.SteamId);
-                Status = $"【加入申请】{name} 请求重新加入房间（按 Y 同意 / N 拒绝，10 秒内有效）";
+                Status = Localization.T("lobby.approval_requested", name, LobbyAdmission.ApprovalSeconds);
             };
             _hostPump = new HostPump(_snsListener, new LobbyValidator(Lobby, _admission), Lobby.MaxPlayers);
             _hostPump.PeerOpened += OnHostPeerOpened;
@@ -2388,20 +2020,6 @@ namespace InariOnline.Mod
 
             CoopRuntime.ResetSession();
             CoopRuntime.Role = CoopNetRole.Host;
-            RespawnRuleRuntime.ResetForSession();
-            RespawnRuleRuntime.LocalCheckpointActivated = pid =>
-            {
-                var rp = new RespawnActivatedMsg
-                {
-                    PlayerId = 0, Index = (ushort)Mathf.Clamp(RespawnRuleRuntime.LocalCheckpointIndex, 0, 65535),
-                    X = RespawnRuleRuntime.LastCheckpointX, Y = RespawnRuleRuntime.LastCheckpointY,
-                    SceneName = RespawnRuleRuntime.LastCheckpointScene ?? string.Empty
-                };
-                HostRecordCheckpoint(0, rp, Time.unscaledTime);
-                InariOnlinePlugin.Log.LogInfo($"[Rules] 房主本地激活新重生点（index={rp.Index}），广播给客人");
-                HostBroadcastRespawnActivated(rp);
-            };
-
             // 会话层（M4）：隧道之上跑 Join/Ready/Load/StartSession + 输入/快照/事件/基线
             _hostAdapter = new HostPacketAdapter(_hostTransport, _hostPump);
             _hostGame = new CoopHostGame(HostVoiceSteamId);
@@ -2435,6 +2053,7 @@ namespace InariOnline.Mod
                     VoiceEngine.BindHostPeer(pid, HostVoiceSteamId(pid));
                     PublishVoiceRoster();
                 }
+                _team.Add(pid);
                 _catchUpEngine?.EnsurePlayer(new PlayerId(pid));
                 TunnelReady = true;
                 Status = $"好友已连接（{_hostSession.JoinedPlayerCount + 1}/{Lobby.MaxPlayers}）";
@@ -2454,18 +2073,13 @@ namespace InariOnline.Mod
                 CoopRuntime.Players.UnbindConnection(player);
                 Lobby?.PublishPeerIdentity(pid, 0);
                 if (VoiceEngine.RemovePeer(pid, steamId)) PublishVoiceRoster();
-                _catchUpEngine?.RemovePlayer(player);
-                _lastCatchUpStateSent.Remove(pid);
                 _lastGatherStateSent.Remove(pid);
                 _bubbleText[pid] = null;
                 _bubbleUntil[pid] = 0f;
                 _hostStorySyncedPeers.Remove(pid);
                 _guestBossFight.Remove(pid);
                 _guestSceneNames.Remove(pid);
-                _guestDead.Remove(pid);
-                _guestPresent.Remove(pid);
-                _guestAvatarAt.Remove(pid);
-                HostRecheckCutsceneGatesAfterPlayerLeft(pid);
+                RemoveGuestRuleState(pid, disconnected: true);
                 InariOnlinePlugin.Log.LogInfo($"[Session] 客人 P{pid} 离开会话：{reason}（状态 {_hostSession.State}）");
                 HostBroadcastSystemChat($"{GetPlayerDisplayName(pid)} 离开了房间");
                 TunnelReady = _hostSession.JoinedPlayerCount > 0;
@@ -2475,7 +2089,12 @@ namespace InariOnline.Mod
             {
                 if (st != SessionState.InGame) ClearCombatRound();
                 if (st == SessionState.Loading) StartVoiceRound();
-                else if (st == SessionState.Lobby || st == SessionState.Closed) VoiceEngine.EndRound();
+                else if (st == SessionState.Lobby || st == SessionState.Closed)
+                {
+                    VoiceEngine.EndRound();
+                    ResetGameplayRound(resumeDeath: st == SessionState.Closed && _hostWasInGameMode);
+                }
+                if (st == SessionState.InGame) BeginHostNetworkRound();
                 InariOnlinePlugin.Log.LogInfo($"[Session] 房主会话状态 -> {st}");
                 if (st == SessionState.Loading || st == SessionState.Lobby) _hostStorySyncedPeers.Clear(); // 新一轮/回到房间：允许重新发送一次剧情同步
                 if (st == SessionState.Loading) { Status = "游戏已开始，等待好友进入游戏……"; HostBroadcastSystemChat("房主开始了游戏"); }
@@ -2507,22 +2126,17 @@ namespace InariOnline.Mod
             _hostSession.GatherResponded += (pid, msg) => HostHandleGatherResponse(pid, msg);
             _hostSession.BossGoRequested += pid => HostHandleBossGo(pid);
             _hostSession.ChatSendRequested += (pid, msg) => HostAcceptChat(pid, msg != null ? msg.Text : string.Empty);
-            _hostSession.CutsceneTriggerReceived += (pid, msg) => HostHandleCutsceneTrigger(pid, msg);
+            _hostSession.CutsceneTriggerReceived += HostReceiveCutscene;
+            _hostSession.SavePresenceReceived += HostObservePresence;
             _hostSession.PlayerPresenceReceived += (pid, inGame) =>
             {
                 InariOnlinePlugin.Log.LogInfo($"[Presence] 客人 P{pid} {(inGame ? "进入游戏" : "退出存档回到标题")}");
-                _guestPresent[pid] = inGame;
                 try { _hostGame?.SetPlayerPresent(pid, inGame); } catch (Exception) { }
             };
-            _hostSession.RespawnPointActivatedReceived += (pid, msg) =>
-            {
-                InariOnlinePlugin.Log.LogInfo($"[Rules] 房主收到客人 P{pid} 激活新重生点（index={msg.Index}），重置惩罚计数并转发");
-                HostRecordCheckpoint(pid, msg, Time.unscaledTime);
-                RespawnRuleRuntime.OnRemoteCheckpointActivated(pid);
-                msg.PlayerId = pid;
-                HostBroadcastRespawnActivated(msg, skipPid: pid);
-            };
-            _hostSession.CatchUpRequested += pid => HostHandleCatchUpRequest(pid);
+            _hostSession.RespawnPointActivatedReceived += HostReceiveCheckpoint;
+            _hostSession.DeathStateReceived += HostReceiveLife;
+            _hostSession.CatchUpArrivalReceived += HostReceiveCatchUpArrival;
+            _hostSession.CatchUpRequested += HostHandleCatchUpRequest;
             _hostSession.CombatAttackReceived += CombatSyncRuntime.ApplyGuestAttack;
             _hostSession.VoicePacketReceived += (pid, data) => VoiceEngine.OnHostVoiceFromGuest(pid, data);
             _hostSession.ShurikenFxReceived += (pid, msg) => ShurikenFxRuntime.ApplyRemoteFx(msg);
@@ -2546,12 +2160,7 @@ namespace InariOnline.Mod
             {
                 try { PlayerCloneService.ApplyAvatarState(pid, msg); }
                 catch (Exception ex) { InariOnlinePlugin.Log.LogWarning($"[Avatar] 应用客人 P{pid} 姿态异常：{ex.Message}"); }
-                if (msg != null && msg.Flags != 0)
-                {
-                    // 只看非标题/加载中的有效姿态包；阵亡观战/等待复活期间即使场景哈希暂时为 0 也保留 FlagDead，由 FlagDead 位单独维护
-                    _guestDead[pid] = (msg.Flags & AvatarStateUtil.FlagDead) != 0;
-                    _guestAvatarAt[pid] = Time.unscaledTime;
-                }
+                HostObserveGuestPose(pid, msg);
                 bool inBoss = msg != null && (msg.Flags & AvatarStateUtil.FlagInBossFight) != 0;
                 if (!_guestBossFight.TryGetValue(pid, out var prevBoss) || prevBoss != inBoss)
                 {
@@ -2561,11 +2170,10 @@ namespace InariOnline.Mod
                 if (msg != null && (msg.Flags & AvatarStateUtil.FlagVisible) != 0 && !string.IsNullOrEmpty(msg.SceneName))
                     _guestSceneNames[pid] = msg.SceneName;
             };
-            CutsceneSync.LocalCutscenePlayed = OnLocalCutscenePlayed;
+            AttachGameplayRules();
             ResetGatherState();
             ResetChatState();
             AddLocalSystemChat("房间已创建，等待好友加入");
-            InitCatchUpEngine();
 
             TunnelReady = false;
             TunnelInfo = $"HostPump 监听中 · LNL 回环端口 {_hostTransport.LocalPort}";
@@ -2637,7 +2245,7 @@ namespace InariOnline.Mod
             }
             _clientRetryScheduled = true;
             _clientRetryAt = Time.unscaledTime + delay;
-            Status = $"与房主的连接中断（{reason}），{delay:0.#} 秒后重试";
+            Status = Localization.T("lobby.retry_delay", reason, delay.ToString("0.#", CultureInfo.InvariantCulture));
         }
 
         private static void StartClientTunnel(bool isRetry = false)
@@ -2709,22 +2317,18 @@ namespace InariOnline.Mod
             _clientGame.OnSessionEndedCallback = (reason, message) =>
             {
                 var rejection = _clientSession?.LastJoinRejection;
-                if (reason == DisconnectReasonCode.Kicked || rejection == JoinRejectReason.Kicked)
+                bool kicked = reason == DisconnectReasonCode.Kicked || rejection == JoinRejectReason.Kicked;
+                string leaveStatus = kicked ? Localization.T("lobby.kicked") : (reason, rejection) switch
                 {
-                    QueueGuestLeave("你已被房主移出房间", kicked: true);
-                }
-                else if (rejection == JoinRejectReason.InvalidPassword)
-                {
-                    QueueGuestLeave("房间密码错误或已变更，请输入当前密码重新加入");
-                }
-                else if (rejection == JoinRejectReason.VersionMismatch || rejection == JoinRejectReason.GameBuildMismatch)
-                {
-                    QueueGuestLeave("无法加入房间：" + message);
-                }
-                else if (reason == DisconnectReasonCode.SessionEnded || reason == DisconnectReasonCode.LocalClosed)
-                {
-                    QueueGuestLeave(message ?? "房主已退出，已离开房间");
-                }
+                    (_, JoinRejectReason.InvalidPassword) => Localization.T("lobby.password_changed"),
+                    (_, JoinRejectReason.VersionMismatch) => Localization.T("ui.lobby.protocol_mismatch"),
+                    (_, JoinRejectReason.GameBuildMismatch) => Localization.T("ui.lobby.build_mismatch"),
+                    (DisconnectReasonCode.SessionEnded, _) => Localization.T("lobby.host_closed"),
+                    (DisconnectReasonCode.LocalClosed, _) => string.IsNullOrEmpty(message) ? Localization.T("session.host_left") : message,
+                    _ => null
+                };
+                ResetGameplayRound(resumeDeath: leaveStatus == null && _clientGame?.HasActiveTempSave == true);
+                if (leaveStatus != null) QueueGuestLeave(leaveStatus, kicked);
                 else TryScheduleClientRetry(message ?? reason.ToString());
             };
             _clientSession = new ClientSession(_clientAdapter, _clientGame, new ClientOptions
@@ -2747,9 +2351,9 @@ namespace InariOnline.Mod
                 TunnelReady = true;
                 Lobby.SetMySlot(_clientSession.LocalPlayerId);
                 Lobby.SetMyReady(true);
-                Status = "已加入房间";
+                Status = Localization.T("ui.lobby.joined_room");
                 InariOnlinePlugin.Log.LogInfo($"[Session] 已加入会话，本地玩家 P{_clientSession.LocalPlayerId}，自动标记准备");
-                AddLocalSystemChat("已加入房间");
+                AddLocalSystemChat(Status);
                 string notice = GuestSaveEntryNotice;
                 if (notice != null)
                 {
@@ -2763,6 +2367,12 @@ namespace InariOnline.Mod
             {
                 if (st != SessionState.InGame) ClearCombatRound();
                 if (st == SessionState.Lobby || st == SessionState.Closed) VoiceEngine.EndRound();
+                if (st == SessionState.Lobby || st == SessionState.Loading) ResetGameplayRound();
+                if (st == SessionState.InGame)
+                {
+                    RespawnRuleRuntime.ResetForRound(_clientSession.RoundId);
+                    CoopRuntime.Rules = _clientSession.Rules;
+                }
                 InariOnlinePlugin.Log.LogInfo($"[Session] 客人会话状态 -> {st}");
                 if (st == SessionState.InGame)
                 {
@@ -2771,35 +2381,22 @@ namespace InariOnline.Mod
                 }
             };
             _clientSession.BaselineApplied += bytes => InariOnlinePlugin.Log.LogInfo($"[Session] 客人收到基线 {bytes.Length} 字节");
-            _clientSession.CutsceneSyncReceived += msg =>
+            _clientSession.CutsceneSyncReceived += GuestReceiveCutscene;
+            _clientSession.CheckpointConfirmed += GuestReceiveCheckpoint;
+            _clientSession.CatchUpStateReceived += st =>
             {
-                if (!CutsceneSync.Available || msg == null || msg.Action != 0 || string.IsNullOrEmpty(msg.Key)) return;
-                if (_clientGame?.HasActiveTempSave != true || !CutsceneSync.PlayRemote(msg.Key))
-                {
-                    // 客人可能还在加载新存档场景：暂存该剧情 key，等场景就绪后重试播放（避免错过房主开篇 CG 的同步）
-                    _pendingRemoteCutsceneKey = msg.Key;
-                    _pendingRemoteCutsceneUntil = Time.unscaledTime + 20f;
-                    InariOnlinePlugin.Log.LogInfo($"[Cutscene] 本地场景尚未就绪，暂存待播放剧情 {msg.Key}，场景加载完成后重试");
-                }
-                else
-                {
-                    _pendingRemoteCutsceneKey = null;
-                }
+                if (_guestPresenceInGame == true && _clientGame?.HasActiveTempSave == true) ApplyCatchUpUiState(st);
             };
-            CutsceneSync.LocalCutscenePlayed = OnLocalCutscenePlayed;
-            _clientSession.RespawnPointActivatedReceived += pid =>
-            {
-                InariOnlinePlugin.Log.LogInfo($"[Rules] 客人收到远端 P{pid} 激活新重生点");
-                RespawnRuleRuntime.OnRemoteCheckpointActivated(pid);
-            };
-            _clientSession.CatchUpStateReceived += st => ApplyCatchUpUiState(st);
             CombatSyncRuntime.OnGuestAttack = (scene, msg) =>
             {
                 _clientSession?.SetCombatScene(scene);
                 return _clientSession?.SendCombatAttack(scene, msg) == true;
             };
-            _clientSession.PlayerHurtReceived += CombatSyncRuntime.ApplyGuestHurt;
-            _clientSession.TeamRespawnReceived += () => InariOnline.Game.Coop.RespawnRuleRuntime.OnTeamWipeRespawn();
+            _clientSession.TeamRespawnReceivedWithGeneration += RespawnRuleRuntime.OnTeamWipeRespawn;
+            _clientSession.PlayerHurtReceived += msg =>
+            {
+                if (_clientGame?.HasActiveTempSave == true) CombatSyncRuntime.ApplyGuestHurt(msg);
+            };
             _clientSession.ShurikenFxReceived += ShurikenFxRuntime.ApplyRemoteFx;
             ShurikenFxRuntime.OnLocalFx = (scene, msg) =>
             {
@@ -2815,27 +2412,11 @@ namespace InariOnline.Mod
             _clientSession.RulesUpdated += rules =>
             {
                 if (rules == null) return;
-                CoopRuntime.Rules = rules;
+                ApplyGameplayRules(rules);
                 if (_clientGame?.HasActiveTempSave == true) InariOnline.Game.Coop.CoopBalanceRuntime.RefreshAllInScene();
                 InariOnlinePlugin.Log.LogInfo($"[Session] 客人收到房主更新的房间规则：死亡模式={rules.DeathMode} 惩罚={rules.DeathPenaltyEnabled} 追赶={rules.CatchUpEnabled} 平衡={rules.BalanceEnabled}");
             };
-            _clientSession.CatchUpTeleportReceived += msg =>
-            {
-                if (msg == null || _clientGame?.HasActiveTempSave != true) return;
-                bool forced = msg.Forced != 0;
-                InariOnlinePlugin.Log.LogInfo($"[CatchUp] 收到房主追赶传送指令：{(forced ? "强制" : "主动")} -> {msg.SceneName} ({msg.X:0.0},{msg.Y:0.0})");
-                string targetScene = msg.SceneName ?? string.Empty;
-                if (!string.IsNullOrEmpty(targetScene) && !SameSceneName(LocalSceneName(), targetScene))
-                {
-                    SetGatherNotice($"正在切换到最新重生点所在场景 {targetScene} 后传送……", 30f);
-                    ScheduleGuestTeleport(targetScene, msg.X, msg.Y, goToBoss: false, isCatchUp: true, forced: forced);
-                }
-                else
-                {
-                    bool ok = _clientGame.TeleportLocalPlayerTo(msg.X, msg.Y);
-                    SetGatherNotice(ok ? (forced ? "已被强制传送到最新重生点" : "已追赶传送到最新重生点") : "追赶传送失败：目的地没有可站立的地面（最新重生点区域可能尚未在本地加载）", 6f);
-                }
-            };
+            _clientSession.CatchUpTeleportReceived += GuestReceiveCatchUp;
             _clientSession.StorySyncReceived += msg =>
             {
                 if (_clientSession?.State != SessionState.Loading && _clientSession?.State != SessionState.InGame) return;
@@ -2845,6 +2426,7 @@ namespace InariOnline.Mod
             _clientSession.HostMigratingReceived += msg =>
             {
                 if (msg == null) return;
+                // The notice prepares a handoff. DisposeClientTunnel clears voice and gameplay state on the actual switch.
                 _hostHandoffNotice = msg;
             };
             _clientSession.ReturnedToLobbyReceived += msg =>
@@ -2853,9 +2435,7 @@ namespace InariOnline.Mod
                 try { _clientGame?.ResetForNextRound(); } catch (Exception) { }
                 PendingInvite = null; PendingInviteDeadline = 0f;
                 _guestPresenceInGame = null;
-                try { CutsceneSync.ResetSession(); } catch (Exception) { }
                 ResetGatherState();
-                ClearCatchUpUi();
                 CanGoToBoss = false; SelfInBossFight = false; BossFightActive = false;
                 Status = "房主结束了本轮游戏，房间保持开放，等待房主再次开始游戏";
                 AddLocalSystemChat("房主结束了本轮游戏，房间保持开放，等待房主再次开始");
@@ -2920,25 +2500,7 @@ namespace InariOnline.Mod
 
             CoopRuntime.ResetSession();
             CoopRuntime.Role = CoopNetRole.Guest;
-            if (!isRetry) RespawnRuleRuntime.ResetForSession();
-            else RespawnRuleRuntime.ClearPending();
-            RespawnRuleRuntime.LocalCheckpointActivated = pid =>
-            {
-                try
-                {
-                    var rp = new RespawnActivatedMsg
-                    {
-                        PlayerId = _clientSession != null ? _clientSession.LocalPlayerId : (byte)1,
-                        Index = (ushort)Mathf.Clamp(RespawnRuleRuntime.LocalCheckpointIndex, 0, 65535),
-                        X = RespawnRuleRuntime.LastCheckpointX, Y = RespawnRuleRuntime.LastCheckpointY,
-                        SceneName = RespawnRuleRuntime.LastCheckpointScene ?? string.Empty
-                    };
-                    _clientSession?.SendControl(rp.Encode());
-                }
-                catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[Rules] 上报重生点激活失败：" + ex.Message); }
-                InariOnlinePlugin.Log.LogInfo($"[Rules] 客人本地激活新重生点（index={RespawnRuleRuntime.LocalCheckpointIndex}），已上报房主");
-            };
-            ClearCatchUpUi();
+            AttachGameplayRules();
             TunnelReady = false;
             TunnelInfo = $"ClientPump 本地端口 {_clientPump.ListenPort} · 正在连接房主 {Lobby.HostSteamId}";
             InariOnlinePlugin.Log.LogInfo($"[Tunnel] 客人隧道已启动：pumpPort={_clientPump.ListenPort} forceRelay={InariOnlinePlugin.Cfg.ForceRelay.Value}");
@@ -2968,23 +2530,21 @@ namespace InariOnline.Mod
                 _joinApprovalWaiting = true;
                 _kickedLobbyId = Lobby.CurrentLobbyId;
                 _joinApprovalRetryAt = Time.unscaledTime + 0.8f;
-                Status = "已提交加入申请，等待房主同意…";
+                Status = Localization.T("error.join_request_pending");
                 return;
             }
             switch (reason)
             {
-                case PumpRejectReason.Kicked: QueueGuestLeave("你已被房主移出房间", kicked: true); break;
-                case PumpRejectReason.ApprovalRejected: QueueGuestLeave("房主拒绝了你的加入申请", kicked: true); break;
-                case PumpRejectReason.ApprovalExpired: QueueGuestLeave("加入申请已过期，请重新申请", kicked: true); break;
-                case PumpRejectReason.ApprovalCancelled: QueueGuestLeave("加入申请已取消，请重新申请", kicked: true); break;
-                case PumpRejectReason.ApprovalVanished: QueueGuestLeave("加入申请已失效，请重新加入大厅", kicked: true); break;
-                case PumpRejectReason.SessionClosed: QueueGuestLeave("房主已关闭房间，已离开大厅"); break;
-                case PumpRejectReason.InvalidPassword: QueueGuestLeave("房间密码错误或已变更，请输入当前密码重新加入"); break;
-                case PumpRejectReason.VersionMismatch:
-                case PumpRejectReason.GameBuildMismatch:
-                case PumpRejectReason.NotMember:
-                    QueueGuestLeave($"无法加入房间（{reason}）：{message}");
-                    break;
+                case PumpRejectReason.Kicked: QueueGuestLeave(Localization.T("lobby.kicked"), kicked: true); break;
+                case PumpRejectReason.ApprovalRejected: QueueGuestLeave(Localization.T("lobby.approval_rejected"), kicked: true); break;
+                case PumpRejectReason.ApprovalExpired: QueueGuestLeave(Localization.T("lobby.approval_expired"), kicked: true); break;
+                case PumpRejectReason.ApprovalCancelled: QueueGuestLeave(Localization.T("lobby.approval_cancelled"), kicked: true); break;
+                case PumpRejectReason.ApprovalVanished: QueueGuestLeave(Localization.T("lobby.approval_vanished"), kicked: true); break;
+                case PumpRejectReason.SessionClosed: QueueGuestLeave(Localization.T("lobby.host_closed")); break;
+                case PumpRejectReason.InvalidPassword: QueueGuestLeave(Localization.T("lobby.password_changed")); break;
+                case PumpRejectReason.VersionMismatch: QueueGuestLeave(Localization.T("ui.lobby.protocol_mismatch")); break;
+                case PumpRejectReason.GameBuildMismatch: QueueGuestLeave(Localization.T("ui.lobby.build_mismatch")); break;
+                case PumpRejectReason.NotMember: QueueGuestLeave(Localization.T("lobby.not_member")); break;
                 default: TryScheduleClientRetry("rejected-" + reason); break;
             }
         }
@@ -3035,7 +2595,7 @@ namespace InariOnline.Mod
             CombatSyncRuntime.GetHostCombatPose = null;
             ShurikenFxRuntime.OnLocalFx = null;
             ClearCombatRound();
-            CutsceneSync.LocalCutscenePlayed = null;
+            if (_hostSession != null) DetachGameplayRules(resumeDeath: _hostWasInGameMode);
             try { _hostSession?.Dispose(); } catch { }
             _hostSession = null;
             _hostAdapter?.Dispose();
@@ -3057,7 +2617,7 @@ namespace InariOnline.Mod
             CombatSyncRuntime.OnGuestAttack = null;
             ShurikenFxRuntime.OnLocalFx = null;
             ClearCombatRound();
-            CutsceneSync.LocalCutscenePlayed = null;
+            if (_clientSession != null) DetachGameplayRules(resumeDeath: preserveGame);
             try { _clientSession?.Dispose(); } catch { }
             _clientSession = null;
             if (!preserveGame)
@@ -3078,10 +2638,6 @@ namespace InariOnline.Mod
 
         private static void LeaveLocalSession()
         {
-            RespawnRuleRuntime.ClearPending();
-            RespawnRuleRuntime.LocalCheckpointActivated = null;
-            _catchUpEngine = null;
-            ClearCatchUpUi();
             _hostHandoffNotice = null;
             _pendingHostGoneReason = null;
             _migrationWaiting = false;
@@ -3096,13 +2652,6 @@ namespace InariOnline.Mod
             _joinAttemptId = 0;
             _joinApprovalRetryAt = 0f;
             _joinApprovalWaiting = false;
-            _guestDead.Clear();
-            _guestPresent.Clear();
-            _guestAvatarAt.Clear();
-            _teamWipeTriggered = false;
-            _cutsceneGates.Clear();
-            _cutscenePlayedKeys.Clear();
-            try { CutsceneSync.ResetSession(); } catch (Exception) { }
             _hostStorySyncedPeers.Clear();
             _clientConnectAttempts = 0;
             _clientRetryAt = 0f;
@@ -3119,7 +2668,7 @@ namespace InariOnline.Mod
         public static void Shutdown()
         {
             if (Role == LobbyRole.Host && (_outgoingHandoff == null || Lobby.GetCurrentOwnerSteamId() == Lobby.HostSteamId))
-                HostNotifyClose("房主关闭了游戏");
+                HostNotifyClose(Localization.T("lobby.host_game_closed"));
             try { Lobby?.Leave(); } catch { }
             LeaveLocalSession();
             CoopClientGame.PollGuestSaveCleanup();

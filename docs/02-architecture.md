@@ -230,7 +230,7 @@ public interface ISteamGateway {
 
 ### 4.6 房主移交
 
-1. 原房主从当前已通过会话准入且仍在 Steam 大厅的客人中按 P1 → P2 → P3 选择继任者。原房主暂停新接入并写入 `io_handoff`，通过现有 `HostMigrating` 消息发送准备记录的摘要。继任者以该次移交的 nonce 确认准备就绪。
+1. 原房主从当前已通过会话准入且仍在 Steam 大厅的客人中按 P1 → P2 → P3 选择继任者。原房主暂停新接入并写入 `io_handoff`，通过现有 `HostMigrating` 消息发送准备记录的摘要。继任者以该次移交的 nonce 确认准备就绪。客人切换隧道时清除当前回合的玩法和语音状态。
 2. 原房主调用 `SetLobbyOwner` 并等待 Steam 确认。继任者取得所有权后启动 SNS 和 LiteNetLib 监听，核验并发布继承的容量、规则、密码和踢出名单。`io_epoch` 最后提交。
 3. 原房主看到已验证的新代次后才离开。等待重连的客人核验 Steam owner、原 nonce 和新 nonce 以及大厅元数据。新房主在原房主离开后恢复加入入口。
 4. 所有权转交遭拒或发布失败时，原房主留在房间。继任者尝试退回所有权，原房主恢复原代次和加入状态。客人等待超时会看到明确的失败提示。
@@ -291,7 +291,7 @@ v22 使用 Pump v3。`PumpHello` 布局为 `magic("IOP1") | type=0x01 | pumpVers
 2. `pumpVersion == PumpProtocolVersion`，`gameBuild` 与大厅 `io_game` 一致。
 3. 校验密码、当前审批与容量。一次申请的所有轮询和 `JoinRequest` 使用同一 `clientNonce`。申请有效期为 10 秒，结果可重复查询。成功加入后才解除踢出限制。
 4. 预留 `PlayerId`，生成 16 字节 `pumpToken` 并建立回环隧道。房主收到 `JoinRequest` 时再次校验该 SteamID 的成员身份、当前审批与密码。
-5. 拒绝或踢出时关闭 SNS 与 LNL，客户端按 `PumpReject` 或 SNS 应用关闭原因显示结果。
+5. 拒绝或踢出时关闭 SNS 与 LNL，客户端按 `PumpReject` 或 SNS 应用关闭原因显示结果。审批拒绝、过期、取消、申请者离开分别使用 10、14、15、16，待审批使用 9。
 
 客人收到 `PumpWelcome` 后才启动 LiteNetLib 客户端：
 
@@ -386,17 +386,22 @@ netManager.Connect("127.0.0.1", listenPort, pumpTokenHex); // key 用于房主 L
 
 | ID | 名称 | 方向 | 主要字段 |
 |---|---|---|---|
-| 0x10 | JoinRequest | C→H | `protoVersion, modVersion, gameBuild, clientNonce, preferredSlot, rejoinToken?` |
-| 0x11 | JoinAccepted | H→C | `playerId, slot, sessionConfig{tickRate, snapshotHz, maxPlayers, rules}, hostTick` |
+| 0x10 | JoinRequest | C→H | `protoVersion, modVersion, gameBuildHash, clientNonce, preferredSlot, rejoinToken, passwordProof` |
+| 0x11 | JoinAccepted | H→C | `playerId, slot, tickRate, snapshotHz, hostTick, rejoinToken(16B), rules` |
 | 0x13 | JoinRejected | H→C | `reason, message` |
 | 0x14 | PlayerReady | C→H | `ready(bool)` |
 | 0x15 | LoadingState | C→H | `sceneId, progress(0–100), loaded(bool)` |
 | 0x16 | BeginLoad | H→C | `sceneId, mode, hostTick` |
 | 0x17 | LoadComplete | C→H | `sceneId, ok` |
-| 0x18 | StartSession | H→C | `startHostTick, rules` |
+| 0x18 | StartSession | H→C | `startHostTick, roundId, combatRound, combatConnection, rules` |
 | 0x19 | Kick | H→C | `playerId, reason` |
 | 0x1A | SessionEnd | H→C | `reason`（房主正常结束） |
 | 0x1B | StateSyncRequest | C→H | 请求全量基线（丢包严重或纠偏失败时） |
+| 0x75 | HostMigrating | H→C | `nextHostSteamId, reason`（移交准备记录摘要） |
+| 0x76 | TeamRespawn | H→C | `roundId, generation, deathId` |
+| 0x79 | CombatScene | 双向 | 声明战斗场景与在场代次 |
+| 0x7A | CatchUpArrival | C→H | `roundId, reservationId, landed, avatarSequence` |
+| 0x7B | DeathState | C→H | `roundId, deathId, state` |
 
 **LiteNetLib 通道 1 · Events（可靠有序）**
 
@@ -673,19 +678,19 @@ internal static class Patch_GetMove {
 
 ### 9.2 死亡、观战、复活与追赶传送
 
-- **重生点编号**：起点区域为 0；每激活一个新的 Hub（`InGameHubTriggerAction` / `hubData.HubId`）编号 +1（1..N）。重访旧 Hub 不产生任何重置或复活效果。每个玩家记录自己“所在的重生点编号”；最新激活的重生点编号即领先位置。
-- **模式 1（观战到新重生点激活）**：死亡 → 观战，`RespawnReadyAt = +∞`；队友激活新重生点时，所有死亡玩家在该点复活，死亡计数清零。
+- **重生点编号**从 0 开始。房主根据场景、附近的新鲜姿态和原生存档点校验激活上报，以场景和原生坐标为全局标识。每次首次确认发放下一个编号，重访沿用原编号。
+- **模式 1（观战）**。死亡后等待队伍确认新检查点。全体在场玩家都播完死亡动画且原版回调就绪时，房主按该回合和全灭代次通知各端在各自上一重生点复活。暂停和切图期间保留在场资格，回标题或离房移出等待集合。
 - **模式 2（默认，上一重生点复活）**：
-  - 死亡 → `等待 = 惩罚.Enabled ? min(Max, Base + Increment × (本次重生点周期内第几次死亡 − 1)) : 0`，倒计时结束在**最新激活的重生点**复活；死亡计数只在激活新重生点时清零。
+  - 死亡 → `等待 = 惩罚.Enabled ? min(Max, Base + Increment × (本次重生点周期内第几次死亡 − 1)) : 0`，倒计时结束回到**本机上一处重生点**；死亡计数只在激活新重生点时清零。
   - 新重生点激活时：所有死亡玩家立即在新点复活；全员死亡计数与等待时间清零；重访旧点无效。
   - Boss 战中不单独中途复活（规则与实现见 M7；全灭走 `OnTeamWipeRestart`）。
   - 故事模式魂片机制照常：魂片在外的玩家不进入普通等待，由 `SoulRecovered` 复活；`RespawnRuleEngine` 之外由宿主事件协调。
 - **追赶传送**：
   - 条件：功能开启、玩家存活、`差距 = 最新激活的重生点编号 − 玩家所在重生点编号 ≥ GapThreshold(2)`、剩余次数 > 0。
-  - 主动传送（`TryCatchUpTeleport`）：把玩家传送到最新激活的重生点，消耗 1 次额度（PerHour 记入滚动窗口；PerSave 累加，`ResetPerSaveUses` 重置）。
-  - 死亡复活后玩家即位于最新重生点，不消耗追赶次数；重连/迟到加入从最新重生点出生，同样不消耗。
+  - 主动传送（`TryCatchUpTeleport`）：预留最新检查点为目的地，验证落地后消耗 1 次额度（PerHour 记入滚动窗口；PerSave 累加，`ResetPerSaveUses` 重置）。
+  - 传送失败、回退和超时释放预留。重连与迟到加入走各自的存档和位置恢复流程。
   - 强制传送（`ForceTeleportEnabled`）：`差距 > ForceGapThreshold(3)` 时由 `OnRespawnPointActivated` 启动 `ForceCountdownSeconds` 倒计时；`Update(now)` 归零后强制传送并返回 `ForcedTeleports`（不消耗额度）。差距回落到阈值内、玩家死亡/复活、主动传送、新点激活均会取消或重算倒计时。HUD 应显示倒计时。
-  - 游戏内执行：主动传送/强制传送通过 `PlayerStateMachine.OnTeleport`（或场景切换）落到最新 Hub 的重生坐标；UI 提示与快捷键待 M7/M5 接入。
+  - 游戏内执行：主动传送/强制传送通过 `PlayerStateMachine.OnTeleport`（或场景切换）尝试抵达最新验证检查点的重生坐标，HUD 显示操作和倒计时。
 
 ### 9.3 苦无与记号归属
 
@@ -693,9 +698,10 @@ internal static class Patch_GetMove {
 - 房主从伤害对象解析攻击者。攻击者拥有至少一层记号时可以引爆全部层数；消费在原生成功重置后提交。超时和阶段切换的原生重置同样清理归属。
 - 投掷特效读取原生苦无预制件的精灵，在独立的显示对象池播放。闪现只上报本次成功调用的起止点。
 
-#### v20 战斗消息
+#### v22 战斗与回合消息
 
-- `StartSession` 分配战斗回合和连接代次。控制通道上的 `CombatScene`（`0x79`）声明本次在场代次，场景哈希为 0 表示离开或切图。`AvatarState` 携带战斗回合、连接代次、在场代次及房主时钟毫秒值。房主只用当前代次内新鲜、可见且存活的姿态授权结算。
+- `StartSession` 依次编码 `StartHostTick`、规则回合号 `RoundId`、`CombatRound` 与 `CombatConnection`（均为小端 `u32`），随后是 `SessionRules`。`AvatarState` 在姿态字段之后依次编码 `RoundId`、`CombatRound`、`CombatConnection`、`CombatVisit` 和 `CombatTimeMs`（均为小端 `u32`）。房主只用当前代次内新鲜、可见且存活的姿态授权结算。
+- 控制通道上的 `CombatScene`（`0x79`）声明本次在场代次，场景哈希为 0 表示离开或切图。`CatchUpArrival` 使用 `0x7A`，`DeathState` 使用 `0x7B`。[剧情、死亡与检查点](gameplay-rules-v21.md)
 - `CombatAttack`、`PlayerHurt` 和 `ShurikenFx` 共用战斗标记，依次编码六个小端 `u32` 字段（回合、连接代次、场景哈希、客人在场代次、序号、房主时钟毫秒）。攻击另有本地帧和房主在场代次，受击另有房主在场代次和目标玩家号。客人通过 `Ping/Pong` 估计房主时钟，三个消息的最大包龄分别为 450、400、600 毫秒。
 - 同场时，房主按客人姿态和攻击类型限制命中框、伤害及每帧和每秒攻击数。每个原生攻击窗口保留各自的序号；房主在当前场景对重叠目标结算。房主收到苦无特效后按发送连接重写归属，只向同场且姿态有效的客人转发。
 
@@ -742,7 +748,7 @@ UI 只调用 `SessionController` 与 `LobbyService` 的接口，不直接操作 
 1. 联机会话处于 `Loading` 或 `InGame` 时开启语音，按住说话键（默认 `V`）启动 `StartVoiceRecording()`。
 2. 每帧调用 `GetVoice` 取压缩数据。松开说话键后调用 `StopVoiceRecording()`，继续读到录音结束。关闭开关或结束本轮时丢弃尾音。
 3. 大于 900 字节的压缩块按 900 字节切分。完整帧使用 LNL 通道 6 的 `Sequenced` 队列，分片使用同一通道的 `ReliableUnordered` 队列，重传与完整帧的发送独立。可靠发送窗口外每连接最多保留 32 个待发分片。
-4. 联机协议 v22 使用语音包版本 2。小端布局为 `version:u8 kind:u8 flags:u8 sender:u8 frameId:u64 seq:u16 fragIndex:u16 fragCount:u16 payloadLen:u16 streamId:u32 payload`。
+4. 联机协议 v22 使用语音包版本 2。客户端须使用联机协议 v22 才能加入。小端布局为 `version:u8 kind:u8 flags:u8 sender:u8 frameId:u64 seq:u16 fragIndex:u16 fragCount:u16 payloadLen:u16 streamId:u32 payload`。
 
 ### 11.2 转发拓扑
 

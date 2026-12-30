@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
 using InariOnline.Core.Localization;
+using InariOnline.Mod;
 using Xunit;
 
 namespace InariOnline.Tests
@@ -24,14 +26,69 @@ namespace InariOnline.Tests
                 Assert.Equal(locale, table.Locale);
                 Assert.NotEmpty(table.Info.DisplayName);
                 Assert.NotEmpty(table.Info.Version);
-                Assert.All(table.Strings, pair => Assert.False(string.IsNullOrEmpty(pair.Value)));
+                Assert.All(table.Strings, pair => Assert.False(string.IsNullOrWhiteSpace(pair.Value)));
+                Assert.Equal(table.Strings.Keys.OrderBy(key => key, StringComparer.Ordinal), table.Strings.Keys);
                 tables.Add(table);
             }
 
-            Assert.Equal(100, tables[0].Strings.Count);
+            Assert.True(tables[0].Strings.Count >= 100);
             Assert.All(tables, table => Assert.Equal(tables[0].Strings.Count, table.Strings.Count));
             var validation = LanguageTableValidator.Validate(tables);
             Assert.True(validation.IsValid, string.Join(Environment.NewLine, validation.Errors));
+        }
+
+        [Fact]
+        public void Mod_Ui_Literal_Keys_Exist_In_Every_Packaged_Language()
+        {
+            var keys = new HashSet<string>(StringComparer.Ordinal) { LanguageChoice.AutoLabelKey };
+            foreach (string file in new[] { "NetRunner.cs", "OnlineRuntime.cs", "VoiceEngine.cs", "ZpixBitmapFont.cs",
+                Path.Combine("..", "InariOnline.Steam", "SteamLobbyService.cs") })
+            {
+                string source = File.ReadAllText(Path.Combine(ModSourceDirectory, file));
+                var calls = Regex.Matches(source, @"\b(?:Localization\.T|_localize)\s*\(\s*""([^""]+)""");
+                Assert.NotEmpty(calls);
+                keys.UnionWith(calls.Select(call => call.Groups[1].Value));
+            }
+
+            var tables = PackagedLocales.Select(locale => LanguageTable.Load(Path.Combine(LanguageDirectory, locale + ".json"))).ToArray();
+            foreach (string key in keys.OrderBy(key => key, StringComparer.Ordinal))
+            {
+                Assert.True(tables[0].Strings.TryGetValue(key, out string reference), $"{tables[0].Locale}: {key}");
+                foreach (var table in tables)
+                {
+                    Assert.True(table.Strings.TryGetValue(key, out string value), $"{table.Locale}: {key}");
+                    Assert.NotEqual(key, value);
+                    Assert.True(PlaceholderFormatter.HasMatchingTokens(reference, value), $"{table.Locale}: {key}");
+                }
+            }
+        }
+
+        [Fact]
+        public void NetRunner_Has_No_Hardcoded_Chinese_Ui_Copy()
+        {
+            // These operands classify legacy runtime messages and are never drawn.
+            string[] comparisons =
+            {
+                "OnlineRuntime.Status != \"Steam 已就绪\"",
+                "reason.Contains(\"协议\"", "reason.Contains(\"模式\"", "reason.Contains(\"游戏版本\"", "reason.Contains(\"房主\""
+            };
+            var hardcoded = new List<string>();
+            int lineNumber = 0;
+            foreach (string sourceLine in File.ReadLines(Path.Combine(ModSourceDirectory, "NetRunner.cs")))
+            {
+                lineNumber++;
+                string line = sourceLine.Trim();
+                if (line.StartsWith("//", StringComparison.Ordinal) ||
+                    Regex.IsMatch(line, @"\b(InariOnlinePlugin\.Log\??\.Log\w+|CoopLog\.\w+|LogHijackIfNeeded)\(")) continue;
+
+                foreach (string comparison in comparisons) line = line.Replace(comparison, string.Empty, StringComparison.Ordinal);
+                foreach (Match literal in Regex.Matches(line, @"""(?:[^""\\]|\\.)*"""))
+                {
+                    if (Regex.IsMatch(literal.Value, @"[\u3400-\u9FFF]"))
+                        hardcoded.Add($"NetRunner.cs:{lineNumber}: {literal.Value}");
+                }
+            }
+            Assert.True(hardcoded.Count == 0, string.Join(Environment.NewLine, hardcoded));
         }
 
         [Fact]
@@ -77,6 +134,7 @@ namespace InariOnline.Tests
             Assert.Equal("en-US", catalog.ResolveLocale("auto", "english", "ja-JP", available));
             Assert.Equal("ja-JP", catalog.ResolveLocale("auto", "japanese", "en-US", available));
             Assert.Equal("ko-KR", catalog.ResolveLocale("auto", "koreana", "en-US", available));
+            Assert.Equal("ja-JP", catalog.ResolveLocale("auto", "french", "Japanese", available));
             Assert.Equal("zh-CN", catalog.ResolveLocale("auto", "tchinese", "en-US", available));
             Assert.Equal("ja-JP", catalog.ResolveLocale("auto", "new-language", "ja-JP", available));
             Assert.Equal("en-US", catalog.ResolveLocale("auto", "new-language", "unknown", available));
@@ -85,6 +143,38 @@ namespace InariOnline.Tests
 
             var withTraditional = available.Concat(new[] { "zh-TW" }).ToArray();
             Assert.Equal("zh-TW", catalog.ResolveLocale("auto", "tchinese", "en-US", withTraditional));
+        }
+
+        [Fact]
+        public void Auto_Uses_The_First_Available_Game_Steam_Or_System_Language()
+        {
+            var catalog = LoadPackagedCatalog();
+            catalog.Register(CreateLanguage("fr-FR", "Français"));
+            Assert.Equal("ja-JP", catalog.ResolveLocale("Auto", new[] { "ja", "koreana", "English" }));
+            Assert.Equal("fr-FR", catalog.ResolveLocale("Auto", new[] { (string)null, "french", "Korean" }));
+            Assert.Equal("fr-FR", catalog.ResolveLocale("Auto", new[] { "fr", "japanese", "Korean" }));
+            Assert.Equal("ko-KR", catalog.ResolveLocale("Auto", new[] { "de-DE", "german", "Korean" }));
+            Assert.Equal("en-US", catalog.ResolveLocale("Auto", new[] { (string)null, "german", "Unknown" }));
+            Assert.Equal("fr-FR", catalog.ResolveLocale("fr-FR", new[] { "ja", "koreana", "English" }));
+            Assert.Equal("en-US", catalog.ResolveLocale("de-DE", new[] { "ja", "koreana", "English" }));
+        }
+
+        [Fact]
+        public void Language_Choices_Include_Auto_And_Discovered_Display_Names()
+        {
+            var catalog = LoadPackagedCatalog();
+            catalog.Register(CreateLanguage("fr-FR", "Français"));
+            string locale = "en-US";
+            var choices = LanguageChoice.FromCatalog(catalog, () => catalog.GetRaw(LanguageChoice.AutoLabelKey, locale));
+
+            Assert.Equal(new[] { "Auto", "zh-CN", "ja-JP", "ko-KR", "en-US", "fr-FR" }, choices.Select(x => x.Locale));
+            Assert.Equal(new[] { "Auto (follow game language)", "简体中文", "日本語", "한국어", "English", "Français" }, choices.Select(x => x.DisplayName));
+            locale = "ja-JP";
+            Assert.Equal("自動（ゲーム言語に従う）", choices[0].DisplayName);
+            Assert.Equal(0, LanguageChoice.SelectedIndex(choices, " auto ", "fr-FR"));
+            Assert.Equal(5, LanguageChoice.SelectedIndex(choices, "fr-FR", "fr-FR"));
+            Assert.Equal(4, LanguageChoice.SelectedIndex(choices, "de-DE", "en-US"));
+            Assert.Single(LanguageChoice.FromCatalog(new LanguageCatalog(), () => "Auto"));
         }
 
         [Fact]
@@ -106,6 +196,9 @@ namespace InariOnline.Tests
         public void Missing_Keys_Use_English_Chinese_Then_Key_And_Report_Once()
         {
             var catalog = LoadPackagedCatalog();
+            catalog.Register(new LanguageTable(
+                new LanguageInfo(1, "zh-CN", "简体中文", "test"),
+                new Dictionary<string, string> { ["only.chinese"] = "only Chinese" }));
             int reportCount = 0;
             catalog.MissingKeyReporter = _ => reportCount++;
 
@@ -137,34 +230,36 @@ namespace InariOnline.Tests
 
             var registry = new LanguageRegistry(catalog);
             var languages = registry.GetLanguages();
-            Assert.Equal(4, languages.Count);
+            Assert.All(PackagedLocales, locale => Assert.Contains(languages, info => info.Locale == locale));
             Assert.True(registry.TryGet("ja", out var japanese));
             Assert.Equal("日本語", japanese.DisplayName);
-            Assert.Equal(100, japanese.StringCount);
+            Assert.True(japanese.StringCount >= 100);
         }
+
+        private static LanguageTable CreateLanguage(string locale, string name) =>
+            new LanguageTable(new LanguageInfo(1, locale, name, "test"), new Dictionary<string, string> { ["common.ok"] = name });
 
         private static LanguageCatalog LoadPackagedCatalog()
         {
             var catalog = LanguageCatalog.LoadFromDirectory(LanguageDirectory, out var reports);
-            Assert.Equal(4, reports.Count(report => report.Loaded));
-            catalog.Register(new LanguageTable(
-                new LanguageInfo(1, "zh-CN", "简体中文", "test"),
-                new Dictionary<string, string> { ["only.chinese"] = "only Chinese" }));
+            Assert.All(reports, report => Assert.True(report.Loaded, report.Error));
+            Assert.All(PackagedLocales, locale => Assert.Contains(locale, catalog.AvailableLocales));
             return catalog;
         }
 
-        private static string LanguageDirectory
+        private static string LanguageDirectory => Path.Combine(RepositoryRoot, "assets", "lang");
+        private static string ModSourceDirectory => Path.Combine(RepositoryRoot, "src", "InariOnline.Mod");
+
+        private static string RepositoryRoot
         {
             get
             {
-                var directory = new DirectoryInfo(AppContext.BaseDirectory);
-                while (directory != null)
+                foreach (string start in new[] { AppContext.BaseDirectory, Directory.GetCurrentDirectory() })
                 {
-                    string candidate = Path.Combine(directory.FullName, "assets", "lang");
-                    if (Directory.Exists(candidate)) return candidate;
-                    directory = directory.Parent;
+                    for (var directory = new DirectoryInfo(start); directory != null; directory = directory.Parent)
+                        if (File.Exists(Path.Combine(directory.FullName, "InariOnline.sln"))) return directory.FullName;
                 }
-                throw new DirectoryNotFoundException("Could not locate assets/lang.");
+                throw new DirectoryNotFoundException("Could not locate the INARI Online repository root.");
             }
         }
 

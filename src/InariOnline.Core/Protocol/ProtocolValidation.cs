@@ -93,6 +93,9 @@ namespace InariOnline.Core.Protocol
             return true;
         }
 
+        public static bool IsCheckpointPosition(float x, float y) =>
+            IsFinite(x) && IsFinite(y) && Math.Abs(x) <= MaxCoord && Math.Abs(y) <= MaxCoord;
+
         public static bool ValidateAndClampPlayerHurt(ref PlayerHurtMsg msg)
         {
             if (msg == null || msg.Target == 0 || msg.Target > 3 || msg.AttackType > 17 || msg.Damage <= 0f ||

@@ -6,6 +6,7 @@ using HarmonyLib;
 using InariOnline.Core.GameBuild;
 using InariOnline.Game;
 using InariOnline.Game.Patches;
+using InariOnline.Transport;
 using UnityEngine;
 
 namespace InariOnline.Mod
@@ -35,11 +36,12 @@ namespace InariOnline.Mod
             Instance = this;
             Log = Logger;
             Cfg = new OnlineConfig(Config);
+            Localization.Reload();
             CoopLog.Info = msg => Log.LogInfo(msg);
             CoopLog.Warning = msg => Log.LogWarning(msg);
             CoopLog.Error = msg => Log.LogError(msg);
 
-            Log.LogInfo($"INARI Online {PluginInfo.Version} (protocol {PluginInfo.ProtocolVersion}) loading | Unity {Application.unityVersion} | dataPath={Application.dataPath}");
+            Log.LogInfo($"INARI Online {PluginInfo.Version} (protocol {PluginInfo.ProtocolVersion}, Pump {PumpProtocol.Version}) loading | Unity {Application.unityVersion} | dataPath={Application.dataPath}");
 
             // ---- 游戏版本门禁：M0 已核实为 Mono / Unity 6000.3.9f1 / Steamworks.NET 2025.165.0 ----
             if (GameBuildFingerprint.TryProbe(Application.dataPath, out var fp, out var probeError))
@@ -68,6 +70,8 @@ namespace InariOnline.Mod
             {
                 _harmony = new Harmony(PluginInfo.Guid);
                 State.Patches = PatchRegistry.ApplyAll(_harmony);
+                try { GamepadInputGate.Install(_harmony); }
+                catch (Exception ex) { Log.LogWarning($"[Input] Could not observe native input locks: {ex.Message}"); }
             }
             State.OnlineEntryBlockReason = VersionGate.GetOnlineEntryBlockReason(Cfg.Enabled.Value, State.Gate,
                 State.Patches?.AllRequiredApplied == true);
@@ -79,6 +83,11 @@ namespace InariOnline.Mod
                 gameObject.AddComponent<NetRunner>();
             }
             Log.LogInfo("INARI Online loaded.");
+        }
+
+        private void Update()
+        {
+            if (Cfg.Enabled.Value) Localization.Poll();
         }
 
         private void OnDestroy()

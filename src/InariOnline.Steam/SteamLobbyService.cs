@@ -10,6 +10,12 @@ using Steamworks;
 
 namespace InariOnline.Steam
 {
+    public sealed class LobbyPasswordException : InvalidOperationException
+    {
+        internal LobbyPasswordException(string message, bool incorrect) : base(message) => Incorrect = incorrect;
+        public bool Incorrect { get; }
+    }
+
     public enum LobbyRole
     {
         None = 0,
@@ -70,6 +76,7 @@ namespace InariOnline.Steam
         private const string KeyHandoffReady = "io_handoff_ready";
 
         private readonly string _gameTag;
+        private readonly Func<string, string> _localize;
         private readonly Callback<GameLobbyJoinRequested_t> _inviteCallback;
         private readonly Callback<LobbyDataUpdate_t> _dataCallback;
         private readonly Callback<LobbyChatUpdate_t> _chatCallback;
@@ -105,9 +112,10 @@ namespace InariOnline.Steam
         public event Action<ulong> InviteJoinRequested;
         public event Action<ulong> MemberDeparted;
 
-        public SteamLobbyService(string gameTag)
+        public SteamLobbyService(string gameTag, Func<string, string> localize)
         {
             _gameTag = gameTag;
+            _localize = localize ?? throw new ArgumentNullException(nameof(localize));
             _inviteCallback = Callback<GameLobbyJoinRequested_t>.Create(OnGameLobbyJoinRequested);
             _dataCallback = Callback<LobbyDataUpdate_t>.Create(OnLobbyDataUpdate);
             _chatCallback = Callback<LobbyChatUpdate_t>.Create(OnLobbyChatUpdate);
@@ -151,7 +159,7 @@ namespace InariOnline.Steam
             if (!SteamGateway.IsReady()) throw new InvalidOperationException("Steam 未就绪");
             if (!await WaitForSteamLoggedOnAsync(5000).ConfigureAwait(true))
                 throw new InvalidOperationException("无法连接 Steam 服务器：请确认 Steam 已在线（不是离线模式）、网络正常，然后稍后重试");
-            if (Role != LobbyRole.None || _pendingCreate != null) throw new InvalidOperationException("already creating or in a lobby");
+            if (Role != LobbyRole.None || _pendingCreate != null) throw new InvalidOperationException(_localize("lobby.already_joined"));
             _pendingMaxPlayers = LobbyPublication.NormalizeCapacity(maxPlayers);
             LastError = string.Empty;
             _pendingRoomPassword = roomPassword ?? string.Empty;
@@ -204,7 +212,7 @@ namespace InariOnline.Steam
             {
                 if (!LobbyPublication.SetEntry(store, false) || !LobbyPublication.Publish(store, _gameTag, HostSteamId, SessionNonce, MaxPlayers,
                         LobbyState, _isPublicLobby, PasswordSalt, PasswordProof))
-                    throw new InvalidOperationException("无法发布大厅人数或准入元数据");
+                    throw new InvalidOperationException(_localize("lobby.publish_failed"));
                 SetHostMemberData(lobby);
             }
             catch (Exception ex)
@@ -233,7 +241,7 @@ namespace InariOnline.Steam
         private void UpdateHostPresence()
         {
             SteamFriends.SetRichPresence("connect", "+connect_lobby " + LobbyPublication.Id(CurrentLobbyId));
-            SteamFriends.SetRichPresence("status", "INARI Online 大厅（等待队友）");
+            SteamFriends.SetRichPresence("status", _localize("lobby.steam_presence"));
         }
 
         private static bool SetLobbyVisibility(CSteamID lobby, bool isPublic) =>
@@ -475,28 +483,36 @@ namespace InariOnline.Steam
             int.TryParse(store.Read(KeyMax), out int max);
 
             string reason = null;
+            bool? incorrectPassword = null;
             ulong nonce = 0;
             ulong salt = 0;
             if (!int.TryParse(protoStr, out var proto) || proto != GameBuildCatalog.ProtocolVersion) reason = $"协议版本不一致（大厅 {protoStr}，本地 {GameBuildCatalog.ProtocolVersion}）";
             else if (!string.Equals(mode, "coop", StringComparison.Ordinal)) reason = "大厅模式不是 coop";
             else if (!string.Equals(tag, _gameTag, StringComparison.OrdinalIgnoreCase)) reason = $"游戏版本不一致（大厅 {tag}，本地 {_gameTag}）";
-            else if (owner == 0 || hostStr != LobbyPublication.Id(owner)) reason = "大厅房主尚未就绪，请稍后重新加入";
+            else if (owner == 0 || hostStr != LobbyPublication.Id(owner)) reason = _localize("lobby.host_not_ready");
             else if (!ulong.TryParse(nonceStr, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out nonce) || nonce == 0 ||
-                store.Read(LobbyPublication.EpochKey) != LobbyPublication.Epoch(owner, nonce) || store.Read(KeyJoin) != "1") reason = "大厅正在准备或迁移，请稍后重新加入";
-            else if (!LobbyPublication.IsCapacity(max) || (store.MemberLimit != 0 && max != store.MemberLimit)) reason = "大厅人数配置无效";
-            else if (!ulong.TryParse(store.Read(LobbyPublication.PasswordSaltKey), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out salt) || salt == 0) reason = "大厅密码设置尚未就绪";
+                store.Read(LobbyPublication.EpochKey) != LobbyPublication.Epoch(owner, nonce) || store.Read(KeyJoin) != "1") reason = _localize("lobby.entry_not_ready");
+            else if (!LobbyPublication.IsCapacity(max) || (store.MemberLimit != 0 && max != store.MemberLimit)) reason = _localize("lobby.invalid_capacity");
+            else if (!ulong.TryParse(store.Read(LobbyPublication.PasswordSaltKey), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out salt) || salt == 0) reason = _localize("lobby.password_not_ready");
 
             if (reason == null)
             {
                 string pwHash = SteamMatchmaking.GetLobbyData(lobby, KeyPw);
                 if (!string.IsNullOrEmpty(pwHash))
                 {
-                    if (string.IsNullOrEmpty(_pendingJoinPassword)) reason = "该房间已加密，请输入房间密码";
+                    if (string.IsNullOrEmpty(_pendingJoinPassword))
+                    {
+                        reason = _localize("ui.launcher.enter_room_password");
+                        incorrectPassword = false;
+                    }
                     else
                     {
                         var proof = RoomPassword.ComputeProof(_pendingJoinPassword, salt);
                         if (!string.Equals(RoomPassword.ToHex(proof), pwHash, StringComparison.OrdinalIgnoreCase))
-                            reason = "房间密码错误，请重新输入";
+                        {
+                            reason = _localize("error.incorrect_password");
+                            incorrectPassword = true;
+                        }
                         else PasswordProof = proof;
                     }
                 }
@@ -507,7 +523,9 @@ namespace InariOnline.Steam
                 LastError = reason;
                 SteamGateway.Log($"[Lobby] 拒绝加入 lobby={lobby.m_SteamID}：{reason}");
                 SteamMatchmaking.LeaveLobby(lobby);
-                tcs.TrySetException(new InvalidOperationException(reason));
+                tcs.TrySetException(incorrectPassword.HasValue
+                    ? new LobbyPasswordException(reason, incorrectPassword.Value)
+                    : new InvalidOperationException(reason));
                 return;
             }
 

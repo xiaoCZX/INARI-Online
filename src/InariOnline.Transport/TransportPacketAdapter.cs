@@ -156,6 +156,8 @@ namespace InariOnline.Transport
         private readonly ClientPump _pump;
         private NetPeer _hostPeer;
 
+        public bool IsConnected => _hostPeer != null && _pump.State == ClientPumpState.Open;
+
         public event Action<byte> PeerConnected;
         public event Action<byte, DisconnectReasonCode> PeerDisconnected;
         public event Action<byte, PacketChannel, byte[]> PacketReceived;

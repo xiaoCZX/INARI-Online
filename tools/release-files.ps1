@@ -5,10 +5,6 @@ $releaseDlls = @(
 )
 $releaseZpixAssets = @('zpix-atlas.png', 'zpix-atlas.tsv')
 $releaseZpixNotice = 'zpix-LICENSE-NOTICE.md'
-$releasePluginPayload = $releaseDlls + $releaseZpixAssets + $releaseZpixNotice
-$releasePluginFiles = $releasePluginPayload + 'manifest.json'
-$releasePluginPaths = @($releasePluginFiles | ForEach-Object { "$releasePluginPath/$_" })
-$releasePluginDirs = @('BepInEx/', 'BepInEx/plugins/', "$releasePluginPath/")
 
 function Get-ReleaseDirectoryPath([string]$Path) {
   $fullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
@@ -47,13 +43,30 @@ function Get-ReleaseFile([string]$Path) {
   return $item
 }
 
-function Get-ReleaseFileHash([string]$Path) {
+function Get-ReleaseStreamHash([IO.Stream]$Stream) {
   $sha256 = [Security.Cryptography.SHA256]::Create()
-  try {
-    $stream = [IO.File]::OpenRead($Path)
-    try { return [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '') }
-    finally { $stream.Dispose() }
-  } finally { $sha256.Dispose() }
+  try { return [BitConverter]::ToString($sha256.ComputeHash($Stream)).Replace('-', '') }
+  finally { $sha256.Dispose() }
+}
+
+function Get-ReleaseFileHash([string]$Path) {
+  $stream = [IO.File]::OpenRead($Path)
+  try { return Get-ReleaseStreamHash $stream }
+  finally { $stream.Dispose() }
+}
+
+function Get-ReleaseLanguagePaths([string]$Assets) {
+  $source = Get-ReleaseDirectoryPath (Join-Path $Assets 'lang')
+  $files = @(Get-ChildItem -LiteralPath $source -Force -File -Filter '*.json' | Sort-Object Name)
+  if ($files.Count -eq 0) { throw "No language JSON files in $source" }
+  foreach ($file in $files) {
+    # Match the canonical locale filenames accepted by LanguageTable.Load.
+    if ($file.Name -cnotmatch '\A[a-z]{2,3}(?:-[A-Z][a-z]{3})?(?:-[A-Z]{2}|-[0-9]{3})?\.json\z') {
+      throw "Invalid release language filename: $($file.Name)"
+    }
+    $null = Get-ReleaseFile $file.FullName
+    "lang/$($file.Name)"
+  }
 }
 
 function Get-ReleaseTreePaths([string]$Directory, [string]$Prefix = '') {
@@ -101,7 +114,7 @@ function New-PluginManifest([string]$Directory) {
 
 function Assert-PluginManifest([string]$Directory) {
   $Directory = Get-ReleaseDirectoryPath $Directory
-  Assert-ReleasePaths -Expected $releasePluginFiles -Actual @(Get-ReleaseTreePaths $Directory)
+  Assert-ReleasePaths -Expected ($releasePluginFiles + 'lang/') -Actual @(Get-ReleaseTreePaths $Directory)
   $manifestFile = Get-ReleaseFile (Join-Path $Directory 'manifest.json')
   $manifest = Get-Content -LiteralPath $manifestFile.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
   if ($manifest.schema -ne 1) { throw "Unsupported plugin manifest schema: $($manifestFile.FullName)" }
@@ -165,3 +178,10 @@ function Publish-ReleaseDirectory([string]$Stage, [string]$Target) {
     $mutex.Dispose()
   }
 }
+
+$releaseAssets = Join-Path (Split-Path -Parent $PSScriptRoot) 'assets'
+$releaseLanguagePaths = @(Get-ReleaseLanguagePaths $releaseAssets)
+$releasePluginPayload = $releaseDlls + $releaseZpixAssets + $releaseZpixNotice + $releaseLanguagePaths
+$releasePluginFiles = $releasePluginPayload + 'manifest.json'
+$releasePluginPaths = @($releasePluginFiles | ForEach-Object { "$releasePluginPath/$_" })
+$releasePluginDirs = @('BepInEx/', 'BepInEx/plugins/', "$releasePluginPath/", "$releasePluginPath/lang/")

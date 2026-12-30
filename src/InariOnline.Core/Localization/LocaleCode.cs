@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Text.RegularExpressions;
 
 namespace InariOnline.Core.Localization
@@ -51,9 +50,6 @@ namespace InariOnline.Core.Localization
             ["vietnamese"] = "vi"
         };
 
-        private static readonly HashSet<string> KnownGameLanguages = new HashSet<string>(
-            Aliases.Values.Select(BaseLanguage), StringComparer.Ordinal);
-
         private static readonly Dictionary<string, string> PreferredRegions = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["en"] = English,
@@ -87,9 +83,6 @@ namespace InariOnline.Core.Localization
             code = code.Trim();
             return Aliases.TryGetValue(code, out var locale) ? locale : NormalizeTag(code);
         }
-
-        internal static bool IsKnownGameLanguage(string locale) =>
-            locale != null && KnownGameLanguages.Contains(BaseLanguage(locale));
 
         internal static bool IsNeutral(string locale) => locale != null && locale.IndexOf('-') < 0;
 

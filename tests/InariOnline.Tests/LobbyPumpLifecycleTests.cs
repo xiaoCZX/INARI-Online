@@ -8,6 +8,7 @@ using System.Threading;
 using InariOnline.Core.GameBuild;
 using InariOnline.Core.Net;
 using InariOnline.Core.Protocol;
+using InariOnline.Core.Rules;
 using InariOnline.Transport;
 using LiteNetLib;
 using Xunit;
@@ -168,6 +169,38 @@ namespace InariOnline.Tests
             Assert.Equal(102UL, peer.SteamId);
             Assert.True(peer.Joined);
             Assert.Single(game.Left);
+            host.Dispose();
+        }
+
+        [Fact]
+        public void DeathReportRequiresBothCurrentConnectionAndCurrentRound()
+        {
+            var transport = new ScopedTransport();
+            var host = new HostSession(transport, new StubHostGame(), new HostOptions());
+            var old = new HostConnection(1, 101, 1, 101);
+            var replacement = new HostConnection(1, 102, 2, 102);
+            var join = new JoinRequestMsg { ModVersion = GameBuildCatalog.ModVersion }.Encode();
+            transport.Open(old);
+            transport.Deliver(old, join);
+            host.StartSession();
+            uint previousRound = host.RoundId;
+            Assert.True(host.SuspendSessionToLobby("next round"));
+            host.StartSession();
+            Assert.NotEqual(previousRound, host.RoundId);
+            transport.Open(replacement);
+            transport.Deliver(replacement, join);
+
+            var reports = new List<(byte PlayerId, uint RoundId, uint DeathId)>();
+            host.DeathStateReceived += (pid, msg) => reports.Add((pid, msg.RoundId, msg.DeathId));
+            var death = new DeathStateMsg { RoundId = host.RoundId, DeathId = 7, State = TeamPlayerObservation.WaitingRespawn };
+            transport.Deliver(old, death.Encode());
+            death.RoundId = previousRound;
+            transport.Deliver(replacement, death.Encode());
+            Assert.Empty(reports);
+
+            death.RoundId = host.RoundId;
+            transport.Deliver(replacement, death.Encode());
+            Assert.Equal(((byte)1, host.RoundId, 7u), Assert.Single(reports));
             host.Dispose();
         }
 

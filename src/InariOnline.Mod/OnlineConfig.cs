@@ -1,5 +1,8 @@
 using System;
+using System.Collections.Generic;
+using System.Threading;
 using BepInEx.Configuration;
+using InariOnline.Core.Input;
 using InariOnline.Core.Rules;
 
 namespace InariOnline.Mod
@@ -11,6 +14,7 @@ namespace InariOnline.Mod
         public ConfigEntry<bool> Enabled { get; }
         public ConfigEntry<int> MaxPlayers { get; }
 
+        public ConfigEntry<string> Language { get; }
         public ConfigEntry<int> PanelFontScale { get; }
         public ConfigEntry<int> ChatFontScale { get; }
         public ConfigEntry<bool> SyncStoryWithHost { get; }
@@ -53,11 +57,18 @@ namespace InariOnline.Mod
         public ConfigEntry<int> VoiceJitterMs { get; }
         public ConfigEntry<string> VoiceSelfMuteKey { get; }
 
+        private static readonly GamepadBindings DefaultGamepadBindings = new GamepadBindings();
+        private readonly Dictionary<GamepadAction, ConfigEntry<string>> _gamepadBindings = new Dictionary<GamepadAction, ConfigEntry<string>>();
+        private int _gamepadRevision;
+        public ConfigEntry<bool> GamepadEnabled { get; }
+        internal int GamepadRevision => Volatile.Read(ref _gamepadRevision);
+
         public OnlineConfig(ConfigFile cfg)
         {
             _file = cfg;
             Enabled = cfg.Bind("General", "Enabled", true, "模组总开关；关闭后等同原版单机。");
             MaxPlayers = cfg.Bind(new ConfigDefinition("Network", "MaxPlayers"), 2, new ConfigDescription("房间人数上限（含房主）。v1 先验收 2 人合作，允许 2–4。", new AcceptableValueRange<int>(2, 4)));
+            Language = cfg.Bind("Ui", "Language", LanguageChoice.Auto, "界面语言：Auto 跟随游戏，也可填入 lang 目录中的 locale（例如 ko-KR）。");
             PanelFontScale = cfg.Bind(new ConfigDefinition("Ui", "PanelFontScale"), 2, new ConfigDescription("联机面板（房间/设置/诊断）字号倍率：1=小(12px) 2=标准(24px) 3=大(36px)。", new AcceptableValueRange<int>(1, 3)));
             ChatFontScale = cfg.Bind(new ConfigDefinition("Ui", "ChatFontScale"), 2, new ConfigDescription("留言板字号倍率：1=小(12px) 2=标准(24px) 3=大(36px)。", new AcceptableValueRange<int>(1, 3)));
             SyncStoryWithHost = cfg.Bind("Story", "SyncStoryWithHost", true, "剧情与房主同步（仅在客人加入房间时执行一次）：跳过房主已经过的剧情，并把客人传送到房主位置。");
@@ -98,6 +109,45 @@ namespace InariOnline.Mod
             VoicePushToTalkKey = cfg.Bind("Voice", "PushToTalkKey", "V", "按住说话按键（Unity InputSystem Key 名称，例如 V / B / N / G）。");
             VoiceJitterMs = cfg.Bind(new ConfigDefinition("Voice", "JitterTargetMs"), 80, new ConfigDescription("语音抖动缓冲目标深度（毫秒，40–150）。", new AcceptableValueRange<int>(40, 150)));
             VoiceSelfMuteKey = cfg.Bind("Voice", "SelfMuteKey", "M", "自己静音切换按键（Unity InputSystem Key 名称，默认 M）。");
+
+            GamepadEnabled = cfg.Bind("Input", "Enabled", true, "启用模组手柄操作。");
+            GamepadEnabled.SettingChanged += OnGamepadSettingChanged;
+            foreach (GamepadAction action in Enum.GetValues(typeof(GamepadAction)))
+            {
+                var entry = cfg.Bind("Input", action.ToString(), GamepadBinding.Format(DefaultGamepadBindings.GetBinding(action)),
+                    "Gamepad binding: Button, Button+Button, Button@HoldMs, or None.");
+                entry.SettingChanged += OnGamepadSettingChanged;
+                _gamepadBindings.Add(action, entry);
+            }
+        }
+
+        private void OnGamepadSettingChanged(object sender, EventArgs args) => Interlocked.Increment(ref _gamepadRevision);
+
+        internal GamepadBindings ReadGamepadBindings(Action<string> warn)
+        {
+            GamepadBinding Read(GamepadAction action)
+            {
+                string value = _gamepadBindings[action].Value;
+                if (GamepadBinding.TryParse(value, out var binding)) return binding;
+                var fallback = DefaultGamepadBindings.GetBinding(action);
+                warn($"[Input] Invalid {action} binding '{value}'. Using {GamepadBinding.Format(fallback)}.");
+                return fallback;
+            }
+
+            return new GamepadBindings
+            {
+                PanelToggle = Read(GamepadAction.PanelToggle),
+                Diagnostics = Read(GamepadAction.Diagnostics),
+                Confirm = Read(GamepadAction.Confirm),
+                Back = Read(GamepadAction.Back),
+                TabPrev = Read(GamepadAction.TabPrev),
+                TabNext = Read(GamepadAction.TabNext),
+                GatherAccept = Read(GamepadAction.GatherAccept),
+                JoinRequestApprove = Read(GamepadAction.JoinRequestApprove),
+                JoinRequestReject = Read(GamepadAction.JoinRequestReject),
+                VoicePushToTalk = Read(GamepadAction.VoicePushToTalk),
+                SelfMute = Read(GamepadAction.SelfMute)
+            };
         }
 
         public void Save() { try { _file.Save(); } catch { } }

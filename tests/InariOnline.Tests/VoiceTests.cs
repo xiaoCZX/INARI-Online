@@ -405,6 +405,7 @@ namespace InariOnline.Tests
         [Theory]
         [InlineData(1)] // v18 及更早的游戏会话握手值。
         [InlineData(18)]
+        [InlineData(19)]
         [InlineData(20)]
         [InlineData(21)]
         public void Older_Protocol_Is_Rejected(byte version)

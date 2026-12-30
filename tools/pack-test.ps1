@@ -58,6 +58,15 @@ try {
   $archive = [IO.Compression.ZipFile]::OpenRead($stagedZip)
   try {
     Assert-ReleasePaths -Expected $packagePaths -Actual @($archive.Entries | ForEach-Object { $_.FullName })
+    foreach ($entry in $archive.Entries) {
+      $file = Get-ReleaseFile (Join-Path $stage $entry.FullName)
+      $stream = $entry.Open()
+      try {
+        if ($entry.Length -ne $file.Length -or (Get-ReleaseStreamHash $stream) -ne (Get-ReleaseFileHash $file.FullName)) {
+          throw "ZIP entry check failed: $($entry.FullName)"
+        }
+      } finally { $stream.Dispose() }
+    }
   } finally { $archive.Dispose() }
 
   $size = (Get-ReleaseFile $stagedZip).Length
