@@ -1,5 +1,8 @@
 using System;
+using System.Collections.Generic;
+using System.Threading;
 using BepInEx.Configuration;
+using InariOnline.Core.Input;
 using InariOnline.Core.Rules;
 
 namespace InariOnline.Mod
@@ -54,6 +57,12 @@ namespace InariOnline.Mod
         public ConfigEntry<int> VoiceJitterMs { get; }
         public ConfigEntry<string> VoiceSelfMuteKey { get; }
 
+        private static readonly GamepadBindings DefaultGamepadBindings = new GamepadBindings();
+        private readonly Dictionary<GamepadAction, ConfigEntry<string>> _gamepadBindings = new Dictionary<GamepadAction, ConfigEntry<string>>();
+        private int _gamepadRevision;
+        public ConfigEntry<bool> GamepadEnabled { get; }
+        internal int GamepadRevision => Volatile.Read(ref _gamepadRevision);
+
         public OnlineConfig(ConfigFile cfg)
         {
             _file = cfg;
@@ -100,6 +109,45 @@ namespace InariOnline.Mod
             VoicePushToTalkKey = cfg.Bind("Voice", "PushToTalkKey", "V", "按住说话按键（Unity InputSystem Key 名称，例如 V / B / N / G）。");
             VoiceJitterMs = cfg.Bind(new ConfigDefinition("Voice", "JitterTargetMs"), 80, new ConfigDescription("语音抖动缓冲目标深度（毫秒，40–150）。", new AcceptableValueRange<int>(40, 150)));
             VoiceSelfMuteKey = cfg.Bind("Voice", "SelfMuteKey", "M", "自己静音切换按键（Unity InputSystem Key 名称，默认 M）。");
+
+            GamepadEnabled = cfg.Bind("Input", "Enabled", true, "启用模组手柄操作。");
+            GamepadEnabled.SettingChanged += OnGamepadSettingChanged;
+            foreach (GamepadAction action in Enum.GetValues(typeof(GamepadAction)))
+            {
+                var entry = cfg.Bind("Input", action.ToString(), GamepadBinding.Format(DefaultGamepadBindings.GetBinding(action)),
+                    "Gamepad binding: Button, Button+Button, Button@HoldMs, or None.");
+                entry.SettingChanged += OnGamepadSettingChanged;
+                _gamepadBindings.Add(action, entry);
+            }
+        }
+
+        private void OnGamepadSettingChanged(object sender, EventArgs args) => Interlocked.Increment(ref _gamepadRevision);
+
+        internal GamepadBindings ReadGamepadBindings(Action<string> warn)
+        {
+            GamepadBinding Read(GamepadAction action)
+            {
+                string value = _gamepadBindings[action].Value;
+                if (GamepadBinding.TryParse(value, out var binding)) return binding;
+                var fallback = DefaultGamepadBindings.GetBinding(action);
+                warn($"[Input] Invalid {action} binding '{value}'. Using {GamepadBinding.Format(fallback)}.");
+                return fallback;
+            }
+
+            return new GamepadBindings
+            {
+                PanelToggle = Read(GamepadAction.PanelToggle),
+                Diagnostics = Read(GamepadAction.Diagnostics),
+                Confirm = Read(GamepadAction.Confirm),
+                Back = Read(GamepadAction.Back),
+                TabPrev = Read(GamepadAction.TabPrev),
+                TabNext = Read(GamepadAction.TabNext),
+                GatherAccept = Read(GamepadAction.GatherAccept),
+                JoinRequestApprove = Read(GamepadAction.JoinRequestApprove),
+                JoinRequestReject = Read(GamepadAction.JoinRequestReject),
+                VoicePushToTalk = Read(GamepadAction.VoicePushToTalk),
+                SelfMute = Read(GamepadAction.SelfMute)
+            };
         }
 
         public void Save() { try { _file.Save(); } catch { } }
