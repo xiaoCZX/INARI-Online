@@ -319,49 +319,45 @@ namespace InariOnline.Mod
             Role == LobbyRole.Host ? (_hostSession != null && (_hostSession.State == SessionState.InGame || _hostSession.State == SessionState.Loading)) :
             Role == LobbyRole.Guest ? (_clientSession != null && (_clientSession.State == SessionState.InGame || _clientSession.State == SessionState.Loading)) : false;
 
-        /// <summary>语音偏好（静音/音量）持久化键：尽量用 SteamID，无法解析时返回 null 由 VoiceEngine 回退为 pN。</summary>
-        public static string ResolveVoiceSenderKey(byte playerId)
+        /// <summary>语音偏好用 SteamID 持久化。未知身份的偏好随当前语音流清除。</summary>
+        public static string ResolveVoiceSenderKey(byte playerId) => VoicePeerInfo.PersistentPreferenceKey(ResolveVoiceSenderSteamId(playerId));
+
+        private static ulong ResolveVoiceSenderSteamId(byte playerId)
         {
-            try
-            {
-                if (Role == LobbyRole.Host)
-                {
-                    if (playerId == 0) return SteamGateway.LocalSteamId.ToString(CultureInfo.InvariantCulture);
-                    if (_hostPump != null && _hostPump.TryGetSteamIdByPlayerId(playerId, out ulong sid) && sid != 0)
-                        return sid.ToString(CultureInfo.InvariantCulture);
-                    return null;
-                }
-                if (Role == LobbyRole.Guest)
-                {
-                    if (playerId == 0 && Lobby != null) return Lobby.HostSteamId.ToString(CultureInfo.InvariantCulture);
-                    if (playerId == LocalPlayerIdValue) return SteamGateway.LocalSteamId.ToString(CultureInfo.InvariantCulture);
-                    return null;
-                }
-            }
-            catch (Exception) { }
-            return null;
+            if (Role == LobbyRole.None) return 0;
+            if (playerId == LocalPlayerIdValue) return SteamGateway.LocalSteamId;
+            if (Role == LobbyRole.Guest && playerId == 0) return Lobby?.HostSteamId ?? 0;
+            if (VoiceEngine.HasPeer(playerId)) return VoiceEngine.GetPeerSteamId(playerId);
+            return Role == LobbyRole.Host ? HostVoiceSteamId(playerId) : 0;
         }
 
-        /// <summary>语音设置页可控制的会话内玩家列表（排除本机，含房主与已听到的远端说话者）。</summary>
+        private static ulong HostVoiceSteamId(byte playerId) => playerId == 0 ? Lobby?.HostSteamId ?? 0 :
+            _hostPump != null && _hostPump.TryGetSteamIdByPlayerId(playerId, out var steamId) ? steamId : 0;
+
+        public static string GetVoicePeerDisplayName(byte playerId)
+        {
+            ulong steamId = ResolveVoiceSenderSteamId(playerId);
+            string name = steamId != 0 ? SteamGateway.GetPersonaName(steamId) : null;
+            return string.IsNullOrEmpty(name) ? $"玩家 {playerId}" : name;
+        }
+
+        /// <summary>语音设置页列出已确认的会话成员。</summary>
         public static void GetVoicePeerCandidates(List<byte> dst)
         {
             if (dst == null) return;
             dst.Clear();
             if (Role == LobbyRole.None) return;
             byte local = LocalPlayerIdValue;
-            dst.Add(0);
             if (Role == LobbyRole.Host && _hostSession != null)
             {
-                _voiceJoinedScratch.Clear();
-                _hostSession.GetJoinedPlayerIds(_voiceJoinedScratch);
-                for (int i = 0; i < _voiceJoinedScratch.Count; i++) if (!dst.Contains(_voiceJoinedScratch[i])) dst.Add(_voiceJoinedScratch[i]);
+                _hostSession.GetJoinedPlayerIds(dst);
             }
-            else if (Role == LobbyRole.Guest && local != 255 && !dst.Contains(local))
+            else if (Role == LobbyRole.Guest)
             {
-                dst.Add(local);
+                dst.Add(0);
+                for (byte id = 1; id < ProtocolConstants.MaxPlayers; id++)
+                    if (VoiceEngine.HasPeer(id)) dst.Add(id);
             }
-            for (byte pid = 1; pid <= 3; pid++)
-                if (VoiceEngine.HasReceiver(pid) && !dst.Contains(pid)) dst.Add(pid);
             dst.Remove(local);
         }
         private static readonly List<byte> _voiceJoinedScratch = new List<byte>(4);
@@ -1813,7 +1809,7 @@ namespace InariOnline.Mod
             }
             CoopRemotePlayerView.Tick(); // 客人端房主镜像位置插值（每帧平滑）
             RespawnRuleRuntime.Tick(Time.unscaledTime); // 死亡惩罚倒计时
-            try { VoiceEngine.ResolveSenderKey = ResolveVoiceSenderKey; VoiceEngine.Tick(); } catch (Exception) { } // M8 语音采集/转发/解码播放
+            try { VoiceEngine.Tick(); } catch (Exception) { } // M8 语音采集/转发/解码播放
             if (Role == LobbyRole.Guest && CoopRuntime.InSession)
             {
                 try
@@ -2515,6 +2511,11 @@ namespace InariOnline.Mod
             _hostBeginLoadPending = false;
             _hostSession.PlayerJoined += pid =>
             {
+                if (VoiceAllowed)
+                {
+                    VoiceEngine.BindHostPeer(pid, HostVoiceSteamId(pid));
+                    PublishVoiceRoster();
+                }
                 _catchUpEngine?.EnsurePlayer(new PlayerId(pid));
                 Status = $"好友已连接（{_hostSession.JoinedPlayerCount + 1}/{Lobby.MaxPlayers}）";
                 InariOnlinePlugin.Log.LogInfo($"[Session] 客人 P{pid} 已加入会话（状态 {_hostSession.State}）");
@@ -2523,6 +2524,7 @@ namespace InariOnline.Mod
             };
             _hostSession.PlayerLeft += (pid, reason) =>
             {
+                if (VoiceEngine.RemovePeer(pid)) PublishVoiceRoster();
                 _hostStorySyncedPeers.Remove(pid);
                 _guestBossFight.Remove(pid);
                 _guestSceneNames.Remove(pid);
@@ -2536,6 +2538,8 @@ namespace InariOnline.Mod
             };
             _hostSession.StateChanged += st =>
             {
+                if (st == SessionState.Loading) StartVoiceRound();
+                else if (st == SessionState.Lobby || st == SessionState.Closed) VoiceEngine.EndRound();
                 InariOnlinePlugin.Log.LogInfo($"[Session] 房主会话状态 -> {st}");
                 if (st == SessionState.Loading || st == SessionState.Lobby) _hostStorySyncedPeers.Clear(); // 新一轮/回到房间：允许重新发送一次剧情同步
                 if (st == SessionState.Loading) { Status = "游戏已开始，等待好友进入游戏……"; HostBroadcastSystemChat("房主开始了游戏"); }
@@ -2655,10 +2659,32 @@ namespace InariOnline.Mod
 
         private static void OnHostPeerClosed(PlayerIdValue player, ulong steamId, string reason)
         {
+            if (VoiceEngine.RemovePeer(player.Value, steamId)) PublishVoiceRoster();
             _validator?.Release(player);
             InariOnlinePlugin.Log.LogInfo($"[Tunnel] 客人 P{player.Value} 隧道关闭：{reason}");
             TunnelReady = _hostPeers.Count > 0;
             Status = _hostPeers.Count > 0 ? $"大厅就绪：{_hostPeers.Count + 1} 人在线" : "大厅就绪，等待好友加入";
+        }
+
+        private static void StartVoiceRound()
+        {
+            VoiceEngine.EndRound();
+            VoiceEngine.BindHostPeer(0, HostVoiceSteamId(0));
+            _hostSession.GetJoinedPlayerIds(_voiceJoinedScratch);
+            foreach (byte id in _voiceJoinedScratch) VoiceEngine.BindHostPeer(id, HostVoiceSteamId(id));
+            PublishVoiceRoster();
+        }
+
+        private static void PublishVoiceRoster()
+        {
+            if (!VoiceAllowed || _hostSession == null) return;
+            var data = VoiceEngine.GetRoster().Encode();
+            _hostSession.GetJoinedPlayerIds(_voiceJoinedScratch);
+            foreach (byte id in _voiceJoinedScratch)
+            {
+                try { _hostSession.SendControl(id, data); }
+                catch (Exception ex) { InariOnlinePlugin.Log?.LogWarning($"[Voice] 发送 P{id} 的语音成员表失败：{ex.Message}"); }
+            }
         }
 
         private static void OnHostLiteNetConnected(NetPeer peer)
@@ -2827,6 +2853,7 @@ namespace InariOnline.Mod
             };
             _clientSession.StateChanged += st =>
             {
+                if (st == SessionState.Lobby || st == SessionState.Closed) VoiceEngine.EndRound();
                 InariOnlinePlugin.Log.LogInfo($"[Session] 客人会话状态 -> {st}");
                 if (st == SessionState.InGame)
                 {
@@ -2883,6 +2910,7 @@ namespace InariOnline.Mod
                 catch (Exception) { }
             };
             _clientSession.VoiceReceived += data => VoiceEngine.OnClientVoice(data);
+            _clientSession.VoiceRosterReceived += VoiceEngine.ApplyRoster;
             VoiceEngine.SetHooks((data, len) =>
             {
                 try { _clientSession?.SendVoice(data); } catch (Exception) { }
@@ -2918,7 +2946,12 @@ namespace InariOnline.Mod
                 if (_clientGame != null && !_clientGame.IsRejoin && InariOnlinePlugin.Cfg.SyncStoryWithHost.Value) _guestStorySyncDone = true;
                 InariOnlinePlugin.Log.LogInfo($"[StorySync] 客人收到剧情同步数据：场景={msg.Scene} 记录={msg.PlayedKeys.Length} 条，开关={(InariOnlinePlugin.Cfg.SyncStoryWithHost.Value ? "开" : "关")}");
             };
-            _clientSession.HostMigratingReceived += msg => { if (msg != null) _pendingHostMigrating = msg; };
+            _clientSession.HostMigratingReceived += msg =>
+            {
+                if (msg == null) return;
+                VoiceEngine.EndRound();
+                _pendingHostMigrating = msg;
+            };
             _clientSession.ReturnedToLobbyReceived += msg =>
             {
                 InariOnlinePlugin.Log.LogInfo("[Session] 房主结束了本轮游戏：客人退出存档回到标题页，但保留在房间内");
@@ -3092,7 +3125,6 @@ namespace InariOnline.Mod
         private static void DisposeHostTunnel()
         {
             ResetGatherState();
-            VoiceEngine.ClearHooks();
             VoiceEngine.Reset();
             InariOnline.Game.Coop.CombatSyncRuntime.OnHostSendHurt = null;
             InariOnline.Game.Coop.ShurikenFxRuntime.OnLocalFx = null;
@@ -3113,7 +3145,6 @@ namespace InariOnline.Mod
         private static void DisposeClientTunnel()
         {
             ResetGatherState();
-            VoiceEngine.ClearHooks();
             VoiceEngine.Reset();
             InariOnline.Game.Coop.CombatSyncRuntime.OnGuestAttack = null;
             InariOnline.Game.Coop.ShurikenFxRuntime.OnLocalFx = null;

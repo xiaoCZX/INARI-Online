@@ -527,11 +527,13 @@ namespace InariOnline.Core.Net
             if (msg != null) Broadcast(PacketChannel.Events, PacketDelivery.ReliableOrdered, msg.Encode());
         }
 
-        /// <summary>语音转发：向除 skipPlayerId 外的所有已连接且已加入客人发送语音包（不可靠保序，队列满即丢弃）。</summary>
+        /// <summary>语音转发：向除 skipPlayerId 外的所有已连接且已加入客人发送语音包。</summary>
         public void BroadcastVoiceExcept(byte skipPlayerId, byte[] data, int offset, int length)
         {
-            if (State == SessionState.Closed || data == null || offset < 0 || length < VoiceConstants.HeaderBytes ||
-                length > VoiceConstants.MaxPacketBytes || offset + length > data.Length) return;
+            if (State != SessionState.InGame && State != SessionState.Loading) return;
+            if (data == null || offset < 0 || length < VoiceConstants.HeaderBytes ||
+                length > VoiceConstants.MaxPacketBytes || length > data.Length - offset) return;
+            var delivery = VoicePacket.DeliveryFor(data, offset);
             var copy = new byte[length];
             Buffer.BlockCopy(data, offset, copy, 0, length);
             foreach (var p in _peers.Values)
@@ -539,7 +541,7 @@ namespace InariOnline.Core.Net
                 if (!p.Joined || !p.Connected || p.PlayerId == skipPlayerId) continue;
                 try
                 {
-                    _transport.Send(p.PlayerId, PacketChannel.Voice, PacketDelivery.UnreliableSequenced, copy);
+                    _transport.Send(p.PlayerId, PacketChannel.Voice, delivery, copy);
                     VoicePacketsSent++;
                 }
                 catch (Exception) { /* 实时语音发送失败直接丢弃 */ }

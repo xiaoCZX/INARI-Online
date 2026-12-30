@@ -1,143 +1,162 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text;
-using InariOnline.Core.Protocol;
 using BepInEx;
+using InariOnline.Core.Protocol;
 using Steamworks;
 using UnityEngine;
 using UnityEngine.InputSystem;
 
 namespace InariOnline.Mod
 {
-    /// <summary>
-    /// M8 语音：Steam Voice 采集/压缩 → 分片 → 经联机隧道语音通道（PacketChannel.Voice，不可靠保序）发送；
-    /// 客人→房主→其他客人星型转发；接收端重组 + 抖动缓冲 + SteamUser.DecompressVoice 解码 → VoicePlayback 播放。
-    /// 懒初始化：仅在联机会话 InGame/Loading 且配置开启时访问 Steam Voice；单机/关闭时不触碰麦克风。
-    /// </summary>
+    /// <summary>Steam Voice 采集与播放共用本机开关。房主按连接身份转发压缩语音。</summary>
     public static class VoiceEngine
     {
-        public static Action<byte[], int> ClientSendVoice;             // 客人：发给房主
-        public static Action<byte, byte[], int> HostBroadcastExcept;   // 房主：发给除 skip pid 外的所有客人
-        public static string Status = "语音未启用";
-        public static bool IsRecording { get; private set; }
-        public static bool SelfMuted { get; private set; }
-        /// <summary>由 OnlineRuntime 注入：把 PlayerId 解析为持久化键（优先 SteamID 字符串，解析不到回退 pN）。</summary>
-        public static Func<byte, string> ResolveSenderKey;
-        private sealed class SenderPref { public bool Muted; public float Volume = 1f; }
-        private static Dictionary<string, SenderPref> _prefsByKey = new Dictionary<string, SenderPref>();
-        private static bool _prefsLoaded;
-        private const string PrefsFileName = "inari.online.voice.json";
-        public static int ActiveReceivers => _receivers.Count;
-        public static int ActivePlaybacks => _playbacks.Count;
-        public static long PacketsSent { get; private set; }
-        public static long PacketsReceived { get; private set; }
-        public static long FramesDecoded { get; private set; }
-        public static long DecodeErrors { get; private set; }
-        public static long PcmBytesDecoded { get; private set; }
-        private static bool _loggedFirstPacket;
-        private static bool _loggedFirstDecode;
-        private static int _decodeErrorLogs;
-        public static long RouterDroppedRate => _router.DroppedRate;
+        private enum CaptureTail { None, Send, Discard }
 
+        private static Action<byte[], int> _clientSend;
+        private static Action<byte, byte[], int> _hostBroadcastExcept;
+        private static readonly VoiceReceiveSession<VoicePlayback> _receive = new VoiceReceiveSession<VoicePlayback>();
         private static readonly VoiceRouter _router = new VoiceRouter();
-        private static readonly Dictionary<byte, VoiceReceiver> _receivers = new Dictionary<byte, VoiceReceiver>();
-        private static readonly Dictionary<byte, VoicePlayback> _playbacks = new Dictionary<byte, VoicePlayback>();
-        private static readonly Dictionary<byte, long> _lastVoiceMs = new Dictionary<byte, long>();
-        private static readonly List<byte[]> _fragBuffer = new List<byte[]>(16);
-        private static readonly List<VoiceFrameData> _frameBuffer = new List<VoiceFrameData>(16);
-        private static readonly byte[] _captureBuf = new byte[8192];
+        private static readonly Action<VoicePeer<VoicePlayback>, byte[]> _playFrame = PlayFrame;
+        private static uint _nextStreamId;
+
+        private const string PrefsFileName = "inari.online.voice.json";
+        private static readonly Dictionary<string, VoicePreference> _prefsByKey = new Dictionary<string, VoicePreference>();
+        private static bool _prefsLoaded;
+
+        private static readonly List<byte[]> _fragBuffer = new List<byte[]>(VoiceConstants.MaxFragments);
+        private static byte[] _captureBuf = new byte[8192];
         private static readonly byte[] _pcmBuf = new byte[65536];
         private static uint _optimalRate;
         private static ulong _frameId;
         private static ushort _seq;
         private static bool _sentStart;
-        private static bool _ending;
-        private static bool _steamVoiceUnavailable;
+        private static CaptureTail _tail;
         private static float _nextRetryAt;
         private static bool _loggedUnavailable;
+        private static bool _loggedFirstPacket;
+        private static bool _loggedFirstDecode;
+        private static int _decodeErrorLogs;
         private static float _lastLogAt;
+
+        public static string Status { get; private set; } = "语音未启用";
+        public static bool IsRecording { get; private set; }
+        public static bool SelfMuted { get; private set; }
+        public static int ActiveReceivers => CountPeers(peer => peer.HasReceiver);
+        public static int ActivePlaybacks => CountPeers(peer => peer.Playback != null);
+        public static long PacketsSent { get; private set; }
+        public static long PacketsReceived { get; private set; }
+        public static long FramesDecoded { get; private set; }
+        public static long DecodeErrors { get; private set; }
+        public static long PcmBytesDecoded { get; private set; }
+        public static long RouterDroppedRate => _router.DroppedRate;
 
         private static long NowMs => (long)(Time.unscaledTime * 1000f);
         private static byte LocalSenderId => OnlineRuntime.LocalPlayerIdValue;
+        private static uint LocalStreamId => _receive.GetPeer(LocalSenderId)?.Info.StreamId ?? 0;
 
         public static void SetHooks(Action<byte[], int> clientSend, Action<byte, byte[], int> hostBroadcastExcept)
         {
-            ClientSendVoice = clientSend;
-            HostBroadcastExcept = hostBroadcastExcept;
-        }
-
-        public static void ClearHooks()
-        {
-            ClientSendVoice = null;
-            HostBroadcastExcept = null;
+            _clientSend = clientSend;
+            _hostBroadcastExcept = hostBroadcastExcept;
         }
 
         public static void Reset()
         {
-            try { if (IsRecording) SteamUser.StopVoiceRecording(); } catch (Exception) { }
-            IsRecording = false;
-            _ending = false;
-            _sentStart = false;
+            EndRound();
+            _clientSend = null;
+            _hostBroadcastExcept = null;
             SelfMuted = false;
+            _nextRetryAt = 0f;
+        }
+
+        public static void EndRound()
+        {
+            AbortCapture();
+            _receive.Reset();
             _router.Reset();
-            _receivers.Clear();
-            _lastVoiceMs.Clear();
-            foreach (var kv in _playbacks)
-            {
-                try { if (kv.Value != null) UnityEngine.Object.Destroy(kv.Value.gameObject); } catch (Exception) { }
-            }
-            _playbacks.Clear();
+            _frameId = 0;
+            _seq = 0;
             Status = "语音未启用";
         }
 
-        public static bool IsSpeaking(byte playerId)
+        public static void BindHostPeer(byte playerId, ulong steamId)
         {
-            return _lastVoiceMs.TryGetValue(playerId, out var t) && NowMs - t <= 350;
+            _router.RemovePeer(playerId);
+            _receive.SetPeer(new VoicePeerInfo(playerId, ++_nextStreamId, steamId));
         }
 
-        public static bool HasReceiver(byte playerId) => _receivers.ContainsKey(playerId) || _playbacks.ContainsKey(playerId);
+        public static bool RemovePeer(byte playerId, ulong steamId = 0)
+        {
+            if (!_receive.RemovePeer(playerId, steamId)) return false;
+            _router.RemovePeer(playerId);
+            return true;
+        }
+
+        public static VoiceRoster GetRoster()
+        {
+            var peers = new List<VoicePeerInfo>(ProtocolConstants.MaxPlayers);
+            for (byte id = 0; id < ProtocolConstants.MaxPlayers; id++)
+            {
+                var peer = _receive.GetPeer(id);
+                if (peer != null) peers.Add(peer.Info);
+            }
+            return new VoiceRoster(peers);
+        }
+
+        public static void ApplyRoster(VoiceRoster roster)
+        {
+            uint oldLocalStream = LocalStreamId;
+            _receive.ApplyRoster(roster);
+            if (oldLocalStream == LocalStreamId) return;
+            AbortCapture();
+            _frameId = 0;
+            _seq = 0;
+        }
+
+        public static bool HasPeer(byte playerId) => _receive.GetPeer(playerId) != null;
+        public static ulong GetPeerSteamId(byte playerId) => _receive.GetPeer(playerId)?.Info.SteamId ?? 0;
+
+        private static int CountPeers(Predicate<VoicePeer<VoicePlayback>> predicate)
+        {
+            int count = 0;
+            for (byte id = 0; id < ProtocolConstants.MaxPlayers; id++)
+            {
+                var peer = _receive.GetPeer(id);
+                if (peer != null && predicate(peer)) count++;
+            }
+            return count;
+        }
+
+        public static bool IsSpeaking(byte playerId) => _receive.GetPeer(playerId)?.IsSpeaking(NowMs) == true;
 
         public static void GetSpeakingSenders(List<byte> dst, int max = 4)
         {
             if (dst == null) return;
             long now = NowMs;
-            foreach (var kv in _lastVoiceMs)
-            {
-                if (dst.Count >= max) break;
-                if (now - kv.Value <= 350 && kv.Key != LocalSenderId) dst.Add(kv.Key);
-            }
+            byte localId = LocalSenderId;
+            for (byte id = 0; id < ProtocolConstants.MaxPlayers && dst.Count < max; id++)
+                if (id != localId && _receive.GetPeer(id)?.IsSpeaking(now) == true) dst.Add(id);
+        }
+
+        public static bool IsAnyRemoteSpeaking()
+        {
+            long now = NowMs;
+            for (byte id = 0; id < ProtocolConstants.MaxPlayers; id++)
+                if (_receive.GetPeer(id)?.IsSpeaking(now) == true) return true;
+            return false;
         }
 
         public static void ToggleSelfMute()
         {
             SelfMuted = !SelfMuted;
-            if (SelfMuted && IsRecording)
-            {
-                try { SteamUser.StopVoiceRecording(); } catch (Exception) { }
-                IsRecording = false;
-                _ending = true;
-            }
+            if (SelfMuted) StopRecording();
         }
 
-        // ------------------------------------------------------------------ 每玩家静音/音量（持久化 inari.online.voice.json）
-
-        private static string KeyFor(byte sender)
-        {
-            try
-            {
-                var k = ResolveSenderKey?.Invoke(sender);
-                if (!string.IsNullOrEmpty(k)) return k;
-            }
-            catch (Exception) { }
-            return "p" + sender;
-        }
-
-        private static string PrefsPath()
-        {
-            try { return Path.Combine(Paths.ConfigPath, PrefsFileName); }
-            catch (Exception) { return PrefsFileName; }
-        }
+        private static string PrefsPath() => Path.Combine(Paths.ConfigPath, PrefsFileName);
 
         private static void EnsurePrefsLoaded()
         {
@@ -148,20 +167,24 @@ namespace InariOnline.Mod
                 string path = PrefsPath();
                 if (!File.Exists(path)) return;
                 string txt = File.ReadAllText(path);
-                int pi = txt.IndexOf("\"players\":{", StringComparison.Ordinal);
+                const string players = "\"players\":{";
+                int pi = txt.IndexOf(players, StringComparison.Ordinal);
                 if (pi < 0) return;
-                int i = pi + "\"players\":{".Length;
+                int i = pi + players.Length;
                 while (i < txt.Length)
                 {
                     int q1 = txt.IndexOf('"', i);
                     if (q1 < 0) break;
                     int q2 = txt.IndexOf('"', q1 + 1);
                     if (q2 < 0) break;
-                    string key = txt.Substring(q1 + 1, q2 - q1 - 1);
                     int objEnd = txt.IndexOf('}', q2);
                     if (objEnd < 0) break;
+                    i = objEnd + 1;
+                    string key = txt.Substring(q1 + 1, q2 - q1 - 1);
+                    // 旧版 pN 无法映射到连接成员，载入时忽略。
+                    if (!ulong.TryParse(key, NumberStyles.None, CultureInfo.InvariantCulture, out ulong steamId) || steamId == 0) continue;
                     string body = txt.Substring(q2 + 1, objEnd - q2 - 1);
-                    var pref = new SenderPref();
+                    var pref = new VoicePreference();
                     int mi = body.IndexOf("\"muted\":", StringComparison.Ordinal);
                     if (mi >= 0) pref.Muted = body.Substring(mi + 8).TrimStart().StartsWith("true", StringComparison.OrdinalIgnoreCase);
                     int vi = body.IndexOf("\"volume\":", StringComparison.Ordinal);
@@ -170,45 +193,50 @@ namespace InariOnline.Mod
                         int vs = vi + 9;
                         int ve = body.IndexOfAny(new[] { ',', '}', ' ' }, vs);
                         string num = ve < 0 ? body.Substring(vs) : body.Substring(vs, ve - vs);
-                        if (float.TryParse(num, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var v))
+                        if (float.TryParse(num, NumberStyles.Float, CultureInfo.InvariantCulture, out var v) && !float.IsNaN(v))
                             pref.Volume = Mathf.Clamp01(v);
                     }
-                    _prefsByKey[key] = pref;
-                    i = objEnd + 1;
-                    if (i < txt.Length && txt[i] == ',') i++;
+                    _prefsByKey[VoicePeerInfo.PersistentPreferenceKey(steamId)] = pref;
                 }
             }
             catch (Exception) { }
         }
 
-        private static SenderPref GetPref(byte sender)
+        private static VoicePreference GetPref(string key, VoicePeer<VoicePlayback> peer)
         {
+            if (key == null) return peer?.TemporaryPreference;
             EnsurePrefsLoaded();
-            string key = KeyFor(sender);
             if (!_prefsByKey.TryGetValue(key, out var pref))
             {
-                pref = new SenderPref();
+                pref = new VoicePreference();
                 _prefsByKey[key] = pref;
             }
             return pref;
         }
 
-        public static bool IsSenderMuted(byte sender) => GetPref(sender).Muted;
-        public static float GetSenderVolume(byte sender) => GetPref(sender).Volume;
+        private static VoicePreference GetPref(byte sender) => GetPref(OnlineRuntime.ResolveVoiceSenderKey(sender), _receive.GetPeer(sender));
+
+        public static bool IsSenderMuted(byte sender) => GetPref(sender)?.Muted == true;
+        public static float GetSenderVolume(byte sender) => GetPref(sender)?.Volume ?? 1f;
 
         public static void SetSenderMuted(byte sender, bool muted)
         {
-            var pref = GetPref(sender);
+            var peer = _receive.GetPeer(sender);
+            string key = OnlineRuntime.ResolveVoiceSenderKey(sender);
+            var pref = GetPref(key, peer);
+            if (pref == null) return;
             pref.Muted = muted;
-            if (muted && _playbacks.TryGetValue(sender, out var pb) && pb != null) pb.Clear();
-            SavePrefsNow();
+            if (muted && peer?.Playback != null) peer.Playback.Clear();
+            if (key != null) SavePrefsNow();
         }
 
         public static void SetSenderVolume(byte sender, float volume)
         {
-            var pref = GetPref(sender);
+            string key = OnlineRuntime.ResolveVoiceSenderKey(sender);
+            var pref = GetPref(key, _receive.GetPeer(sender));
+            if (pref == null || float.IsNaN(volume)) return;
             pref.Volume = Mathf.Clamp01(volume);
-            SavePrefsNow();
+            if (key != null) SavePrefsNow();
         }
 
         private static void SavePrefsNow()
@@ -222,9 +250,8 @@ namespace InariOnline.Mod
                 {
                     if (!first) sb.Append(',');
                     first = false;
-                    string key = (kv.Key ?? string.Empty).Replace("\\", "\\\\").Replace("\"", "\\\"");
-                    sb.Append('\"').Append(key).Append("\":{\"muted\":").Append(kv.Value.Muted ? "true" : "false")
-                      .Append(",\"volume\":").Append(kv.Value.Volume.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)).Append('}');
+                    sb.Append('"').Append(kv.Key).Append("\":{\"muted\":").Append(kv.Value.Muted ? "true" : "false")
+                      .Append(",\"volume\":").Append(kv.Value.Volume.ToString("0.###", CultureInfo.InvariantCulture)).Append('}');
                 }
                 sb.Append("}}");
                 Directory.CreateDirectory(Path.GetDirectoryName(PrefsPath()) ?? ".");
@@ -233,336 +260,249 @@ namespace InariOnline.Mod
             catch (Exception) { }
         }
 
-        public static bool IsAnyRemoteSpeaking()
-        {
-            long now = NowMs;
-            foreach (var kv in _lastVoiceMs) if (now - kv.Value <= 350) return true;
-            return false;
-        }
-
-        // ------------------------------------------------------------------ 接收路径
-
-        /// <summary>房主收到客人语音：校验/限速/重写 sender → 本地播放 → 转发给其他客人。</summary>
         public static void OnHostVoiceFromGuest(byte peerId, byte[] data)
         {
-            if (data == null || data.Length == 0) return;
+            var peer = _receive.GetPeer(peerId);
+            if (peer == null || data == null || !OnlineRuntime.VoiceAllowed) return;
             long now = NowMs;
-            if (!_router.RouteFromGuest(peerId, data, 0, data.Length, now, out var rewritten))
+            // 转发仅检查包头和连接归属，本机是否接收由语音开关控制。
+            if (!_router.RouteFromGuest(peerId, peer.Info.StreamId, data, 0, data.Length, now, out var rewritten))
             {
-                MaybeLog($"[Voice] 丢弃无效/超速语音包：来自 P{peerId}，无效 {_router.DroppedInvalid}，超速 {_router.DroppedRate}");
+                MaybeLog($"[Voice] 丢弃语音包 P{peerId}：无效 {_router.DroppedInvalid}，超速 {_router.DroppedRate}");
                 return;
             }
-            PacketsReceived++;
-            LogFirstPacket(peerId, rewritten.Length);
-            try { HostBroadcastExcept?.Invoke(peerId, rewritten, rewritten.Length); } catch (Exception) { }
-            FeedRaw(rewritten, now);
+            _hostBroadcastExcept?.Invoke(peerId, rewritten, rewritten.Length);
+            FeedReceived(rewritten, now);
         }
 
-        /// <summary>客人收到房主转发/房主自身/其他客人的语音包。</summary>
-        public static void OnClientVoice(byte[] data)
-        {
-            if (data == null || data.Length == 0) return;
-            long now = NowMs;
-            if (!VoicePacket.TryDecode(data, 0, data.Length, out var pkt))
-            {
-                MaybeLog("[Voice] 客人收到无效语音包，已丢弃");
-                return;
-            }
-            if (pkt.Sender == LocalSenderId) return; // 不回放自己
-            PacketsReceived++;
-            LogFirstPacket(pkt.Sender, data.Length);
-            FeedPacket(pkt, now);
-        }
+        public static void OnClientVoice(byte[] data) => FeedReceived(data, NowMs);
 
-        private static void LogFirstPacket(byte sender, int bytes)
+        private static void FeedReceived(byte[] data, long now)
         {
+            if (!RefreshEnabled() || !_receive.Receive(LocalSenderId, data, now, InariOnlinePlugin.Cfg.VoiceJitterMs.Value, out byte sender)) return;
+            PacketsReceived++;
             if (_loggedFirstPacket) return;
             _loggedFirstPacket = true;
-            InariOnlinePlugin.Log?.LogInfo($"[Voice] 收到首个语音包：sender=P{sender} bytes={bytes} role={OnlineRuntime.Role}");
+            InariOnlinePlugin.Log?.LogInfo($"[Voice] 收到首个语音包：sender=P{sender} bytes={data.Length} role={OnlineRuntime.Role}");
         }
 
-        private static void FeedRaw(byte[] data, long now)
+        public static bool RefreshEnabled()
         {
-            if (!VoicePacket.TryDecode(data, 0, data.Length, out var pkt)) return;
-            FeedPacket(pkt, now);
-        }
-
-        private static void FeedPacket(VoicePacket pkt, long now)
-        {
-            if (pkt.Sender == 0 && LocalSenderId == 0) return; // 房主不接收自己的包
-            if (!_receivers.TryGetValue(pkt.Sender, out var rx))
+            bool allowed = OnlineRuntime.VoiceAllowed;
+            bool enabled = allowed && InariOnlinePlugin.Cfg.VoiceEnabled.Value;
+            if (!enabled && _receive.Enabled)
             {
-                rx = new VoiceReceiver { TargetDelayMs = InariOnlinePlugin.Cfg.VoiceJitterMs.Value };
-                _receivers[pkt.Sender] = rx;
+                bool sendEnd = allowed && _sentStart;
+                AbortCapture();
+                _receive.SetEnabled(false);
+                if (sendEnd) SendCaptured(0, VoiceConstants.FlagEnd);
             }
-            rx.TargetDelayMs = InariOnlinePlugin.Cfg.VoiceJitterMs.Value;
-            rx.OnPacket(pkt, now);
-            _lastVoiceMs[pkt.Sender] = now;
+            else
+            {
+                _receive.SetEnabled(enabled);
+            }
+            return enabled;
         }
 
-        // ------------------------------------------------------------------ 采集路径
-
-        private static Key GetPttKey()
-        {
-            var raw = InariOnlinePlugin.Cfg.VoicePushToTalkKey.Value;
-            if (!string.IsNullOrEmpty(raw) && Enum.TryParse<Key>(raw, true, out var k)) return k;
-            return Key.V;
-        }
-
-        /// <summary>由 OnlineRuntime.Poll 每帧调用。</summary>
         public static void Tick()
         {
-            long now = NowMs;
-            var cfg = InariOnlinePlugin.Cfg;
-            bool allowed = OnlineRuntime.VoiceAllowed;
-            bool enabled = cfg.VoiceEnabled.Value && allowed;
-
-            if (!enabled)
+            if (!RefreshEnabled())
             {
-                if (IsRecording)
-                {
-                    try { SteamUser.StopVoiceRecording(); } catch (Exception) { }
-                    IsRecording = false;
-                    _ending = true;
-                }
-                if (_ending) DrainTailAndSend();
-                Status = allowed ? (cfg.VoiceEnabled.Value ? "语音就绪" : "语音已关闭（在设置→语音中开启）") : "语音未启用（仅在联机游戏中进行）";
-                DecodeAndPlay(now, cfg.VoiceVolume.Value);
+                // Steam 停止后仍可能返回短暂的本机尾部数据，读出即丢弃。
+                if (_tail == CaptureTail.Discard) ReadCapture();
+                Status = OnlineRuntime.VoiceAllowed ? "语音收发已关闭" : "语音未启用（仅在联机游戏中进行）";
                 return;
             }
 
-            if (_steamVoiceUnavailable)
+            TickCapture();
+            _receive.Tick(NowMs, _playFrame);
+            for (byte id = 0; id < ProtocolConstants.MaxPlayers; id++)
             {
-                if (Time.unscaledTime < _nextRetryAt) { DecodeAndPlay(now, cfg.VoiceVolume.Value); return; }
-                _steamVoiceUnavailable = false;
+                var peer = _receive.GetPeer(id);
+                if (peer?.Playback != null) peer.Playback.SetGain(PlaybackGain(peer));
+            }
+        }
+
+        private static void TickCapture()
+        {
+            if (Time.unscaledTime < _nextRetryAt) return;
+            if (_tail != CaptureTail.None)
+            {
+                ReadCapture();
+                if (_tail != CaptureTail.None) return;
+            }
+            if (LocalStreamId == 0)
+            {
+                Status = "语音：等待房主同步成员";
+                return;
             }
 
-            var kb = Keyboard.current;
-            if (kb != null)
-            {
-                Key muteKey = Key.M;
-                if (!string.IsNullOrEmpty(cfg.VoiceSelfMuteKey.Value) && Enum.TryParse<Key>(cfg.VoiceSelfMuteKey.Value, true, out var mk)) muteKey = mk;
-                if (kb[muteKey].wasPressedThisFrame) ToggleSelfMute();
-            }
-            bool held = !SelfMuted && kb != null && kb[GetPttKey()].isPressed;
-            if (!held && IsRecording && !SelfMuted) { /* 松开处理在下面同一分支 */ }
+            var cfg = InariOnlinePlugin.Cfg;
+            var keyboard = Keyboard.current;
+            if (keyboard != null && keyboard[GetKey(cfg.VoiceSelfMuteKey.Value, Key.M)].wasPressedThisFrame) ToggleSelfMute();
+            bool held = !SelfMuted && keyboard != null && keyboard[GetKey(cfg.VoicePushToTalkKey.Value, Key.V)].isPressed;
             if (held && !IsRecording)
             {
                 try
                 {
                     SteamUser.StartVoiceRecording();
                     IsRecording = true;
-                    _sentStart = false;
-                    Status = $"语音：按住 {cfg.VoicePushToTalkKey.Value} 说话中";
                 }
                 catch (Exception ex)
                 {
-                    _steamVoiceUnavailable = true;
-                    _nextRetryAt = Time.unscaledTime + 2f;
-                    Status = "语音不可用：" + ex.Message;
+                    CaptureFailed(ex);
+                    return;
                 }
             }
-            else if (!held && IsRecording)
-            {
-                try { SteamUser.StopVoiceRecording(); } catch (Exception) { }
-                IsRecording = false;
-                _ending = true;
-                Status = SelfMuted ? "语音：自己已静音（按静音键取消）" : "语音：安静";
-            }
+            else if (!held) StopRecording();
 
-            if (IsRecording || _ending)
-            {
-                DrainTailAndSend();
-            }
-            else if (Status == "语音未启用") Status = SelfMuted ? "语音：自己已静音（按静音键取消）" : "语音：安静";
-            else if (Status != "语音：安静" && !IsRecording) Status = SelfMuted ? "语音：自己已静音（按静音键取消）" : "语音：安静";
-
-            DecodeAndPlay(now, cfg.VoiceVolume.Value);
+            Status = IsRecording ? $"语音：按住 {cfg.VoicePushToTalkKey.Value} 说话中" :
+                SelfMuted ? "语音：自己已静音（按静音键取消）" : "语音：安静";
+            if (IsRecording || _tail != CaptureTail.None) ReadCapture();
         }
 
-        private static void DrainTailAndSend()
+        private static Key GetKey(string value, Key fallback) =>
+            Enum.TryParse<Key>(value, true, out var key) ? key : fallback;
+
+        private static void StopRecording()
         {
-            if (_steamVoiceUnavailable) { _ending = false; return; }
+            if (!IsRecording) return;
+            IsRecording = false;
+            _tail = CaptureTail.Send;
+            try { SteamUser.StopVoiceRecording(); }
+            catch (Exception ex)
+            {
+                _tail = CaptureTail.Discard;
+                CaptureFailed(ex);
+            }
+        }
+
+        private static void AbortCapture()
+        {
+            StopRecording();
+            if (_tail != CaptureTail.None) _tail = CaptureTail.Discard;
+            _sentStart = false;
+            _fragBuffer.Clear();
+        }
+
+        private static void ReadCapture()
+        {
+            if (Time.unscaledTime < _nextRetryAt) return;
             try
             {
-                bool gotAny = false;
-                for (int guard = 0; guard < 8; guard++)
+                var result = SteamUser.GetVoice(true, _captureBuf, (uint)_captureBuf.Length, out uint written);
+                if (result == EVoiceResult.k_EVoiceResultBufferTooSmall &&
+                    SteamUser.GetAvailableVoice(out uint needed) == EVoiceResult.k_EVoiceResultOK &&
+                    needed > _captureBuf.Length && needed <= 256 * 1024)
                 {
-                    var avail = SteamUser.GetAvailableVoice(out uint compressedBytes);
-                    if (avail == EVoiceResult.k_EVoiceResultOK && compressedBytes > 0)
-                    {
-                        var got = SteamUser.GetVoice(true, _captureBuf, (uint)_captureBuf.Length, out uint written);
-                        if (got == EVoiceResult.k_EVoiceResultOK && written > 0)
-                        {
-                            byte flags = 0;
-                            if (!_sentStart) { flags |= VoiceConstants.FlagStart; _sentStart = true; }
-                            SendCaptured(_captureBuf, (int)written, flags);
-                            gotAny = true;
-                            continue;
-                        }
-                    }
-                    if (avail == EVoiceResult.k_EVoiceResultNoData || avail == EVoiceResult.k_EVoiceResultNotInitialized)
-                    {
-                        if (_ending)
-                        {
-                            // 结束标记：空负载包（仅当本次说话发过包头或至少一轮轮询）
-                            var p = new VoicePacket { Kind = 0, Flags = VoiceConstants.FlagEnd, Sender = LocalSenderId, FrameId = _frameId++, Seq = _seq++, Payload = Array.Empty<byte>() };
-                            SendEncoded(p.Encode());
-                            _ending = false;
-                            _sentStart = false;
-                        }
-                        break;
-                    }
-                    if (avail == EVoiceResult.k_EVoiceResultNotRecording)
-                    {
-                        if (_ending)
-                        {
-                            var p = new VoicePacket { Kind = 0, Flags = VoiceConstants.FlagEnd, Sender = LocalSenderId, FrameId = _frameId++, Seq = _seq++, Payload = Array.Empty<byte>() };
-                            SendEncoded(p.Encode());
-                            _ending = false;
-                            _sentStart = false;
-                        }
-                        break;
-                    }
-                    break; // 其它错误：结束本轮，不发送结束包以免空转
+                    _captureBuf = new byte[needed];
+                    result = SteamUser.GetVoice(true, _captureBuf, (uint)_captureBuf.Length, out written);
                 }
-                if (!gotAny && _ending) { /* 下一帧继续；若持续无数据最多再等 20 帧由调用方处理 */ }
+                if (result == EVoiceResult.k_EVoiceResultOK)
+                {
+                    if (_tail != CaptureTail.Discard && written > 0 && SendCaptured((int)written, _sentStart ? (byte)0 : VoiceConstants.FlagStart))
+                        _sentStart = true;
+                }
+                else if (result == EVoiceResult.k_EVoiceResultNotRecording || result == EVoiceResult.k_EVoiceResultNotInitialized)
+                {
+                    if (_tail == CaptureTail.Send && _sentStart) SendCaptured(0, VoiceConstants.FlagEnd);
+                    _tail = CaptureTail.None;
+                    IsRecording = false;
+                    _sentStart = false;
+                }
+                else if (result != EVoiceResult.k_EVoiceResultNoData)
+                {
+                    throw new InvalidOperationException(result.ToString());
+                }
             }
             catch (Exception ex)
             {
-                _ending = false;
-                _steamVoiceUnavailable = true;
-                _nextRetryAt = Time.unscaledTime + 2f;
-                if (!_loggedUnavailable)
-                {
-                    _loggedUnavailable = true;
-                    InariOnlinePlugin.Log?.LogWarning("[Voice] Steam Voice 采集异常（可能没有麦克风或权限被拒）：" + ex.Message);
-                }
+                AbortCapture();
+                CaptureFailed(ex);
             }
         }
 
-        private static void SendCaptured(byte[] buf, int length, byte flags)
+        private static void CaptureFailed(Exception ex)
+        {
+            _nextRetryAt = Time.unscaledTime + 2f;
+            Status = "语音不可用：" + ex.Message;
+            if (_loggedUnavailable) return;
+            _loggedUnavailable = true;
+            InariOnlinePlugin.Log?.LogWarning("[Voice] Steam Voice 采集异常：" + ex.Message);
+        }
+
+        private static bool SendCaptured(int length, byte flags)
         {
             _fragBuffer.Clear();
-            if (!VoiceCodec.Fragment(buf, length, _frameId, _seq, flags, LocalSenderId, _fragBuffer)) return;
+            byte sender = LocalSenderId;
+            if (!VoiceCodec.Fragment(_captureBuf, length, _frameId, _seq, flags, sender, LocalStreamId, _fragBuffer)) return false;
             _frameId++;
             _seq++;
-            for (int i = 0; i < _fragBuffer.Count; i++) SendEncoded(_fragBuffer[i]);
-        }
-
-        private static void SendEncoded(byte[] encoded)
-        {
-            if (encoded == null || encoded.Length == 0) return;
-            try
+            foreach (var encoded in _fragBuffer)
             {
-                if (LocalSenderId == 0)
-                {
-                    HostBroadcastExcept?.Invoke(255, encoded, encoded.Length);
-                }
-                else
-                {
-                    ClientSendVoice?.Invoke(encoded, encoded.Length);
-                }
+                if (sender == 0) _hostBroadcastExcept?.Invoke(255, encoded, encoded.Length);
+                else _clientSend?.Invoke(encoded, encoded.Length);
                 PacketsSent++;
             }
-            catch (Exception) { }
+            _fragBuffer.Clear();
+            return true;
         }
-
-        // ------------------------------------------------------------------ 解码与播放
 
         private static uint OptimalRate()
         {
             if (_optimalRate != 0) return _optimalRate;
-            try
-            {
-                _optimalRate = SteamUser.GetVoiceOptimalSampleRate();
-            }
+            try { _optimalRate = SteamUser.GetVoiceOptimalSampleRate(); }
             catch (Exception) { }
             if (_optimalRate < 8000 || _optimalRate > 96000) _optimalRate = 48000;
             return _optimalRate;
         }
 
-        private static void DecodeAndPlay(long now, float volume)
+        private static float PlaybackGain(VoicePeer<VoicePlayback> peer)
         {
-            if (_receivers.Count == 0) return;
-            List<byte> deadSenders = null;
-            foreach (var kv in _receivers)
-            {
-                _frameBuffer.Clear();
-                kv.Value.Tick(now, _frameBuffer);
-                for (int i = 0; i < _frameBuffer.Count; i++)
-                {
-                    var frame = _frameBuffer[i];
-                    if (frame.Payload == null || frame.Payload.Length == 0) continue;
-                    var pref = GetPref(kv.Key);
-                    if (pref.Muted) continue;
-                    DecodeFrame(kv.Key, frame.Payload, volume * pref.Volume);
-                }
-            }
-            if (deadSenders != null) foreach (var pid in deadSenders) _receivers.Remove(pid);
-            // 音量实时生效（总音量 × 每玩家音量；静音玩家保持 0）
-            foreach (var kv in _playbacks)
-            {
-                if (kv.Value == null) continue;
-                var pref = GetPref(kv.Key);
-                kv.Value.SetGain(pref.Muted ? 0f : volume * pref.Volume);
-            }
+            var pref = GetPref(peer.PreferenceKey ?? OnlineRuntime.ResolveVoiceSenderKey(peer.Info.PlayerId), peer);
+            return pref.Muted ? 0f : InariOnlinePlugin.Cfg.VoiceVolume.Value * pref.Volume;
         }
 
-        private static void DecodeFrame(byte sender, byte[] compressed, float volume)
+        private static void PlayFrame(VoicePeer<VoicePlayback> peer, byte[] compressed)
         {
             try
             {
+                float gain = PlaybackGain(peer);
+                if (gain <= 0f) return;
                 uint rate = OptimalRate();
-                var res = SteamUser.DecompressVoice(compressed, (uint)compressed.Length, _pcmBuf, (uint)_pcmBuf.Length, out uint written, rate);
-                if (res != EVoiceResult.k_EVoiceResultOK || written == 0)
+                var result = SteamUser.DecompressVoice(compressed, (uint)compressed.Length, _pcmBuf, (uint)_pcmBuf.Length, out uint written, rate);
+                if (result != EVoiceResult.k_EVoiceResultOK || written == 0)
                 {
-                    if (res != EVoiceResult.k_EVoiceResultNoData)
+                    if (result != EVoiceResult.k_EVoiceResultNoData)
                     {
                         DecodeErrors++;
                         if (_decodeErrorLogs++ < 3)
-                            InariOnlinePlugin.Log?.LogWarning($"[Voice] DecompressVoice 失败：res={res} in={compressed.Length}B outBuf={_pcmBuf.Length}B rate={rate} written={written}");
+                            InariOnlinePlugin.Log?.LogWarning($"[Voice] DecompressVoice 失败：res={result} in={compressed.Length}B rate={rate} written={written}");
                     }
                     return;
                 }
                 FramesDecoded++;
                 PcmBytesDecoded += written;
+                if (peer.Playback == null) peer.Playback = VoicePlayback.Create(peer.Info.PlayerId, (int)rate, gain);
+                peer.Playback.EnqueuePcm16(_pcmBuf, (int)written);
                 if (!_loggedFirstDecode)
                 {
                     _loggedFirstDecode = true;
-                    InariOnlinePlugin.Log?.LogInfo($"[Voice] 首帧解码成功：sender=P{sender} in={compressed.Length}B pcm={written}B rate={rate} 播放器数={_playbacks.Count}");
+                    InariOnlinePlugin.Log?.LogInfo($"[Voice] 首帧解码成功：sender=P{peer.Info.PlayerId} in={compressed.Length}B pcm={written}B rate={rate}");
                 }
-                var pb = GetPlayback(sender, (int)rate, volume);
-                if (pb != null) pb.EnqueuePcm16(_pcmBuf, (int)written);
             }
             catch (Exception ex)
             {
                 DecodeErrors++;
-                MaybeLog("[Voice] 解码语音失败：" + ex.Message);
+                MaybeLog("[Voice] 解码或播放语音失败：" + ex.Message);
             }
         }
 
-        private static VoicePlayback GetPlayback(byte sender, int rate, float volume)
-        {
-            if (_playbacks.TryGetValue(sender, out var pb) && pb != null) return pb;
-            try
-            {
-                pb = VoicePlayback.Create(sender, rate, volume);
-                _playbacks[sender] = pb;
-                return pb;
-            }
-            catch (Exception ex)
-            {
-                MaybeLog("[Voice] 创建播放器异常：" + ex.Message);
-                return null;
-            }
-        }
-
-        private static void MaybeLog(string msg)
+        private static void MaybeLog(string message)
         {
             if (Time.unscaledTime - _lastLogAt < 2f) return;
             _lastLogAt = Time.unscaledTime;
-            InariOnlinePlugin.Log?.LogWarning(msg);
+            InariOnlinePlugin.Log?.LogWarning(message);
         }
     }
 }
