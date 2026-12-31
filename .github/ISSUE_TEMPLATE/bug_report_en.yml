@@ -1,0 +1,334 @@
+name: Bug Report (English)
+description: Report crashes, multiplayer issues, synchronization errors, or UI problems in the INARI Online mod
+title: "[Bug] "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue with INARI Online. This project is an unofficial community co-op multiplayer mod for INARI: The Seven Daughters.
+
+        Before submitting, please read docs/USAGE.md and the README, and search existing Issues to make sure the problem has not already been reported. Redact SteamIDs, Steam nicknames, join codes, room passwords, IP addresses, and local paths before attaching logs, screenshots, or recordings. Also remove any other information in the logs that could identify a person or machine.
+
+        Please provide information from both the host and guest whenever possible. The version, protocol, Pump, game build, and fingerprint at the top of the F9 diagnostics panel are important for locating multiplayer compatibility issues.
+
+  - type: markdown
+    attributes:
+      value: |
+        ## Environment information
+
+  - type: textarea
+    id: mod_protocol_pump
+    attributes:
+      label: Mod version, protocol version, and Pump version
+      description: Copy the complete information from the top of the F9 diagnostics panel. If the host and guest differ, label each source separately.
+      placeholder: |
+        Host: mod version / protocol version / Pump version
+        Guest: mod version / protocol version / Pump version
+        (Enter exactly what is shown at the top of each F9 diagnostics panel)
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: game_build_fingerprint
+    attributes:
+      label: Game build and fingerprint
+      description: Copy the game build, fingerprint, and version gate result shown by F9, and state whether this is a supported Playtest build.
+      placeholder: |
+        Build: (as shown at the top of F9)
+        Fingerprint: (as shown at the top of F9)
+        Version gate: (supported Playtest build / unsupported / unknown)
+      render: text
+    validations:
+      required: true
+
+  - type: input
+    id: device_system
+    attributes:
+      label: Device and operating system
+      description: Enter the device type, Windows version, system architecture, and any necessary hardware information.
+      placeholder: "Example: Desktop PC, Windows 11 24H2 x64, Xbox controller connected wirelessly"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: network_role
+    attributes:
+      label: Multiplayer role
+      description: Select your role when the problem occurred. Select the appropriate option if it reproduces in single-player.
+      options:
+        - Host
+        - Guest
+        - Both host and guest
+        - Did not enter multiplayer, reproduced only in single-player
+        - Unknown
+    validations:
+      required: true
+
+  - type: input
+    id: room_info
+    attributes:
+      label: Player count and room mode
+      description: Enter the current player count, maximum player count, and public/private/password mode. Enter “Not applicable” when there is no room.
+      placeholder: "Example: 3/4 players, private room, password enabled"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: controller_type
+    attributes:
+      label: Controller and input device
+      description: State whether you use a controller and identify a PS or Xbox device when applicable. Steam Input status is specified separately below.
+      options:
+        - No controller, keyboard and mouse
+        - Xbox controller
+        - PlayStation controller (PS4/PS5)
+        - Other controller or generic XInput controller
+        - Keyboard and controller mixed
+        - Unknown
+    validations:
+      required: true
+
+  - type: dropdown
+    id: interface_language
+    attributes:
+      label: Interface language
+      description: Select the interface language in F8 settings, or enter the language actually used.
+      options:
+        - Automatic
+        - Simplified Chinese
+        - 日本語
+        - 한국어
+        - English
+        - Other or unknown
+    validations:
+      required: true
+
+  - type: dropdown
+    id: steam_input
+    attributes:
+      label: Steam Input status
+      description: State whether Steam Input is enabled and whether Steam recognizes or maps the controller.
+      options:
+        - Steam Input not used
+        - Steam Input enabled
+        - Steam Input status unknown
+        - Not applicable
+    validations:
+      required: true
+
+  - type: dropdown
+    id: steam_relay
+    attributes:
+      label: Steam direct connection and SDR relay
+      description: Use F9 or the logs to confirm whether the connection uses Steam Datagram Relay (SDR). State explicitly when you cannot determine this.
+      options:
+        - Direct Steam connection
+        - Steam Datagram Relay (SDR) relay in use
+        - Direct connection/relay selected automatically, actual path unknown
+        - Not applicable
+    validations:
+      required: true
+
+  - type: textarea
+    id: other_mods
+    attributes:
+      label: Other Mods
+      description: List other Mods, plugins, and versions loaded at the same time. Enter “None” when there are no other Mods.
+      placeholder: |
+        None
+        Or: Mod name version; Mod name version
+    validations:
+      required: true
+
+  - type: textarea
+    id: config_settings
+    attributes:
+      label: Mod configuration and multiplayer rules
+      description: Enter values related to the problem from F8 settings or the configuration file. At minimum, cover death mode, story sync with the host, everyone-shared storyline, multiplayer balance, catch-up/forced teleport, and voice chat toggles.
+      placeholder: |
+        Death mode:
+        Story sync with host:
+        Everyone-shared storyline:
+        Multiplayer balance:
+        Catch-up teleport:
+        Forced teleport:
+        Voice chat:
+      render: text
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ## Problem and reproduction
+
+  - type: dropdown
+    id: problem_category
+    attributes:
+      label: Problem category
+      options:
+        - Crash
+        - Multiplayer lobby and joining
+        - Host migration and kick approval
+        - Story synchronization and everyone-shared storyline
+        - Save data and temporary saves
+        - Catch-up teleport and regrouping
+        - Combat and enemy synchronization
+        - Kunai/Shuriken and effects
+        - Voice chat
+        - Interface and IME
+        - Controller
+        - Internationalization and fonts
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction_steps
+    attributes:
+      label: Reproduction steps
+      description: Number the steps in reproducible order, including actions from game launch until the problem appears, player actions, and network state.
+      placeholder: |
+        1. The host and guest launch the game with the same build.
+        2. The host creates …
+        3. The guest joins and …
+        4. The problem appears after …
+    validations:
+      required: true
+
+  - type: dropdown
+    id: frequency
+    attributes:
+      label: Frequency
+      options:
+        - Always
+        - Often
+        - Sometimes
+        - Only once
+        - Only with a specific player or room
+        - Unknown
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_result
+    attributes:
+      label: Expected result
+      description: State what should happen according to the current documentation or existing rules.
+      placeholder: "Example: After host migration completes, the guest remains in the room and can continue selecting a save."
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual_result
+    attributes:
+      label: Actual result
+      description: Describe what actually happened, including symptoms, UI messages, character states, data changes, and whether a restart was required.
+      placeholder: "Example: The guest is returned to the title screen. F8 still shows the old room in the list, but joining again fails."
+    validations:
+      required: true
+
+  - type: textarea
+    id: occurrence_time_scene
+    attributes:
+      label: Time and scene/level name
+      description: Enter the date and approximate time, game round or progress, and specific scene/level name. Include the time zone when crossing time zones.
+      placeholder: |
+        Time: 2027-01-01 20:30 (UTC+8)
+        Round/progress: Round 2, before the BOSS
+        Scene/level: Scene name
+    validations:
+      required: true
+
+  - type: dropdown
+    id: single_player_reproduction
+    attributes:
+      label: Does it reproduce in single-player
+      description: Test using the same game build and a similar flow. Select Not tested when you cannot test it.
+      options:
+        - Yes, it also reproduces in single-player
+        - No, it reproduces only in multiplayer
+        - Not tested
+        - Not applicable
+    validations:
+      required: true
+
+  - type: dropdown
+    id: player_scope
+    attributes:
+      label: Scope of impact
+      description: State whether the problem is visible only to you, to some players, or to all players.
+      options:
+        - Only me
+        - Some players
+        - All players
+        - Host only
+        - Guest only
+        - Unknown or not tested
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: trigger_phase
+    attributes:
+      label: Trigger phase
+      description: Select all that apply. Check the phase during which the problem occurred, and add details in additional information when needed.
+      options:
+        - label: Cinematics or everyone-shared storyline playback
+        - label: Loading, entering, or changing scenes
+        - label: Pausing or opening the F8/F9 panel
+        - label: Round transition, respawn, or save switch
+        - label: Chat, message board, or text input (including IME)
+        - label: Other phase or unknown
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Key excerpts from BepInEx/LogOutput.log
+      description: Key log excerpts are required. Prefer logs from both host and guest, and label each section “Host” or “Guest”. Redact SteamIDs, nicknames, join codes, passwords, IPs, and local paths before submitting.
+      placeholder: |
+        [Host]
+        [Lobby] …
+        [Tunnel] …
+
+        [Guest]
+        [Lobby] …
+        [Session] …
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: media
+    attributes:
+      label: Screenshots or recording
+      description: Drag in screenshot or recording files, or enter attachment links and timestamps. Confirm that the attachments have been redacted.
+      placeholder: Describe the attachment contents, reproduction timestamp, or why no attachment can be provided.
+
+  - type: textarea
+    id: additional_workaround
+    attributes:
+      label: Additional information and temporary workaround
+      description: Add related save or temporary-save details, other clues, attempted fixes, and any workable temporary workaround.
+      placeholder: "Example: Disabling the everyone-shared storyline prevents the issue for now, but it still reproduces after creating a new room."
+
+  - type: markdown
+    attributes:
+      value: |
+        ## Submission checklist
+
+  - type: checkboxes
+    id: submission_check
+    attributes:
+      label: Please confirm
+      description: Confirm that all of the following are complete before submitting.
+      options:
+        - label: I searched existing Issues and confirmed there is no obvious duplicate bug report.
+          required: true
+        - label: I read docs/USAGE.md and the README, and reproduced or investigated the issue according to the documentation.
+          required: true
+        - label: I redacted the logs, screenshots, and recordings. I did not submit SteamIDs, nicknames, join codes, passwords, IPs, or local paths.
+          required: true

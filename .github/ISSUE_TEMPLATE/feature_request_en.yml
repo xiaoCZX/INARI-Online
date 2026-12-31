@@ -1,0 +1,190 @@
+name: Feature Request (English)
+description: Suggest improvements to INARI Online’s multiplayer, gameplay flow, input, or stability experience
+title: "[Feature] "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for suggesting a feature. INARI Online is an unofficial community co-op multiplayer mod for INARI: The Seven Daughters, with no affiliation with the game’s developer, publisher, or Steam.
+
+        Before submitting, please search existing feature requests and confirm that the current functionality cannot be achieved through F8 settings, the configuration file, or existing multiplayer rules. Use docs/USAGE.md and the README when describing the request. Development and testing currently focus on supported Playtest builds launched through Steam on Windows x64. Use the mod version, protocol, and Pump version shown at the top of the F9 diagnostics panel. New features may require both the host and guest to update, and real-game testing may be necessary to confirm the experience.
+
+  - type: dropdown
+    id: feature_theme
+    attributes:
+      label: Feature theme
+      options:
+        - Multiplayer and lobby
+        - Host migration and room management
+        - Story and gameplay flow
+        - Save data and safety
+        - Death, revival, and catch-up
+        - Combat and enemy synchronization
+        - Kunai/Shuriken and effects
+        - Voice chat
+        - Interface, IME, and controller
+        - Internationalization and fonts
+        - Performance and stability
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem_use_case
+    attributes:
+      label: Problem and use case
+      description: Required. Describe the current limitation, who encounters it, and in which multiplayer or single-player flow this feature is needed.
+      placeholder: |
+        Current problem:
+        Use case:
+        Affected players or rooms:
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_solution
+    attributes:
+      label: Desired solution and interaction
+      description: Required. Describe the desired behavior, button/prompt/configuration location, default values, and key interaction flow.
+      placeholder: |
+        After entering …, players can …
+        The host sees …, and the guest sees …
+        When this feature is disabled, it should …
+    validations:
+      required: true
+
+  - type: textarea
+    id: current_alternative
+    attributes:
+      label: Current alternative or workaround
+      description: If there are manual steps, configuration changes, reopening the room, or another workaround, describe the exact process and its limitations. Enter “None” when there is no alternative.
+      placeholder: "Example: The host must currently leave and reopen the room, so the current round progress cannot be kept."
+
+  - type: textarea
+    id: references_sketch
+    attributes:
+      label: Reference examples or sketches
+      description: You can describe reference behavior from another game, tool, or mod, or paste a flowchart, UI sketch, screenshot, or recording link.
+      placeholder: Describe the reference, link, sketch, and the parts you want to keep or adjust.
+
+  - type: textarea
+    id: impact_priority_balance
+    attributes:
+      label: Scope, priority, and rules/balance impact
+      description: State the number of affected players and flows, desired priority, and whether this changes death, story, combat, resource, or multiplayer balance rules. List any acceptable limitations.
+      placeholder: |
+        Scope:
+        Priority: High / Medium / Low
+        Impact on existing rules or balance:
+        Acceptable limitations:
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ## Compatibility and multiplayer impact
+
+  - type: dropdown
+    id: protocol_impact
+    attributes:
+      label: Would this change the protocol
+      description: Choose according to the expected feature behavior. Select Unknown when you cannot determine this, and explain in the compatibility notes.
+      options:
+        - Expected to require a protocol change
+        - Expected not to change the protocol
+        - Unknown
+    validations:
+      required: true
+
+  - type: dropdown
+    id: player_count_scope
+    attributes:
+      label: Supported player count
+      description: State the multiplayer player-count range you want to support.
+      options:
+        - All 2–4-player sessions
+        - 2 players only
+        - 3 players only
+        - 4 players only
+        - Both single-player and 2–4-player sessions
+        - Unknown
+    validations:
+      required: true
+
+  - type: dropdown
+    id: single_player_impact
+    attributes:
+      label: Impact on single-player
+      description: State whether the feature needs to change single-player behavior or single-player configuration.
+      options:
+        - Does not affect single-player
+        - Should also apply to single-player
+        - Would change single-player behavior, but that is acceptable
+        - Unknown
+    validations:
+      required: true
+
+  - type: dropdown
+    id: update_requirement
+    attributes:
+      label: Host and guest update requirement
+      description: State whether the feature is expected to require both sides to update the mod at the same time.
+      options:
+        - Host and guest both need to update
+        - Host only needs to update
+        - Guest only needs to update
+        - Prefer no synchronized update requirement for both sides
+        - Unknown
+    validations:
+      required: true
+
+  - type: textarea
+    id: compatibility_notes
+    attributes:
+      label: Compatibility and multiplayer notes
+      description: Add the expected impact on old saves, temporary saves, host migration, reconnecting after disconnects, Steam direct connections/SDR relays, voice chat, or other player states.
+      placeholder: Describe compatibility behavior to preserve, migration strategy, or possible limitations.
+
+  - type: dropdown
+    id: implementation_help
+    attributes:
+      label: Willing to help implement or test
+      description: Select the types of help you can provide.
+      options:
+        - Willing to help implement
+        - Willing to help test
+        - Willing to help with both
+        - Not available to help right now
+        - Unknown
+    validations:
+      required: true
+
+  - type: dropdown
+    id: evidence_offer
+    attributes:
+      label: Willing to provide screenshots, recordings, or log samples
+      description: Redact log samples first. If you choose a willingness option, maintainers will reply with the required format when needed.
+      options:
+        - Willing to provide screenshots, recordings, and redacted log samples
+        - Willing to provide screenshots or recordings
+        - Willing to provide redacted log samples
+        - Unable to provide them right now
+        - Unknown
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: submission_check
+    attributes:
+      label: Submission checklist
+      description: Confirm that all of the following are complete before submitting.
+      options:
+        - label: I searched similar feature requests and confirmed there is no obvious duplicate proposal.
+          required: true
+        - label: I checked docs/USAGE.md and the README and confirmed this cannot be solved directly with existing settings.
+          required: true
+        - label: I understand this is an unofficial community mod, and adoption depends on development, protocol compatibility, and testing resources.
+          required: true
