@@ -202,7 +202,11 @@ namespace InariOnline.Core.Protocol
         public long DroppedRate { get; private set; }
         public long DroppedInvalid { get; private set; }
 
-        public void Reset() { _buckets.Clear(); }
+        public void Reset()
+        {
+            _buckets.Clear();
+            Forwarded = DroppedRate = DroppedInvalid = 0;
+        }
         public void RemovePeer(byte peerId) => _buckets.Remove(peerId);
 
         public bool RouteFromGuest(byte peerId, uint streamId, byte[] data, int offset, int length, long nowMs, out byte[] rewritten)

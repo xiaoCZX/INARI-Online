@@ -744,3 +744,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/run-test-game.ps1
 - **共同剧情（`493ef9d`）**　双端显示触发进度与倒计时。待实机复验接近 15 秒时全员触发、无人补齐时放行已有本地触发、多段剧情和退档清理。追赶换边、跨场景落地、旧协议拒绝和文本输入劫持一并纳入复验。[8.44 双端待测项](06-待测试清单.md#844-追赶与全员共同剧情-hud协议-v26--pump-v3)
 - **自动化验证**　使用主仓库游戏和 BepInEx 引用运行 Release 测试，**429 通过 / 0 失败 / 0 跳过**，包含 `CatchUpHudTests` 和 `CutsceneHudTests`。追赶新增 1 个 HUD 键，共同剧情新增 6 个，四份词表各 532 键通过 `python tests/check_language_tables.py --expected-count 532` 校验。
 - **审核存档**　2026-12-31 的两份报告沿用各自的审计基线。[大厅与语音](audits/2026-12-31-untested-audit-lobby-voice.md) · [玩法与界面](audits/2026-12-31-untested-audit-gameplay-ui.md)
+
+## 3.65 大厅、房主移交和语音审核修复（协议 v26 / Pump v3）
+
+- 会话阶段发布到 Steam 大厅。加载、BOSS 战和过场期间关入口，安全态或回大厅后重开；元数据漂移与入口写失败每秒修复。已按旧会话准入且仍在 Steam 大厅的客人沿用同进程断线重连。
+- 移交等待有截止时间。Steam 将所有权归还时原房主恢复当前阶段，恢复失败时提示离房。新房主为旧成员退出留出 5 s 宽限。改密后客人在原大厅重新认证，待审批成员向新房主发起申请。
+- 客人 Pump 对 SNS、Hello 和 LNL/会话准入分别采用 12 s、5 s、12 s 的期限。`RejoinToken` 继续保留供协议兼容，重启进程后走普通加入。
+- 语音首包、首解码、播放器和监听器日志可用于 T-91。持续 5 s 无采集数据时显示暂不可用。输出配置变化后重建 PCM 缓冲和剪辑，回合结束清零诊断计数，静音立即清除本机发言提示。
+- Steam 所有权传播和音频设备切换的实机步骤见 [LobbyVoiceAudit.manual.md](../tests/InariOnline.Tests/LobbyVoiceAudit.manual.md)。
