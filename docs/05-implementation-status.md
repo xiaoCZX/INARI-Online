@@ -731,3 +731,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/run-test-game.ps1
 - Tunnel 逐包日志降为 Debug，关键事件保留 Info；修复 `TriggerWeakPointExplosion` Finalizer，避免退出或重载时产生 HarmonyX `__runOriginal` 错误。
 - 协议统一为 v25，Pump 保持 v3。Release 测试 **409 通过 / 0 失败**。
 - 待 Unity 实机验证：中文输入法组合与上屏、苦无钉附跟随、远端箭头隐藏，以及联机日志不再逐包刷屏。手工步骤见 [ShurikenStuck.manual.md](../tests/InariOnline.Tests/ShurikenStuck.manual.md)。
+
+## 3.63 全员共同剧情等待 HUD 与跨端进度（协议 v26 / Pump v3）
+
+- `CutsceneSync (0x66)` 扩展 Waiting、Ready、TriggerTimedOut 状态，沿用可靠有序 Control 通道携带 `TriggeredCount`、`ExpectedCount` 和 `RemainingMs`。协议统一升级为 v26，Pump 仍为 v3。
+- 房主和客人使用 Core 的无语言 HUD 状态模型显示最早截止的门控。客人在本地触发前也能看到队友等待提示，本地倒计时会用房主状态和 RTT 校准。规则关闭、切场景、回合结束、离场和重连清除状态，超时释放会实际放行 Timeline。
+- 四语词表新增共同剧情等待、准备播放和超时提示。新增 `CutsceneHud.manual.md`，覆盖房主/客人先触发、双方触发、15 秒超时、离场清理和四语字号验收。
+- Core HUD/Barrier/消息回合测试与现有测试合计 **413 通过 / 0 失败**。Mod Release 构建成功。

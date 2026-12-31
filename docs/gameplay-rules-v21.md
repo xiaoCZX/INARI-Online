@@ -1,12 +1,12 @@
-# 剧情、死亡与检查点（v21 引入，适用 v24）
+# 剧情、死亡与检查点（v21 引入，适用 v26）
 
-房主和客人需使用协议 v24 / Pump v3。`GameBuildCatalog.ProtocolVersion` 同时驱动游戏会话握手、大厅版本门禁与 `PluginInfo.ProtocolVersion`。语音包使用版本 2。
+房主和客人需使用协议 v26 / Pump v3。`GameBuildCatalog.ProtocolVersion` 同时驱动游戏会话握手、大厅版本门禁与 `PluginInfo.ProtocolVersion`。语音包使用版本 2。
 
 ## 消息与状态
 
 - `StartSession` 提供房主分配的 `RoundId`、`CombatRound` 和 `CombatConnection`，迟到加入使用正在进行的回合号及本连接代次。剧情、在场、死亡、检查点及追赶控制消息携带规则回合号。客人姿态同时携带规则回合号及战斗字段，供检查点、落地和战斗校验使用。
 - `PlayerPresence` 的 `InSave` 表示实际参与本轮，切场景和暂停期间保留。`InGame` 控制代理显示和战斗参与。在场客人以可靠有序的 `DeathState (0x7B)` 上报死亡动画和原版死亡回调就绪状态。模式 1 全灭使用 `TeamRespawn (0x76)` 的回合、全灭代次和接收者死亡编号。客人进入等待后消费匹配通知。
-- 每段共同剧情以场景和 Timeline ID 或层级路径标识。`CutsceneTrigger (0x6A)` 可上报触发或确认播放。房主收到原生 Timeline 开始事件后发送 `CutsceneSync (0x66)` 的播放指令。`SyncId` 匹配播放确认与重试。等待触发约 15 秒，远端播放指令最多重试 20 秒。超时或关闭规则时放行本地触发。
+- 每段共同剧情以场景和 Timeline ID 或层级路径标识。`CutsceneTrigger (0x6A)` 可上报触发或确认播放。房主通过可靠有序的 `CutsceneSync (0x66)` 发送等待进度、准备播放、播放、放行和触发超时状态。`SyncId` 匹配播放确认与重试。等待触发约 15 秒，远端播放指令最多重试 20 秒。房主与客人 HUD 显示已触发人数和本地校准倒计时，不显示剧情 key。超时、切场景或关闭规则时放行本地触发。
 - 客人上报 `RespawnPointActivated (0x6E)` 时带存档点标识与姿态序号，序号 `Index` 填 0。房主核对参与状态、当前场景、近期附近姿态和原生存档点。全局标识采用场景名和百分之一单位精度的原生出生坐标。房主按首次验证的顺序分配序号，重复到访沿用原序号，接收方仅接受递增且未确认过的检查点通知。
 - 主动与强制追赶共用房主检查点目标。`CatchUpTeleport (0x71)` 携带预留 ID。客人发回 `CatchUpArrival (0x7A)` 和落地姿态序号，房主依据附近姿态确认提交。主动追赶在提交时扣额度，强制追赶免额度。传送失败、回退或超时释放预留。
 

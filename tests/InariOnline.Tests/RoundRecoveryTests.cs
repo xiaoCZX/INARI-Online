@@ -160,7 +160,7 @@ namespace InariOnline.Tests
                 (PacketChannel.Control, new StartSessionMsg { RoundId = oldRound, CombatRound = oldRound, CombatConnection = 1 }.Encode()),
                 (PacketChannel.Control, new ReturnToLobbyMsg { RoundId = oldRound }.Encode()),
                 (PacketChannel.Control, new RulesUpdateMsg { RoundId = oldRound, Rules = new SessionRules { CatchUpEnabled = false } }.Encode()),
-                (PacketChannel.Control, new CutsceneSyncMsg { RoundId = oldRound, Key = "intro", SyncId = 1 }.Encode()),
+                (PacketChannel.Control, new CutsceneSyncMsg { RoundId = oldRound, Key = "Scene_A|id:intro", SyncId = 1 }.Encode()),
                 (PacketChannel.Control, new CatchUpTeleportMsg { RoundId = oldRound, ReservationId = 1, SceneName = Scene }.Encode()),
                 (PacketChannel.Control, new StorySyncMsg { RoundId = oldRound, Scene = Scene }.Encode()),
                 (PacketChannel.Snapshots, new Snapshot { RoundId = oldRound, Seq = 800 }.Encode()),

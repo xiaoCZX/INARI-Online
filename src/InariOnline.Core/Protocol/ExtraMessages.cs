@@ -457,24 +457,48 @@ namespace InariOnline.Core.Protocol
     public sealed class CutsceneSyncMsg
     {
         public const byte Play = 0;
+        public const byte Waiting = 1;
+        public const byte Ready = 2;
         public const byte Release = 3;
+        public const byte TriggerTimedOut = 4;
         public const int MaxKeyBytes = 256;
         public byte Action;
         public uint RoundId;
         public uint SyncId;
         public string Key = string.Empty;
+        public byte TriggeredCount;
+        public byte ExpectedCount;
+        public ushort RemainingMs;
+
+        private bool HasProgress => Action == Waiting || Action == Ready;
+
+        private bool IsValid() => SyncId != 0 && Action <= TriggerTimedOut &&
+            ProtocolValidation.IsCutsceneKey(Key) && (!HasProgress ||
+                (TriggeredCount > 0 && TriggeredCount <= ExpectedCount && ExpectedCount <= ProtocolConstants.MaxPlayers &&
+                (Action != Ready || TriggeredCount == ExpectedCount) && RemainingMs > 0 &&
+                RemainingMs <= 1000 * (Action == Waiting ? CutscenePlaybackQueue<object>.TriggerTimeout : CutscenePlaybackQueue<object>.PlaybackTimeout)));
+
         public byte[] Encode()
         {
+            if (!IsValid()) throw new ArgumentException("invalid cutscene sync");
             var w = new PacketWriter(64);
             w.WriteByte((byte)MsgId.CutsceneSync); w.WriteByte(Action); w.WriteUInt(RoundId); w.WriteUInt(SyncId); w.WriteString(Key, MaxKeyBytes);
+            if (HasProgress)
+            {
+                w.WriteByte(TriggeredCount); w.WriteByte(ExpectedCount); w.WriteUShort(RemainingMs);
+            }
             return w.ToArray();
         }
         public static bool TryDecode(PacketReader r, out CutsceneSyncMsg msg)
         {
             msg = null;
-            if (!r.TryReadByte(out var act) || (act != Play && act != Release) || !r.TryReadUInt(out var round) || !r.TryReadUInt(out var sync) || sync == 0 ||
-                !r.TryReadString(MaxKeyBytes, out var key) || string.IsNullOrWhiteSpace(key) || !r.IsAtEnd) return false;
-            msg = new CutsceneSyncMsg { Action = act, RoundId = round, SyncId = sync, Key = key };
+            if (!r.TryReadByte(out var action) || !r.TryReadUInt(out var round) || !r.TryReadUInt(out var sync) ||
+                !r.TryReadString(MaxKeyBytes, out var key)) return false;
+            var candidate = new CutsceneSyncMsg { Action = action, RoundId = round, SyncId = sync, Key = key };
+            if (candidate.HasProgress && (!r.TryReadByte(out candidate.TriggeredCount) ||
+                !r.TryReadByte(out candidate.ExpectedCount) || !r.TryReadUShort(out candidate.RemainingMs))) return false;
+            if (!r.IsAtEnd || !candidate.IsValid()) return false;
+            msg = candidate;
             return true;
         }
     }
@@ -677,6 +701,8 @@ namespace InariOnline.Core.Protocol
         public string Key = string.Empty;
         public byte[] Encode()
         {
+            if (RoundId == 0 || (PlaybackConfirmed != (SyncId != 0)) || !ProtocolValidation.IsCutsceneKey(Key))
+                throw new ArgumentException("invalid cutscene trigger");
             var w = new PacketWriter(80);
             w.WriteByte((byte)MsgId.CutsceneTrigger); w.WriteUInt(RoundId); w.WriteUInt(SyncId); w.WriteBool(PlaybackConfirmed);
             w.WriteString(Key, CutsceneSyncMsg.MaxKeyBytes);
@@ -685,8 +711,8 @@ namespace InariOnline.Core.Protocol
         public static bool TryDecode(PacketReader r, out CutsceneTriggerMsg msg)
         {
             msg = null;
-            if (!r.TryReadUInt(out var round) || !r.TryReadUInt(out var sync) || !r.TryReadBool(out var confirmed) || confirmed != (sync != 0) ||
-                !r.TryReadString(CutsceneSyncMsg.MaxKeyBytes, out var key) || string.IsNullOrWhiteSpace(key) || !r.IsAtEnd) return false;
+            if (!r.TryReadUInt(out var round) || round == 0 || !r.TryReadUInt(out var sync) || !r.TryReadBool(out var confirmed) || confirmed != (sync != 0) ||
+                !r.TryReadString(CutsceneSyncMsg.MaxKeyBytes, out var key) || !ProtocolValidation.IsCutsceneKey(key) || !r.IsAtEnd) return false;
             msg = new CutsceneTriggerMsg { RoundId = round, SyncId = sync, PlaybackConfirmed = confirmed, Key = key };
             return true;
         }

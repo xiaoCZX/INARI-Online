@@ -144,7 +144,7 @@ namespace InariOnline.Tests
             var released = new List<object>();
             Assert.True(queue.Hold("scene|intro", trigger, 0f));
             if (authorized) queue.Authorize("scene|intro", 14f);
-            queue.Tick(enabled ? 15f : 1f, enabled, _ => false, (_, _, _) => false, (_, target) => released.Add(target));
+            queue.Tick(enabled ? (authorized ? 34f : 15f) : 1f, enabled, _ => false, (_, _, _) => false, (_, target) => released.Add(target));
             Assert.Same(trigger, Assert.Single(released));
             Assert.Equal(0, queue.Count);
         }
@@ -311,7 +311,11 @@ namespace InariOnline.Tests
                 guest.Session.SendControl(new PlayerPresenceMsg { RoundId = round, InSave = true, InGame = false }.Encode());
                 guest.Session.SendAvatarState(new AvatarStateMsg { RoundId = round, SceneHash = 1, Seq = 20 }.Encode());
                 h.Host.SendControl(1, new TeamRespawnMsg { RoundId = round, Generation = 1, DeathId = 17 }.Encode());
-                h.Host.SendControl(1, new CutsceneSyncMsg { RoundId = round, SyncId = 12, Key = "A|id:intro" }.Encode());
+                h.Host.SendControl(1, new CutsceneSyncMsg
+                {
+                    RoundId = round, SyncId = 12, Action = CutsceneSyncMsg.Waiting,
+                    TriggeredCount = 1, ExpectedCount = 2, RemainingMs = 15000, Key = "A|id:intro"
+                }.Encode());
                 h.Network.DeliverAll();
             }
             Assert.True(h.Host.SuspendSessionToLobby("next"));
@@ -335,6 +339,9 @@ namespace InariOnline.Tests
             var cutscene = Assert.Single(cutscenes);
             Assert.Equal(nextRound, cutscene.RoundId);
             Assert.Equal(12u, cutscene.SyncId);
+            Assert.Equal((byte)CutsceneSyncMsg.Waiting, cutscene.Action);
+            Assert.Equal((byte)1, cutscene.TriggeredCount);
+            Assert.Equal((byte)2, cutscene.ExpectedCount);
             Assert.True(Assert.Single(presence));
             Assert.False(Assert.Single(avatarPresence));
             Assert.Equal(nextRound, Assert.Single(avatars).RoundId);

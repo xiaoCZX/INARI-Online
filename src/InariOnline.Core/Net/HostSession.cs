@@ -396,6 +396,7 @@ namespace InariOnline.Core.Net
                     else InvalidPackets++;
                     break;
                 case MsgId.SystemChat:
+                case MsgId.CutsceneSync:
                     InvalidPackets++;
                     break;
                 case MsgId.CutsceneTrigger:

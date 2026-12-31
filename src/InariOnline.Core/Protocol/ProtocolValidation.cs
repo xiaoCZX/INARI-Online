@@ -14,6 +14,21 @@ namespace InariOnline.Core.Protocol
 
         public static bool IsPlayerId(byte id) => id < ProtocolConstants.MaxPlayers;
 
+        public static bool IsCutsceneKey(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return false;
+            int separator = key.IndexOf('|');
+            if (separator <= 0) return false;
+            foreach (char c in key)
+                if (char.IsControl(c)) return false;
+            return (key.Length > separator + 4 && string.CompareOrdinal(key, separator, "|id:", 0, 4) == 0) ||
+                   (key.Length > separator + 6 && string.CompareOrdinal(key, separator, "|path:", 0, 6) == 0);
+        }
+
+        public static bool IsCutsceneInScene(string key, string scene) =>
+            !string.IsNullOrEmpty(scene) && key != null && key.Length > scene.Length && key[scene.Length] == '|' &&
+            key.StartsWith(scene, StringComparison.Ordinal);
+
         public static bool IsJoinRejectReason(byte reason) =>
             reason >= (byte)JoinRejectReason.VersionMismatch && reason <= (byte)JoinRejectReason.InvalidPassword;
 

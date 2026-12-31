@@ -162,9 +162,9 @@ namespace InariOnline.Tests
             Assert.True(gs.SelfInBossFight);
             Assert.Equal((byte)255, gs.GoTarget);
 
-            var cut = new CutsceneSyncMsg { Action = CutsceneSyncMsg.Release, SyncId = 1, Key = "boss_intro_01" }.Encode();
+            var cut = new CutsceneSyncMsg { Action = CutsceneSyncMsg.Release, SyncId = 1, Key = "Scene_A|id:boss_intro_01" }.Encode();
             Assert.True(CutsceneSyncMsg.TryDecode(new PacketReader(cut, 1, cut.Length - 1), out var cs));
-            Assert.Equal("boss_intro_01", cs.Key);
+            Assert.Equal("Scene_A|id:boss_intro_01", cs.Key);
         }
 
         [Fact]
