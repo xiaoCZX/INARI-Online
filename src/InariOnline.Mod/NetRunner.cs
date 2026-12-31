@@ -843,8 +843,10 @@ namespace InariOnline.Mod
             if (inv != null && Time.unscaledTime < OnlineRuntime.PendingInviteDeadline)
             {
                 float rem = Mathf.Max(0f, OnlineRuntime.PendingInviteDeadline - Time.unscaledTime);
-                string prompt = Localization.T("hud.gather_invite", OnlineRuntime.GetPlayerDisplayName(inv.Summoner), Number(rem), Hex(PixelTheme.ColGold), LineBreak);
-                string accept = Localization.T("ui.with_shortcut", Localization.T("key.accept_summon"), "Q");
+                string shortcut = HudShortcut(GamepadAction.GatherAccept, "Q");
+                string prompt = Localization.T("hud.gather_invite", OnlineRuntime.GetPlayerDisplayName(inv.Summoner),
+                    Number(rem), Hex(PixelTheme.ColGold), LineBreak, shortcut);
+                string accept = Localization.T("ui.with_shortcut", Localization.T("key.accept_summon"), shortcut);
                 y += DrawHudPrompt(x, y, w, prompt, accept, Localization.T("ui.lobby.deny"), OnlineRuntime.RespondInviteFromUi) + 8f * u;
             }
 
@@ -914,15 +916,17 @@ namespace InariOnline.Mod
             if (request == null) return;
             float u = U;
             string remaining = Math.Max(0, request.Deadline - Time.unscaledTime).ToString("0", CultureInfo.InvariantCulture);
+            string approveShortcut = HudShortcut(GamepadAction.JoinRequestApprove, "Y");
+            string denyShortcut = HudShortcut(GamepadAction.JoinRequestReject, "N");
             string prompt = Localization.T("hud.join_request", SteamGateway.GetPersonaName(request.SteamId), remaining,
-                Hex(PixelTheme.ColGold), Hex(PixelTheme.ColDanger), LineBreak);
+                Hex(PixelTheme.ColGold), Hex(PixelTheme.ColDanger), LineBreak, approveShortcut, denyShortcut);
             float w = Mathf.Min(620f * u, Mathf.Max(240f, Screen.width - 40f));
             float x = (Screen.width - w) * 0.5f;
             float y = 96f;
             // 与死亡/召集 HUD 错开一点（避免重叠时看不清）
             if (respawnHudHeight > 0f) y += respawnHudHeight + 8f * u;
-            string approve = Localization.T("ui.with_shortcut", Localization.T("ui.lobby.approve"), "Y");
-            string deny = Localization.T("ui.with_shortcut", Localization.T("ui.lobby.deny"), "N");
+            string approve = Localization.T("ui.with_shortcut", Localization.T("ui.lobby.approve"), approveShortcut);
+            string deny = Localization.T("ui.with_shortcut", Localization.T("ui.lobby.deny"), denyShortcut);
             DrawHudPrompt(x, y, w, prompt, approve, deny, accept => OnlineRuntime.RespondJoinRequestFromUi(request, accept));
         }
 
@@ -1817,6 +1821,8 @@ namespace InariOnline.Mod
                 };
                 string connection = input.HasGamepad ? Localization.T("session.connected") : Localization.T("session.disconnected");
                 Label(0f, ref y, W, Localization.T("diag.input_devices", device, connection, input.ConflictCount), PanelScale, null, 4f);
+                if (input.GamepadName is string gamepadName)
+                    Label(0f, ref y, W, Localization.T("diag.gamepad_device", gamepadName, input.GamepadFamily), PanelScale, null, 4f);
             }
 
             var gate = plugin.Gate;

@@ -217,6 +217,18 @@ namespace InariOnline.Mod
             return binding.HoldMs > 0 ? Localization.T("input.gamepad_hold", buttons, binding.HoldMs) : buttons;
         }
 
+        private string HudShortcut(GamepadAction action, string keyboardKey)
+        {
+            var input = GamepadInput;
+            if (input?.IsGamepadUiActive != true || !CanUseGamepadAction(action)) return keyboardKey;
+            var binding = input.Bindings.GetBinding(action);
+            if (binding == null) return keyboardKey;
+            if (action == GamepadAction.GatherAccept && GamepadJoinRequest != null &&
+                (binding.Equals(input.Bindings.JoinRequestApprove) || binding.Equals(input.Bindings.JoinRequestReject)))
+                return keyboardKey;
+            return BindingHint(action);
+        }
+
         private string PanelHint(GamepadPanel panel)
         {
             if (panel == GamepadPanel.Diagnostics)

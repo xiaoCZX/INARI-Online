@@ -715,3 +715,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/run-test-game.ps1
 - `python -X utf8 tests/check_language_tables.py --expected-count 524` 核对键集合、顺序、重复键、空值、异常字符、占位符和疑似中文残留。日文汉字结合逐条校对。源词表和临时发布目录中的词表均通过检查。
 - Release 测试 337 通过、0 失败，Mod 构建 0 错误。临时目录中的插件共 14 个文件，清单的 13 项哈希一致。测试 ZIP 的 35 个路径及内容均已核验，含四语词表、Zpix 图集、安装说明和许可文档。
 - 四语即时切换、实机排版与字体、双端系统提示和扩展词表回退待 Unity 实机复验。[8.40 国际化最终 QA](06-待测试清单.md#840-国际化最终-qai18n-5协议-v24--pump-v3)
+
+## 3.61 PlayStation 手柄支持（协议 v24 / Pump v3）
+
+- 按 Unity Input System 的布局、设备类型和描述识别 DualShock 4、DualSense、DualSense Edge、Xbox、Switch 与通用手柄。Steam 输入暴露的 XInput 设备使用 Xbox 提示。F9 显示手柄型号与设备族，四语各 525 个键。
+- 游戏随附的 Input System 1.14 在事件回调前处理 PS4 和 PS5 的 USB、蓝牙输入报告，面键、肩键、扳机、摇杆、十字键、Options 和 Share / Create 使用通用 `Gamepad` 控件。模组采样跳过缺失控件，切换手柄时重新初始化手势状态。
+- 面板、设置、文字输入、审批和召集按当前手柄与绑定渲染提示。PS4 / PS5 显示 × / ○ / □ / △，分别用 Share / Create 标记 `Select`。四个符号均在 Zpix 图集中。
+- Release 测试 385 项通过，其中新增 48 项，Mod Release 构建成功。四语词表通过键数、顺序与占位符校验。
+- 直连、Steam 输入包装、热插拔、文字输入和双端操作待实机验收。[PlayStation 手工验收](../tests/InariOnline.Tests/GamepadPlayStation.manual.md)
