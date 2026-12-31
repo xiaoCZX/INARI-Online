@@ -92,6 +92,23 @@ namespace InariOnline.Game.Patches
         }
     }
 
+    [HarmonyPatch(typeof(ShurikenObject), "FixedUpdate")]
+    internal static class Patch_ShurikenObject_FixedUpdate_CoopPuppetHit
+    {
+        private static readonly System.Reflection.MethodInfo OnHit = AccessTools.Method(typeof(ShurikenObject), "OnHit", new[] { typeof(GameObject) });
+
+        private static void Postfix(ShurikenObject __instance, bool __runOriginal)
+        {
+            if (!__runOriginal || CoopRuntime.Role != CoopNetRole.Guest || OnHit == null) return;
+            try
+            {
+                if (ShurikenFxRuntime.TryHitLocalPuppet(__instance, out var target))
+                    OnHit.Invoke(__instance, new object[] { target });
+            }
+            catch (Exception ex) { CoopLog.W("[ShurikenFx] 客人苦无命中傀儡失败：" + ex.Message); }
+        }
+    }
+
     // TryDestroyShuriken detaches immediately, including the fade-out cases.
     [HarmonyPatch(typeof(ShurikenObject), "DetachFromWorld")]
     internal static class Patch_ShurikenObject_DetachFromWorld_CoopFx

@@ -21,11 +21,19 @@ namespace InariOnline.Game.Coop
             new ConditionalWeakTable<WeaktableCharacterInGameEntity, Origin>();
         private static readonly HashSet<WeaktableCharacterInGameEntity> _tracked = new HashSet<WeaktableCharacterInGameEntity>();
 
+        internal static void SetPlayerCount(int count)
+        {
+            if (CoopRuntime.PlayerCount == count) return;
+            CoopRuntime.PlayerCount = count;
+            if (CoopRuntime.InSession) RefreshAllInScene();
+        }
+
         public static void OnEntityInitialized(WeaktableCharacterInGameEntity entity, string kind)
         {
             if (entity == null) return;
             try
             {
+                if (!IsInActiveGameplayScene(entity)) return;
                 var origin = GetOrigin(entity);
                 Apply(entity, origin, kind);
             }
@@ -40,6 +48,7 @@ namespace InariOnline.Game.Coop
             if (entity == null) return;
             try
             {
+                if (!IsInActiveGameplayScene(entity)) return;
                 var origin = GetOrigin(entity);
                 Apply(entity, origin, kind);
             }
@@ -113,6 +122,12 @@ namespace InariOnline.Game.Coop
             }
         }
 
+        private static bool IsInActiveGameplayScene(WeaktableCharacterInGameEntity entity)
+        {
+            return AvatarStateUtil.TryGetActiveGameplayScene(Singleton<GameManager>.Instance, out var root) &&
+                   EntitySyncRuntime.IsInScene(entity, root.gameObject.scene);
+        }
+
         /// <summary>恢复一只实体的原始最大生命、韧性和死亡状态比例。</summary>
         public static void RestoreEntity(WeaktableCharacterInGameEntity entity)
         {
@@ -161,10 +176,14 @@ namespace InariOnline.Game.Coop
         {
             try
             {
+                if (!AvatarStateUtil.TryGetActiveGameplayScene(Singleton<GameManager>.Instance, out var root)) return;
+                var scene = root.gameObject.scene;
                 var enemies = UnityEngine.Object.FindObjectsByType<EnemyInGameEntity>(FindObjectsSortMode.None);
-                for (int i = 0; i < enemies.Length; i++) ApplyIfNeeded(enemies[i], "敌人");
+                for (int i = 0; i < enemies.Length; i++)
+                    if (EntitySyncRuntime.IsInScene(enemies[i], scene)) ApplyIfNeeded(enemies[i], "敌人");
                 var bosses = UnityEngine.Object.FindObjectsByType<BossInGameEntity>(FindObjectsSortMode.None);
-                for (int i = 0; i < bosses.Length; i++) ApplyIfNeeded(bosses[i], "BOSS");
+                for (int i = 0; i < bosses.Length; i++)
+                    if (EntitySyncRuntime.IsInScene(bosses[i], scene)) ApplyIfNeeded(bosses[i], "BOSS");
             }
             catch (Exception ex)
             {

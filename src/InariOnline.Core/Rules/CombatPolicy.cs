@@ -11,6 +11,8 @@ namespace InariOnline.Core.Rules
         ExplosiveShuriken = 12, GuidedShuriken = 13, ShardShuriken = 14, StaminaDrainAttack = 15, Assassinate = 16
     }
 
+    public enum KunaiAnchorState { Waiting, Attached, Remove }
+
     public static class CombatPolicy
     {
         public const int AttackLifetimeMs = 450;
@@ -24,6 +26,15 @@ namespace InariOnline.Core.Rules
         public const int MaxKunaiVisualsPerPlayer = 8;
         internal const byte AvatarVisible = 1;
         internal const byte AvatarDead = 4;
+
+        public static KunaiAnchorState GetKunaiAnchorState(bool resolved, bool gone, bool attached, bool waitExpired,
+            float distanceSquared)
+        {
+            if (gone || (!attached && waitExpired)) return KunaiAnchorState.Remove;
+            if (resolved && ProtocolValidation.IsFinite(distanceSquared) && (attached || distanceSquared <= 64f))
+                return KunaiAnchorState.Attached;
+            return attached ? KunaiAnchorState.Remove : KunaiAnchorState.Waiting;
+        }
 
         public static bool IsFresh(uint nowMs, uint sentMs, int lifetimeMs)
         {

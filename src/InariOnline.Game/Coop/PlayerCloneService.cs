@@ -201,6 +201,7 @@ namespace InariOnline.Game.Coop
 
                 // 关闭所有玩法逻辑/输入/碰撞/物理/相机，仅保留外观与动画
                 var anim = AvatarProxyUtil.Prepare(root, out var sprite);
+                root.SetActive(false);
                 var machine = root.GetComponent<PlayerStateMachine>();
                 if (machine == null)
                 {
@@ -224,7 +225,6 @@ namespace InariOnline.Game.Coop
                 _clones.Add(handle);
                 CoopRuntime.Players.Register(machine.Entity, new PlayerId(playerId));
                 if (_pendingAvatar.TryGetValue(playerId, out var pending)) ApplyAvatarToHandle(handle, pending);
-                else SetProxyVisible(handle, false);
                 CoopLog.I($"[Clone] 已生成客人显示代理 P{playerId}：pos=({worldPos.x:0.0},{worldPos.y:0.0}) entityId={CoopRuntime.EntityIds.GetId(machine.Entity)}");
                 return handle;
             }
@@ -253,29 +253,14 @@ namespace InariOnline.Game.Coop
         {
             try
             {
+                if (h.SceneHash != msg.SceneHash || (msg.Flags & AvatarStateUtil.FlagVisible) == 0)
+                    SetProxyVisible(h, false);
                 h.LastAvatar = msg;
                 h.SceneHash = msg.SceneHash;
                 h.AvatarFlags = msg.Flags;
                 h.HasAvatarState = true;
                 h.AvatarStatesApplied++;
                 h.Smoother.Push(Time.unscaledTime, new Vector2(msg.PosX, msg.PosY), 2.0f);
-                if (h.Sprite != null) h.Sprite.flipX = msg.Facing == 0;
-                int lastState = h.LastState;
-                int lastClimb = h.LastClimbMode;
-                int lastAction = h.LastActionSeq;
-                PlayerAvatarAnimator.Apply(h.Animator, msg.State, msg.ClimbMode, msg.VelY, msg.ActionSeq, ref lastState, ref lastClimb, ref lastAction);
-                h.LastState = lastState;
-                h.LastClimbMode = lastClimb;
-                h.LastActionSeq = lastAction;
-                bool vis = (msg.Flags & AvatarStateUtil.FlagVisible) != 0 && msg.SceneHash != 0 &&
-                           msg.SceneHash == AvatarStateUtil.GetLocalSceneHash(Singleton<GameManager>.Instance);
-                SetProxyVisible(h, vis);
-                if (vis && h.Root != null)
-                {
-                    Vector2 p = h.Smoother.Sample(Time.unscaledTime, 0.06f);
-                    var t = h.Root.transform;
-                    t.position = new Vector3(p.x, p.y, t.position.z);
-                }
             }
             catch (Exception ex)
             {
@@ -283,14 +268,14 @@ namespace InariOnline.Game.Coop
             }
         }
 
-        /// <summary>每帧调用（房主 CoopHostGame.Tick）：更新所有显示代理的平滑位置与场景可见性。</summary>
-        public static void TickProxies(float dt)
+        /// <summary>每帧更新房主端客人代理的平滑位置与场景可见性。</summary>
+        public static void TickProxies()
         {
             if (_clones.Count == 0) return;
             try
             {
                 float now = Time.unscaledTime;
-                uint hostHash = AvatarStateUtil.GetLocalSceneHash(Singleton<GameManager>.Instance);
+                uint hostHash = CoopRuntime.Role == CoopNetRole.Host ? AvatarStateUtil.GetVisibleSceneHash(Singleton<GameManager>.Instance) : 0u;
                 for (int i = _clones.Count - 1; i >= 0; i--)
                 {
                     var h = _clones[i];
@@ -303,14 +288,24 @@ namespace InariOnline.Game.Coop
                     }
                     bool vis = h.HasAvatarState && (h.AvatarFlags & AvatarStateUtil.FlagVisible) != 0 &&
                                hostHash != 0 && h.SceneHash == hostHash;
-                    if (vis && CoopWorldQuery.IsLocalCutsceneActive()) vis = false; // 过场期间隐藏客人代理，避免多余错位模型
-                    SetProxyVisible(h, vis);
-                    if (vis)
+                    if (!vis)
                     {
-                        Vector2 p = h.Smoother.Sample(now, 0.06f);
-                        var t = h.Root.transform;
-                        t.position = new Vector3(p.x, p.y, t.position.z);
+                        SetProxyVisible(h, false);
+                        continue;
                     }
+                    if (!h.Visible)
+                    {
+                        h.Smoother.Reset(now, h.Smoother.Latest);
+                        PlayerAvatarAnimator.Reset(ref h.LastState, ref h.LastClimbMode, ref h.LastActionSeq);
+                    }
+                    Vector2 p = h.Smoother.Sample(now, 0.06f);
+                    var t = h.Root.transform;
+                    t.position = new Vector3(p.x, p.y, t.position.z);
+                    SetProxyVisible(h, true);
+                    var av = h.LastAvatar;
+                    if (h.Sprite != null) h.Sprite.flipX = av.Facing == 0;
+                    PlayerAvatarAnimator.Apply(h.Animator, av.State, av.ClimbMode, av.VelY, av.ActionSeq,
+                        ref h.LastState, ref h.LastClimbMode, ref h.LastActionSeq);
                 }
             }
             catch (Exception ex)
@@ -357,6 +352,7 @@ namespace InariOnline.Game.Coop
                 if (_clones[i].PlayerId != playerId) continue;
                 var h = _clones[i];
                 _clones.RemoveAt(i);
+                if (h.IsProxy) SetProxyVisible(h, false);
                 try { if (h.Root != null) UnityEngine.Object.Destroy(h.Root); } catch (Exception) { }
                 CoopLog.I($"[Clone] 已移除客人克隆 P{playerId}");
             }
@@ -367,6 +363,7 @@ namespace InariOnline.Game.Coop
             for (int i = _clones.Count - 1; i >= 0; i--)
             {
                 var h = _clones[i];
+                if (h.IsProxy) SetProxyVisible(h, false);
                 try
                 {
                     if (h.Root != null) UnityEngine.Object.Destroy(h.Root);

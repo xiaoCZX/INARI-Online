@@ -23,7 +23,7 @@ namespace InariOnline.Game
         public static readonly PlayerRegistry Players = new PlayerRegistry();
         public static readonly EntityIdMap EntityIds = new EntityIdMap();
         public static SessionRules Rules;
-        /// <summary>当前参与联机的玩家数（含房主；房主端在玩家加入/离开时更新，用于联机平衡按实际人数计算增幅）。</summary>
+        /// <summary>房主确认的在档玩家数（含房主），客人从快照玩家表同步。</summary>
         public static int PlayerCount = 1;
 
         /// <summary>房主会话中才执行“记号归属/引爆资格”等权威判定；客人不本地结算。</summary>

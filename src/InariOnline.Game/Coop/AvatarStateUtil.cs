@@ -81,12 +81,31 @@ namespace InariOnline.Game.Coop
             return Crc32.Compute(bytes, 0, bytes.Length);
         }
 
-        /// <summary>本地当前关卡场景哈希；不在游戏关卡（标题/加载中）返回 0。</summary>
-        public static uint GetLocalSceneHash(GameManager gm)
+        internal static bool TryGetActiveGameplayScene(GameManager gm, out SceneRoot root)
         {
-            if (gm == null) return 0u;
-            try { if (gm.PlayMode != PlayMode.GameMode) return 0u; } catch (Exception) { return 0u; }
-            return HashScene(GetCurrentSceneName(gm));
+            root = null;
+            try
+            {
+                var scenes = gm?.SceneTranslationManager;
+                return gm != null && gm.PlayMode == PlayMode.GameMode && scenes != null &&
+                       !scenes.IsTransitionInProgress && !scenes.IsWorldSuspended &&
+                       RespawnCheckpointObjects.TryGetActiveScene(gm, out root);
+            }
+            catch (Exception) { return false; }
+        }
+
+        /// <summary>本地活动关卡的场景哈希，关卡不可用时返回 0。</summary>
+        public static uint GetLocalSceneHash(GameManager gm) =>
+            TryGetActiveGameplayScene(gm, out var root) ? HashScene(root.SceneName) : 0u;
+
+        internal static uint GetVisibleSceneHash(GameManager gm)
+        {
+            if (!TryGetActiveGameplayScene(gm, out var root) ||
+                gm.PlayerStateMachine == null || !gm.PlayerStateMachine.gameObject.activeInHierarchy) return 0u;
+            var menu = gm.GameSettingManager?.MainMenuScene;
+            if ((menu != null && SceneManager.GetSceneByName(menu.SceneReference.Name).isLoaded) ||
+                CoopWorldQuery.IsLocalCutsceneActive()) return 0u;
+            return HashScene(root.SceneName);
         }
 
         /// <summary>复刻 PlayerClimbState 的动画子状态判定（与 PlayerSnapshot.ClimbMode 编码一致）。</summary>

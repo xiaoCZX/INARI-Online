@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using InariOnline.Core.Protocol;
 
 namespace InariOnline.Core.Rules
 {
@@ -55,6 +56,21 @@ namespace InariOnline.Core.Rules
         public static int AuthoritativePlayerCount(int presentGuestCount)
         {
             return Math.Max(1, presentGuestCount + 1);
+        }
+
+        /// <summary>快照玩家表始终包含房主及所有已确认在档的客人。没有可用姿态时使用 Flags=0 的记录。</summary>
+        public static void CollectPlayerRoster(List<PlayerSnapshot> dst, HashSet<byte> guestsInSave,
+            Func<byte, PlayerSnapshot> capturePose)
+        {
+            AddPlayer(0);
+            foreach (byte id in guestsInSave) AddPlayer(id);
+
+            void AddPlayer(byte id)
+            {
+                var pose = capturePose(id);
+                pose.PlayerId = id;
+                dst.Add(pose);
+            }
         }
 
         public static bool ShouldDespawn(bool collectionComplete, bool observedThisCollection)
