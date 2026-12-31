@@ -38,7 +38,7 @@ namespace InariOnline.Core.Net
         internal bool StoryAcknowledged;
         internal float NextStorySendAt;
         internal byte[] StoryPayload;
-        public byte[] RejoinToken = new byte[16];
+        public byte[] RejoinToken = new byte[16]; // Reserved wire field. Host admission currently uses Steam identity.
         public readonly InputBuffer Input = new InputBuffer();
         public ushort LastConsumedInputSeq;
         public uint LastBaselineId;

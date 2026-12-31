@@ -101,8 +101,15 @@ namespace InariOnline.Game.Patches
     [HarmonyPatch(typeof(InGameEntity), nameof(InGameEntity.RequestDamage), typeof(DamageSender))]
     internal static class Patch_InGameEntity_RequestDamage_CoopAttribution
     {
-        private static void Prefix(DamageSender __0, out (bool Applied, DamageSender Previous) __state) =>
+        private static bool Prefix(InGameEntity __instance, DamageSender __0, out (bool Applied, DamageSender Previous) __state)
+        {
+            __state = default;
+            if ((__0?.AttackType == AttackType.ShurikenStuck || __0?.AttackType == AttackType.ShurikenDash) &&
+                EntitySyncRuntime.IsGuestPuppet(__instance) && __0.Source == Singleton<GameManager>.Instance?.PlayerStateMachine?.Entity)
+                return false;
             __state = (true, CombatSyncRuntime.BeginDamageResolution(__0));
+            return true;
+        }
 
         private static void Finalizer((bool Applied, DamageSender Previous) __state)
         {
@@ -174,16 +181,17 @@ namespace InariOnline.Game.Patches
         private static MethodBase TargetMethod() => PatchRegistry.RequireTarget(typeof(WeakPointComponent),
             nameof(WeakPointComponent.RequestWeakPoint), false, typeof(void), typeof(WeakPointInfo));
 
-        private static void Prefix(WeakPointComponent __instance, ref WeakPointInfo __0)
+        private static bool Prefix(WeakPointComponent __instance, ref WeakPointInfo __0)
         {
-            if (!CoopRuntime.AuthoritativeMarkRules || !(__instance is EnemyWeakPointComponent) || __0 == null || __0.Amount <= 0) return;
+            if (!CoopRuntime.AuthoritativeMarkRules || !(__instance is EnemyWeakPointComponent) || __0 == null || __0.Amount <= 0) return true;
             int amount = Math.Max(0, MarkOwnershipTracker.MaxMarksPerTarget - __instance.WeakPoint);
-            if (__0.Amount <= amount) return;
+            if (__0.Amount <= amount) return true;
             __0 = new WeakPointInfo
             {
                 Amount = amount, Angle = __0.Angle, ResetTime = __0.ResetTime, IsStick = __0.IsStick,
                 Source = __0.Source, WeakPointSide = __0.WeakPointSide
             };
+            return true;
         }
     }
 

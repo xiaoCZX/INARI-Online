@@ -1,5 +1,8 @@
 ﻿using InariOnline.Core.Rules;
 using Xunit;
+using InariOnline.Core.Protocol;
+using System.Collections.Generic;
+using System.Linq;
 
 namespace InariOnline.Tests
 {
@@ -43,7 +46,32 @@ namespace InariOnline.Tests
         {
             Assert.Equal(2, CoopEntityBalancePolicy.AuthoritativePlayerCount(1));
             Assert.Equal(3, CoopEntityBalancePolicy.AuthoritativePlayerCount(2));
+            Assert.Equal(4, CoopEntityBalancePolicy.AuthoritativePlayerCount(3));
             Assert.Equal(1, CoopEntityBalancePolicy.AuthoritativePlayerCount(0));
+        }
+
+        [Fact]
+        public void PlayerRoster_UsesConfirmedSavePresenceWhenPoseIsUnavailable()
+        {
+            var roster = new List<PlayerSnapshot>();
+            var present = new HashSet<byte> { 1, 3 };
+            CoopEntityBalancePolicy.CollectPlayerRoster(roster, present, _ => default);
+
+            Assert.Equal(new byte[] { 0, 1, 3 }, roster.Select(p => p.PlayerId));
+            Assert.Equal(3, roster.Count);
+        }
+
+        [Theory]
+        [InlineData(false, false, false, false, 0f, KunaiAnchorState.Waiting)]
+        [InlineData(false, false, false, true, 0f, KunaiAnchorState.Remove)]
+        [InlineData(true, false, false, false, 64f, KunaiAnchorState.Attached)]
+        [InlineData(true, false, false, false, 64.1f, KunaiAnchorState.Waiting)]
+        [InlineData(false, true, false, false, 0f, KunaiAnchorState.Remove)]
+        [InlineData(true, false, true, false, 900f, KunaiAnchorState.Attached)]
+        public void KunaiAnchorState_HidesUntilSafeAndRemovesGoneTargets(bool resolved, bool gone, bool attached,
+            bool waitExpired, float distanceSquared, KunaiAnchorState expected)
+        {
+            Assert.Equal(expected, CombatPolicy.GetKunaiAnchorState(resolved, gone, attached, waitExpired, distanceSquared));
         }
 
         [Fact]

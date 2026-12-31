@@ -164,7 +164,7 @@ namespace InariOnline.Core.Net
                 GameBuildHash = _options.GameBuildHash,
                 ClientNonce = _options.ClientNonce,
                 PreferredSlot = _options.PreferredSlot,
-                RejoinToken = Array.Empty<byte>(),
+                RejoinToken = Array.Empty<byte>(), // v27 reserves this field; reconnect uses Steam membership and normal admission.
                 PasswordProof = _options.PasswordProof ?? Array.Empty<byte>()
             };
             SetState(SessionState.Joining);

@@ -50,6 +50,7 @@ namespace InariOnline.Mod
         private Func<string> _promptTitle;
         private PromptTextKind _promptTextKind;
         private System.Action<string> _promptOnSubmit;
+        private bool _handoffPasswordPromptActive;
         private bool _autoHostTried;
         private bool _autoCloneTried;
         private bool _cloneExperimentActive;
@@ -140,6 +141,12 @@ namespace InariOnline.Mod
                 {
                     OpenPrompt(() => incorrect ? Localization.T("prompt.retry_room_password") : Localization.T("ui.launcher.enter_room_password"),
                         PromptTextKind.JoinPassword, pwd => OnlineRuntime.JoinFromUi(lobbyId, pwd));
+                };
+                OnlineRuntime.HandoffPasswordPrompt = (incorrect, submit) =>
+                {
+                    OpenPrompt(() => Localization.T(incorrect ? "prompt.retry_room_password" : "lobby.handoff_password_required"),
+                        PromptTextKind.JoinPassword, submit);
+                    _handoffPasswordPromptActive = _promptOnSubmit == submit;
                 };
             }
             catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[UI] 注册密码弹窗回调异常：" + ex.Message); }
@@ -351,6 +358,12 @@ namespace InariOnline.Mod
             }
         }
 
+        private void LateUpdate()
+        {
+            CoopRemotePlayerView.Tick();
+            PlayerCloneService.TickProxies();
+        }
+
         private void UpdateFrame()
         {
             SyncTextInputLock();
@@ -377,6 +390,7 @@ namespace InariOnline.Mod
                 (textWasOpen || !UiInputGate.TextInputActive)) HandleGamepadHotkeys();
             GamepadInput?.SyncGate();
             OnlineRuntime.Poll();
+            if (_handoffPasswordPromptActive && !OnlineRuntime.HandoffPasswordNeeded) ClosePrompt();
             if (InariOnlinePlugin.State.OnlineEntryAvailable)
                 UpdateCloneExperiment(TextWindowActive && !UiInputGate.TextInputActive ? kb : null);
 
@@ -643,6 +657,7 @@ namespace InariOnline.Mod
         {
             if (!_promptActive) return;
             _promptActive = false;
+            _handoffPasswordPromptActive = false;
             _promptTitle = null;
             _promptOnSubmit = null;
             CloseTextInput();
@@ -1446,6 +1461,7 @@ namespace InariOnline.Mod
                     sub = Muted(OnlineRuntime.HostPeerCount > 0 ? Localization.T("ui.lobby.host_can_start") : Localization.T("ui.lobby.guest_auto_connects"));
                 }
                 Box(0f, ref y, W, status, sub);
+                if (OnlineRuntime.ShowHostHandoffStatus) Box(0f, ref y, W, OnlineRuntime.Status);
             }
             else if (role == LobbyRole.Guest && lobby != null)
             {
@@ -1469,6 +1485,8 @@ namespace InariOnline.Mod
                 if (OnlineRuntime.CanEnterGameFromPanel)
                     FocusButton("enter-game", new Rect(gh + 12f * U, y, gh, height), enter, OnlineRuntime.EnterGameFromPanel);
                 y += height + 10f * U;
+                if (OnlineRuntime.HandoffPasswordNeeded)
+                    FocusButtonRow("handoff-room-password", ref y, W, Localization.T("ui.launcher.enter_room_password"), OnlineRuntime.OpenHandoffPasswordPrompt);
                 string status;
                 string sub;
                 if (OnlineRuntime.CanEnterGameFromPanel)

@@ -21,11 +21,13 @@ namespace InariOnline.Core.Net
         private readonly Func<double> _now;
         private readonly Func<ulong, bool> _isMember;
         private readonly HashSet<ulong> _kicked;
+        private readonly HashSet<ulong> _joinedMembers = new HashSet<ulong>();
         private readonly Dictionary<(ulong SteamId, ulong Id), JoinApproval> _requests = new Dictionary<(ulong, ulong), JoinApproval>();
         private readonly Dictionary<ulong, JoinApproval> _current = new Dictionary<ulong, JoinApproval>();
         private byte[] _proof;
 
         public bool Paused { get; set; }
+        public bool AllowNewJoins { get; set; } = true;
         public event Action<JoinApproval> Requested;
 
         public LobbyAdmission(Func<double> now, Func<ulong, bool> isMember, byte[] proof, IEnumerable<ulong> kicked = null)
@@ -92,10 +94,17 @@ namespace InariOnline.Core.Net
             return true;
         }
 
-        public void MemberLeft(ulong steamId) => EndMembership(steamId, JoinApprovalState.Vanished);
+        public bool CanStartJoin(ulong steamId) => !Paused && (AllowNewJoins || _joinedMembers.Contains(steamId));
+
+        public void MemberLeft(ulong steamId)
+        {
+            _joinedMembers.Remove(steamId);
+            EndMembership(steamId, JoinApprovalState.Vanished);
+        }
 
         public void Kick(ulong steamId)
         {
+            _joinedMembers.Remove(steamId);
             _kicked.Add(steamId);
             if (!_current.TryGetValue(steamId, out var request)) return;
             Refresh(request);
@@ -107,7 +116,7 @@ namespace InariOnline.Core.Net
         {
             if (!_isMember(connection.SteamId) || (_kicked.Contains(connection.SteamId) && !HasGrant(connection.SteamId, connection.AttemptId)))
                 return JoinRejectReason.Kicked;
-            if (Paused) return JoinRejectReason.GameInProgress;
+            if (!CanStartJoin(connection.SteamId)) return JoinRejectReason.GameInProgress;
             if (!PasswordMatches(request.PasswordProof)) return JoinRejectReason.InvalidPassword;
             if (request.ClientNonce != connection.AttemptId) return JoinRejectReason.InternalError;
             return null;
@@ -115,6 +124,7 @@ namespace InariOnline.Core.Net
 
         public void Joined(HostConnection connection)
         {
+            _joinedMembers.Add(connection.SteamId);
             _kicked.Remove(connection.SteamId);
             EndMembership(connection.SteamId, JoinApprovalState.Cancelled);
         }

@@ -26,16 +26,22 @@ namespace InariOnline.Core.Protocol
         public bool IsSpeaking(long nowMs) => LastVoiceMs.HasValue && nowMs - LastVoiceMs.Value <= 350;
 
         internal VoiceReceiver Receiver;
+        internal bool Muted;
         internal long? LastVoiceMs;
         internal ulong? LatestFrameId;
         internal ulong? DiscardThroughFrameId;
 
-        internal void ClearAudio()
+        internal void ClearQueuedAudio()
         {
             Receiver = null;
             LastVoiceMs = null;
             // 清掉已见过的整帧及分片，恢复后也不再重组这些帧。
             DiscardThroughFrameId = LatestFrameId;
+        }
+
+        internal void ClearAudio()
+        {
+            ClearQueuedAudio();
             var playback = Playback;
             Playback = null;
             playback?.Dispose();
@@ -98,7 +104,16 @@ namespace InariOnline.Core.Protocol
             _frames.Clear();
         }
 
-        public bool Receive(byte localPlayerId, byte[] data, long nowMs, int jitterMs, out byte sender)
+        public void SetMuted(byte playerId, bool muted)
+        {
+            var peer = GetPeer(playerId);
+            if (peer == null || peer.Muted == muted) return;
+            peer.Muted = muted;
+            peer.ClearQueuedAudio();
+        }
+
+        public bool Receive(byte localPlayerId, byte[] data, long nowMs, int jitterMs, out byte sender,
+            Predicate<VoicePeer<TPlayback>> isMuted = null)
         {
             sender = 0;
             if (!Enabled || data == null || !VoicePacket.TryDecode(data, 0, data.Length, out var packet)) return false;
@@ -106,7 +121,13 @@ namespace InariOnline.Core.Protocol
             if (peer == null || packet.Sender == localPlayerId || packet.StreamId != peer.Info.StreamId ||
                 (peer.DiscardThroughFrameId.HasValue && packet.FrameId <= peer.DiscardThroughFrameId.Value)) return false;
 
+            if (isMuted != null) SetMuted(packet.Sender, isMuted(peer));
             if (!peer.LatestFrameId.HasValue || packet.FrameId > peer.LatestFrameId.Value) peer.LatestFrameId = packet.FrameId;
+            if (peer.Muted)
+            {
+                peer.DiscardThroughFrameId = peer.LatestFrameId;
+                return false;
+            }
             var receiver = peer.Receiver ?? (peer.Receiver = new VoiceReceiver());
             receiver.TargetDelayMs = jitterMs;
             receiver.OnPacket(packet, nowMs);

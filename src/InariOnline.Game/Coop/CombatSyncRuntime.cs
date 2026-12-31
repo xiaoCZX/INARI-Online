@@ -107,8 +107,9 @@ namespace InariOnline.Game.Coop
             IHitShapeQuery shape = inst.Lifetime?.Detector as IHitShapeQuery;
             if (shape == null) return;
 
-            uint hostHash = GetLocalScene();
-            if (hostHash == 0 || !IsInScene(src, hostHash)) return;
+            var gm = Singleton<GameManager>.Instance;
+            if (!AvatarStateUtil.TryGetActiveGameplayScene(gm, out var root) || !EntitySyncRuntime.IsInScene(src, root.gameObject.scene)) return;
+            uint hostHash = AvatarStateUtil.HashScene(root.SceneName);
 
             Vector3 srcPos = src.transform.position;
             float dirX = 0f;
@@ -413,9 +414,12 @@ namespace InariOnline.Game.Coop
 
         public static void ApplyGuestAttack(byte pid, CombatAttackMsg msg)
         {
-            if (msg == null || CoopRuntime.Role != CoopNetRole.Host || msg.Stamp.SceneHash == 0 || msg.Stamp.SceneHash != GetLocalScene()) return;
+            if (msg == null || CoopRuntime.Role != CoopNetRole.Host ||
+                !AvatarStateUtil.TryGetActiveGameplayScene(Singleton<GameManager>.Instance, out var root) ||
+                !CoopEntityBalancePolicy.SameScene(msg.Stamp.SceneHash, AvatarStateUtil.HashScene(root.SceneName))) return;
             try
             {
+                var scene = root.gameObject.scene;
                 var proxy = PlayerCloneService.Find(pid);
                 var source = proxy != null && proxy.IsProxy && proxy.Machine != null ? proxy.Machine.Entity : null;
                 var owner = new MarkOwner(new PlayerId(pid), msg.Stamp.Connection);
@@ -429,7 +433,7 @@ namespace InariOnline.Game.Coop
                 foreach (var target in targets)
                 {
                     if (target == null || target.IsDead ||
-                        !(target is EnemyInGameEntity || target is BossInGameEntity) || !IsInScene(target, msg.Stamp.SceneHash) ||
+                        !(target is EnemyInGameEntity || target is BossInGameEntity) || !EntitySyncRuntime.IsInScene(target, scene) ||
                         !TryGetEntityBounds(target, out var min, out var max)) continue;
                     if (kunaiTeleport)
                     {
@@ -440,7 +444,13 @@ namespace InariOnline.Game.Coop
                         kunaiTarget = target;
                         continue;
                     }
-                    if (MatchesAttack(msg, min, max)) ApplyToEntity(target, msg, source, owner);
+                    if (MatchesAttack(msg, min, max))
+                    {
+                        if ((AttackType)msg.AttackType == AttackType.ProjectileShuriken &&
+                            (!(target is EnemyInGameEntity candidateEnemy) || candidateEnemy.BuffComponent.CanShurikenHit()))
+                            Patches.MarkHookLogic.ApplyGuestMark(target, owner, msg.Facing == 0 ? 180f : 0f);
+                        ApplyToEntity(target, msg, source, owner);
+                    }
                 }
                 if (kunaiTarget == null) return;
                 if (kunaiTarget is EnemyInGameEntity enemy && !enemy.BuffComponent.CanShurikenHit()) return;
@@ -448,12 +458,6 @@ namespace InariOnline.Game.Coop
                 ApplyToEntity(kunaiTarget, msg, source, owner);
             }
             catch (Exception ex) { CoopLog.W("[Combat] 客人攻击结算异常：" + ex.Message); }
-        }
-
-        private static bool IsInScene(InGameEntity entity, uint scene)
-        {
-            string name = entity.gameObject.scene.name;
-            return !AvatarStateUtil.IsValidGameplaySceneName(name) || AvatarStateUtil.HashScene(name) == scene;
         }
 
         private static bool MatchesAttack(CombatAttackMsg msg, Vector2 min, Vector2 max)

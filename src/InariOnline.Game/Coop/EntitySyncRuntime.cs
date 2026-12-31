@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
+using Inari.Hit;
 using InariOnline.Core.Protocol;
 using InariOnline.Core.Rules;
 using UnityEngine;
@@ -28,6 +29,7 @@ namespace InariOnline.Game.Coop
         private static readonly Dictionary<uint, EntitySnapshot> _hostEntities = new Dictionary<uint, EntitySnapshot>();
         private static readonly Dictionary<uint, WeaktableCharacterInGameEntity> _hostKunaiAnchors = new Dictionary<uint, WeaktableCharacterInGameEntity>();
         private static readonly HashSet<uint> _hostSeenThisTick = new HashSet<uint>();
+        private static Scene _hostScene;
         private static int _lastLoggedHost = -1;
         private static int _lastLoggedGuest = -1;
         private static readonly Dictionary<uint, EntitySnapshot> _guestEntities = new Dictionary<uint, EntitySnapshot>();
@@ -36,16 +38,53 @@ namespace InariOnline.Game.Coop
         private static readonly Dictionary<uint, PuppetBinding> _puppets = new Dictionary<uint, PuppetBinding>();
         private static readonly Dictionary<uint, PuppetBinding> _releasedPuppets = new Dictionary<uint, PuppetBinding>();
         private static readonly HashSet<WeaktableCharacterInGameEntity> _puppetBound = new HashSet<WeaktableCharacterInGameEntity>();
+        private static Scene _guestScene;
         private static uint _guestSceneHash;
 
         public static int GuestPuppetCount => _puppets.Count;
 
+        internal static bool IsGuestPuppet(InGameEntity target) => CoopRuntime.Role == CoopNetRole.Guest &&
+            target is WeaktableCharacterInGameEntity puppet && _puppetBound.Contains(puppet);
+
+        internal static bool TryHitKunaiPuppet(GameManager gm, uint sceneHash, Vector2 from, Vector2 to,
+            out WeaktableCharacterInGameEntity target, out Vector2 impact)
+        {
+            target = null;
+            impact = to;
+            if (!CoopEntityBalancePolicy.SameScene(sceneHash, _guestSceneHash) ||
+                !AvatarStateUtil.TryGetActiveGameplayScene(gm, out var root) || root.gameObject.scene != _guestScene) return false;
+
+            Vector2 travel = to - from;
+            float distance = travel.magnitude;
+            if (distance <= 0f) return false;
+            Vector2 direction = travel / distance;
+            float closest = distance;
+            foreach (var binding in _puppets.Values)
+            {
+                var puppet = binding.Puppet;
+                var original = binding.Original;
+                if (!IsInScene(puppet, _guestScene) || puppet.IsDead || !puppet.gameObject.activeInHierarchy ||
+                    original.KunaiBody == null || !original.KunaiBody.gameObject.activeInHierarchy) continue;
+                Vector2 center = original.KunaiBody.transform.TransformPoint(original.KunaiBodyCenter);
+                if (!HitShapeMath.SegmentIntersectsAabb(from, direction, closest, center - original.KunaiBodyHalfSize,
+                        center + original.KunaiBodyHalfSize, out float at)) continue;
+                target = puppet;
+                closest = at;
+            }
+            if (target == null) return false;
+            impact = from + direction * closest;
+            return true;
+        }
+
         internal static uint GetKunaiAnchorId(InGameEntity target, uint scene)
         {
             if (!(target is WeaktableCharacterInGameEntity entity) ||
-                !(entity is EnemyInGameEntity || entity is BossInGameEntity) || !IsCandidateInScene(entity, scene)) return 0;
+                !(entity is EnemyInGameEntity || entity is BossInGameEntity) ||
+                !AvatarStateUtil.TryGetActiveGameplayScene(Singleton<GameManager>.Instance, out var root) ||
+                !CoopEntityBalancePolicy.SameScene(scene, AvatarStateUtil.HashScene(root.SceneName)) ||
+                !IsInScene(entity, root.gameObject.scene)) return 0;
             if (CoopRuntime.Role == CoopNetRole.Host) return CoopRuntime.EntityIds.GetId(entity);
-            if (CoopRuntime.Role != CoopNetRole.Guest || _guestSceneHash != scene) return 0;
+            if (CoopRuntime.Role != CoopNetRole.Guest || _guestSceneHash != scene || _guestScene != root.gameObject.scene) return 0;
 
             foreach (var kv in _puppets)
                 if (kv.Value.Puppet == entity && kv.Value.SceneHash == scene) return kv.Key;
@@ -56,14 +95,22 @@ namespace InariOnline.Game.Coop
         {
             WeaktableCharacterInGameEntity entity = null;
             gone = false;
-            if (CoopRuntime.Role == CoopNetRole.Host) _hostKunaiAnchors.TryGetValue(id, out entity);
-            else if (CoopRuntime.Role == CoopNetRole.Guest && _guestSceneHash == scene)
+            if (!AvatarStateUtil.TryGetActiveGameplayScene(Singleton<GameManager>.Instance, out var root) ||
+                !CoopEntityBalancePolicy.SameScene(scene, AvatarStateUtil.HashScene(root.SceneName))) return null;
+            var active = root.gameObject.scene;
+            if (CoopRuntime.Role == CoopNetRole.Host && _hostScene == active)
+                gone = _hostKunaiAnchors.TryGetValue(id, out entity) && entity == null;
+            else if (CoopRuntime.Role == CoopNetRole.Guest && _guestSceneHash == scene && _guestScene == active)
             {
                 gone = (_guestDead.TryGetValue(id, out bool dead) && dead) || _releasedPuppets.ContainsKey(id);
-                if (_puppets.TryGetValue(id, out var binding)) entity = binding.Puppet;
+                if (_puppets.TryGetValue(id, out var binding))
+                {
+                    entity = binding.Puppet;
+                    gone |= entity == null;
+                }
             }
             if (entity == null) return null;
-            gone |= entity.IsDead || !entity.gameObject.activeInHierarchy || !IsCandidateInScene(entity, scene);
+            gone |= entity.IsDead || !entity.gameObject.activeInHierarchy || !IsInScene(entity, active);
             return gone ? null : entity;
         }
 
@@ -84,6 +131,9 @@ namespace InariOnline.Game.Coop
             public bool IsDead;
             public Behaviour Ai;
             public bool AiEnabled;
+            public Collider2D KunaiBody;
+            public Vector3 KunaiBodyCenter;
+            public Vector2 KunaiBodyHalfSize;
             public Collider2D[] Colliders = Array.Empty<Collider2D>();
             public bool[] ColliderEnabled = Array.Empty<bool>();
             public Rigidbody2D[] Bodies = Array.Empty<Rigidbody2D>();
@@ -96,21 +146,27 @@ namespace InariOnline.Game.Coop
             if (dst == null) return;
             try
             {
+                if (!AvatarStateUtil.TryGetActiveGameplayScene(Singleton<GameManager>.Instance, out var root)) return;
+                var scene = root.gameObject.scene;
+                string sceneName = root.SceneName;
                 int before = dst.Count;
                 _hostSeenThisTick.Clear();
                 _hostKunaiAnchors.Clear();
+                if (_hostScene != scene)
+                {
+                    DespawnUnseenHostEntities();
+                    _hostScene = scene;
+                }
                 var candidates = new List<EntitySnapshot>(128);
-                var candidateIds = new HashSet<uint>();
 
                 var enemies = UnityEngine.Object.FindObjectsByType<EnemyInGameEntity>(FindObjectsSortMode.None);
                 for (int i = 0; i < enemies.Length; i++)
                 {
                     var enemy = enemies[i];
-                    if (enemy == null || !enemy.gameObject.activeInHierarchy) continue;
+                    if (!IsInScene(enemy, scene) || !enemy.gameObject.activeInHierarchy) continue;
                     var snap = MakeEntity(enemy, enemy.transform.position, ArchetypeEnemy, enemy.Health, enemy.GetMaxHealth(), 0);
-                    if (!candidateIds.Add(snap.EntityId)) continue;
+                    if (!_hostSeenThisTick.Add(snap.EntityId)) continue;
                     candidates.Add(snap);
-                    _hostSeenThisTick.Add(snap.EntityId);
                     _hostKunaiAnchors[snap.EntityId] = enemy;
                 }
 
@@ -118,11 +174,10 @@ namespace InariOnline.Game.Coop
                 for (int i = 0; i < bosses.Length; i++)
                 {
                     var boss = bosses[i];
-                    if (boss == null || !boss.gameObject.activeInHierarchy) continue;
+                    if (!IsInScene(boss, scene) || !boss.gameObject.activeInHierarchy) continue;
                     var snap = MakeEntity(boss, boss.transform.position, ArchetypeBoss, boss.Health, boss.GetMaxHealth(), 1);
-                    if (!candidateIds.Add(snap.EntityId)) continue;
+                    if (!_hostSeenThisTick.Add(snap.EntityId)) continue;
                     candidates.Add(snap);
-                    _hostSeenThisTick.Add(snap.EntityId);
                     _hostKunaiAnchors[snap.EntityId] = boss;
                 }
 
@@ -141,32 +196,12 @@ namespace InariOnline.Game.Coop
                 {
                     var snap = candidates[selected[i]];
                     dst.Add(snap);
-                    TrackHostEntity(snap);
+                    TrackHostEntity(snap, sceneName);
                     if (snap.Archetype == ArchetypeBoss) bossCount++;
                     else enemyCount++;
                 }
 
-                if (_hostEntities.Count > 0)
-                {
-                    List<uint> gone = null;
-                    foreach (var kv in _hostEntities)
-                    {
-                        if (!CoopEntityBalancePolicy.ShouldDespawn(true, _hostSeenThisTick.Contains(kv.Key)))
-                            continue;
-                        if (gone == null) gone = new List<uint>();
-                        gone.Add(kv.Key);
-                    }
-                    if (gone != null)
-                    {
-                        for (int i = 0; i < gone.Count; i++)
-                        {
-                            uint id = gone[i];
-                            _hostEntities.Remove(id);
-                            ShurikenFxRuntime.RemoveRemoteEntity(id);
-                            try { OnHostEntityDespawned?.Invoke(id, 1); } catch (Exception) { }
-                        }
-                    }
-                }
+                DespawnUnseenHostEntities();
 
                 HostEnemyCount = enemyCount;
                 HostBossCount = bossCount;
@@ -183,7 +218,25 @@ namespace InariOnline.Game.Coop
             }
         }
 
-        private static void TrackHostEntity(EntitySnapshot snap)
+        private static void DespawnUnseenHostEntities()
+        {
+            List<uint> gone = null;
+            foreach (uint id in _hostEntities.Keys)
+            {
+                if (!CoopEntityBalancePolicy.ShouldDespawn(true, _hostSeenThisTick.Contains(id))) continue;
+                if (gone == null) gone = new List<uint>();
+                gone.Add(id);
+            }
+            if (gone == null) return;
+            foreach (uint id in gone)
+            {
+                _hostEntities.Remove(id);
+                ShurikenFxRuntime.RemoveRemoteEntity(id);
+                try { OnHostEntityDespawned?.Invoke(id, 1); } catch (Exception) { }
+            }
+        }
+
+        private static void TrackHostEntity(EntitySnapshot snap, string sceneName)
         {
             if (_hostEntities.ContainsKey(snap.EntityId))
             {
@@ -198,7 +251,7 @@ namespace InariOnline.Game.Coop
                 Archetype = snap.Archetype,
                 PrefabKey = snap.Archetype == ArchetypeBoss ? "enemy_boss" : "enemy",
                 OwnerPlayerId = 0,
-                SceneId = CurrentSceneName(),
+                SceneId = sceneName,
                 SpawnTick = 0,
                 InitialState = snap.Extra ?? Array.Empty<byte>()
             };
@@ -207,7 +260,8 @@ namespace InariOnline.Game.Coop
 
         public static void OnGuestSpawn(EntitySpawnMsg msg)
         {
-            if (msg == null) return;
+            if (msg == null || !AvatarStateUtil.TryGetActiveGameplayScene(Singleton<GameManager>.Instance, out var root) ||
+                !string.Equals(root.SceneName, msg.SceneId, StringComparison.Ordinal)) return;
             CoopLog.I($"[EntitySync] 客人收到实体生成：#{msg.EntityId} 原型={msg.Archetype} key={msg.PrefabKey}");
             try { OnGuestEntitySpawned?.Invoke(msg); } catch (Exception) { }
         }
@@ -286,14 +340,10 @@ namespace InariOnline.Game.Coop
 
         public static void ApplyGuestSnapshot(Snapshot snap)
         {
-            ApplyGuestSnapshot(snap, CurrentSceneHash());
-        }
-
-        public static void ApplyGuestSnapshot(Snapshot snap, uint localSceneHash)
-        {
             if (snap == null) return;
             if (CoopRuntime.Role != CoopNetRole.Guest || !CoopRuntime.InSession ||
-                !CoopEntityBalancePolicy.SameScene(localSceneHash, snap.SceneHash))
+                !AvatarStateUtil.TryGetActiveGameplayScene(Singleton<GameManager>.Instance, out var root) ||
+                !CoopEntityBalancePolicy.SameScene(AvatarStateUtil.HashScene(root.SceneName), snap.SceneHash))
             {
                 ClearGuestState();
                 return;
@@ -301,7 +351,9 @@ namespace InariOnline.Game.Coop
 
             try
             {
-                if (_guestSceneHash != 0u && _guestSceneHash != snap.SceneHash) ClearGuestState();
+                var scene = root.gameObject.scene;
+                if (_guestSceneHash != 0u && (_guestSceneHash != snap.SceneHash || _guestScene != scene)) ClearGuestState();
+                _guestScene = scene;
                 _guestSceneHash = snap.SceneHash;
                 var list = snap.Entities ?? Array.Empty<EntitySnapshot>();
                 for (int i = 0; i < list.Length; i++)
@@ -392,7 +444,7 @@ namespace InariOnline.Game.Coop
             if (binding.SceneHash != _guestSceneHash) return false;
             if (!CoopEntityBalancePolicy.MatchesEntityIdentity(binding.Archetype, entity.Archetype,
                 info.PrototypeId, binding.PrototypeId, 0f, 0f)) return false;
-            return IsCandidateInScene(binding.Puppet, _guestSceneHash) && IsCandidateType(binding.Puppet, info.IsBoss);
+            return IsInScene(binding.Puppet, _guestScene) && IsCandidateType(binding.Puppet, info.IsBoss);
         }
 
         private static WeaktableCharacterInGameEntity FindMatchingPuppet(ReplicatedEntityInfo info, float x, float y)
@@ -420,7 +472,7 @@ namespace InariOnline.Game.Coop
             ref WeaktableCharacterInGameEntity best, ref float bestDistance)
         {
             if (candidate == null || _puppetBound.Contains(candidate) || !candidate.gameObject.activeInHierarchy) return;
-            if (!IsCandidateInScene(candidate, _guestSceneHash) || !IsCandidateType(candidate, info.IsBoss)) return;
+            if (!IsInScene(candidate, _guestScene) || !IsCandidateType(candidate, info.IsBoss)) return;
             float dx = candidate.transform.position.x - x;
             float dy = candidate.transform.position.y - y;
             float distance = dx * dx + dy * dy;
@@ -438,15 +490,8 @@ namespace InariOnline.Game.Coop
             return isBoss ? candidate is BossInGameEntity : candidate is EnemyInGameEntity;
         }
 
-        private static bool IsCandidateInScene(WeaktableCharacterInGameEntity candidate, uint sceneHash)
-        {
-            if (candidate == null || candidate.gameObject == null || sceneHash == 0u) return false;
-            string name = candidate.gameObject.scene.IsValid() ? candidate.gameObject.scene.name : string.Empty;
-            uint candidateHash = AvatarStateUtil.HashScene(name);
-            if (candidateHash == 0u || string.Equals(name, AvatarStateUtil.PersistableSceneName, StringComparison.Ordinal))
-                candidateHash = CurrentSceneHash();
-            return candidateHash == sceneHash;
-        }
+        internal static bool IsInScene(InGameEntity entity, Scene scene) =>
+            entity != null && scene.IsValid() && entity.gameObject.scene == scene;
 
         private static PuppetBinding CaptureAndDisable(WeaktableCharacterInGameEntity puppet, uint sceneHash, ushort archetype, uint prototypeId)
         {
@@ -459,6 +504,18 @@ namespace InariOnline.Game.Coop
                 Ai = GetAiBehaviour(puppet, archetype == ArchetypeBoss)
             };
             original.AiEnabled = original.Ai != null && original.Ai.enabled;
+            var body = puppet is EnemyInGameEntity enemy ? enemy.EnemyStateMachine?.Collision2D?.Collider2D :
+                (puppet as BossInGameEntity)?.Blackboard?.Collision2D?.Collider2D;
+            if (body != null && body.enabled)
+            {
+                var bounds = body.bounds;
+                if (bounds.extents.x > 0f && bounds.extents.y > 0f)
+                {
+                    original.KunaiBody = body;
+                    original.KunaiBodyCenter = body.transform.InverseTransformPoint(bounds.center);
+                    original.KunaiBodyHalfSize = bounds.extents;
+                }
+            }
             original.Colliders = puppet.GetComponentsInChildren<Collider2D>(true);
             original.ColliderEnabled = new bool[original.Colliders.Length];
             for (int i = 0; i < original.Colliders.Length; i++)
@@ -550,6 +607,7 @@ namespace InariOnline.Game.Coop
         {
             var ids = new List<uint>(_puppets.Keys);
             for (int i = 0; i < ids.Count; i++) ReleasePuppet(ids[i]);
+            _puppetBound.Clear();
             var released = new List<uint>(_releasedPuppets.Keys);
             for (int i = 0; i < released.Count; i++)
             {
@@ -559,6 +617,7 @@ namespace InariOnline.Game.Coop
             _guestEntities.Clear();
             _guestInfo.Clear();
             _guestDead.Clear();
+            _guestScene = default;
             _guestSceneHash = 0u;
             _lastLoggedGuest = -1;
         }
@@ -570,6 +629,7 @@ namespace InariOnline.Game.Coop
             _hostEntities.Clear();
             _hostKunaiAnchors.Clear();
             _hostSeenThisTick.Clear();
+            _hostScene = default;
             HostEnemyCount = 0;
             HostBossCount = 0;
             HostLastCollected = 0;
@@ -599,21 +659,5 @@ namespace InariOnline.Game.Coop
             return hash == 0u ? 1u : hash;
         }
 
-        private static string CurrentSceneName()
-        {
-            try
-            {
-                var gm = Singleton<GameManager>.Instance;
-                string name = AvatarStateUtil.GetCurrentSceneName(gm);
-                if (!string.IsNullOrEmpty(name)) return name;
-            }
-            catch (Exception) { }
-            try { return SceneManager.GetActiveScene().name ?? string.Empty; } catch (Exception) { return string.Empty; }
-        }
-
-        private static uint CurrentSceneHash()
-        {
-            return AvatarStateUtil.HashScene(CurrentSceneName());
-        }
     }
 }

@@ -452,6 +452,64 @@ namespace InariOnline.Tests
         private static byte[] Encode(byte playerId, uint streamId, ushort seq, byte sample) =>
             new VoicePacket { Sender = playerId, StreamId = streamId, Seq = seq, FrameId = seq, Payload = new[] { sample } }.Encode();
 
+        [Fact]
+        public void CaptureWatchdogRequiresContinuousNoDataAndRestartsWithFreshSamples()
+        {
+            var watchdog = new VoiceCaptureWatchdog();
+            Assert.False(watchdog.ObserveNoData(10));
+            Assert.False(watchdog.ObserveNoData(14.9));
+            watchdog.Reset();
+            Assert.False(watchdog.ObserveNoData(20));
+            Assert.False(watchdog.ObserveNoData(24.9));
+            Assert.True(watchdog.ObserveNoData(25));
+            watchdog.Reset();
+            Assert.False(watchdog.ObserveNoData(27));
+        }
+
+        [Fact]
+        public void MutingClearsSpeakingAndDropsOldFramesImmediatelyAndAfterUnmute()
+        {
+            var receive = new VoiceReceiveSession<TestPlayback>();
+            receive.SetPeer(new VoicePeerInfo(2, 10, 222));
+            receive.SetEnabled(true);
+            var peer = receive.GetPeer(2);
+            Assert.True(receive.Receive(1, Encode(2, 10, 1, 7), 0, 40, out _));
+            receive.Tick(40, (_, _) => { });
+            Assert.True(peer.IsSpeaking(40));
+            Assert.True(receive.Receive(1, Encode(2, 10, 2, 8), 45, 40, out _));
+
+            receive.SetMuted(2, true);
+            Assert.False(peer.IsSpeaking(45));
+            Assert.False(receive.Receive(1, Encode(2, 10, 3, 9), 46, 40, out _));
+            receive.Tick(86, (_, _) => Assert.Fail("muted frames reached playback"));
+
+            receive.SetMuted(2, false);
+            Assert.False(receive.Receive(1, Encode(2, 10, 3, 9), 87, 40, out _));
+            Assert.True(receive.Receive(1, Encode(2, 10, 4, 10), 88, 40, out _));
+            var decoded = new List<byte[]>();
+            receive.Tick(128, (_, data) => decoded.Add(data));
+            Assert.Equal(new byte[] { 10 }, Assert.Single(decoded));
+            Assert.True(peer.IsSpeaking(128));
+        }
+
+        [Fact]
+        public void ClosingReplacedPcmDuringOutputChangeSilencesItAndNewRateStartsEmpty()
+        {
+            var previous = new VoicePcmBuffer(8000, 48000);
+            var replacement = new VoicePcmBuffer(8000, 44100);
+            var samples = new byte[] { 0, 64, 0, 64, 0, 64 };
+            previous.Enqueue(samples, samples.Length);
+            previous.Close();
+            var output = new float[128];
+            previous.Read(output, 1, 1f);
+            Assert.All(output, sample => Assert.Equal(0f, sample));
+            replacement.Read(output, 1, 1f);
+            Assert.All(output, sample => Assert.Equal(0f, sample));
+            replacement.Enqueue(samples, samples.Length);
+            replacement.Read(output, 1, 1f);
+            Assert.True(output[0] > 0);
+        }
+
         private sealed class TestPlayback : IDisposable
         {
             public int DisposeCount { get; private set; }

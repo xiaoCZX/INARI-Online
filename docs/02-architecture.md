@@ -173,7 +173,7 @@ public interface ISteamGateway {
 | `io_mod` | 房主 | `0.1.0` | 模组版本（仅提示，兼容性以 `io_proto` 与 `io_game` 为准） |
 | `io_game` | 房主 | `a1b2c3d4` | 游戏程序集构建哈希（M0 定义，取主程序集 MVID 或文件哈希前 8 位） |
 | `io_mode` | 房主 | `coop` | 玩法模式；为未来扩展保留 |
-| `io_state` | 房主 | `lobby` / `loading` / `playing` | 会话阶段 |
+| `io_state` | 房主 | `lobby` / `loading` / `playing` / `closed` | 会话阶段 |
 | `io_join` | 房主 | `1` / `0` | 是否接受新成员；0 时同时 `SetLobbyJoinable(false)` |
 | `io_max` | 房主 | `2` | 最大玩家数（含房主），2–4，和 Steam 大厅容量一致 |
 | `io_host` | 房主 | `7656119...` | 当前已发布房主的 SteamID |
@@ -199,7 +199,8 @@ public interface ISteamGateway {
 **搜索（客人）**
 
 1. `AddRequestLobbyListStringFilter("io_proto", ProtoVersion, EqualTo)`、`io_mode=coop`、`io_join=1`；**不按 `io_state` 过滤**，这样处于 `playing` 且安全态（允许迟到加入）的大厅也能出现，并在列表里标注“游戏中”；`AddRequestLobbyListFilterSlotsAvailable(1)`；`AddRequestLobbyListResultCountFilter(50)`；距离过滤先用 Worldwide，后续可加 Near。排序时 `lobby` 状态优先于 `playing`。
-2. 拿到列表后逐个读 `GetLobbyData`，按 `io_game` 分组展示；不兼容的条目标灰并说明原因（协议/游戏版本不一致）。
+2. 回调返回后再次读取阶段和 `io_join`，展示仍可加入的公开房间。进入 Steam 大厅后，邀请、加入码和搜索条目统一重查入口。房主在隧道与会话准入两处复核。
+3. 大厅阶段为 `lobby/1`，加载阶段为 `loading/0`。游戏中为 `playing`，入口随加载、BOSS 战和过场切换。回到大厅恢复 `lobby/1`。房主每秒核对 Steam 元数据并重试入口写入。
 
 **加入（客人）**
 
@@ -226,15 +227,16 @@ public interface ISteamGateway {
                                    └── Error ◄──┴── Rejected/Timeout ─┴── Disconnected ──► Reconnecting（限时）
 ```
 
-状态只由 `SessionController` 修改；UI 订阅状态变化事件。每个状态有超时（创建 15 s、加入 15 s、SNS 连接 20 s、LiteNetLib 握手 10 s、加载 60 s）。
+会话阶段由 `HostSession` 和 `ClientSession` 管理。创建和 Steam 大厅加入各有 15 s 期限，会话加载期限为 60 s。隧道建连按 §5.3 分阶段计时。
 
 ### 4.6 房主移交
 
-1. 原房主从当前已通过会话准入且仍在 Steam 大厅的客人中按 P1 → P2 → P3 选择继任者。原房主暂停新接入并写入 `io_handoff`，通过现有 `HostMigrating` 消息发送准备记录的摘要。继任者以该次移交的 nonce 确认准备就绪。客人切换隧道时清除当前回合的玩法和语音状态。
+1. 原房主从当前已通过会话准入且仍在 Steam 大厅的客人中按 P1 → P2 → P3 选择继任者。原房主暂停接入并写入 `io_handoff`，通过 `HostMigrating` 和自己的 Steam 成员数据 `io_handoff_ready` 发布准备记录摘要。继任者以该次移交的 nonce 确认准备就绪。仍在大厅等待审批的成员也可核验原房主的摘要。
 2. 原房主调用 `SetLobbyOwner` 并等待 Steam 确认。继任者取得所有权后启动 SNS 和 LiteNetLib 监听，核验并发布继承的容量、规则、密码和踢出名单。`io_epoch` 最后提交。
-3. 原房主看到已验证的新代次后才离开。等待重连的客人核验 Steam owner、原 nonce 和新 nonce 以及大厅元数据。新房主在原房主离开后恢复加入入口。
-4. 所有权转交遭拒或发布失败时，原房主留在房间。继任者尝试退回所有权，原房主恢复原代次和加入状态。客人等待超时会看到明确的失败提示。
-5. 普通重连失败时继续提示连接故障。Steam 确认所有权变化、房间关闭或原房主离开后，客人才进入迁移检测。强退时若没有已验证的移交，客人等待超时后退房。
+3. 客人核验 Steam owner、新旧代次和大厅元数据，清除旧回合状态，在新代次重新握手。当前密码校验值与本地凭据失配时，客人在原 Steam 大厅内重新输入密码。踢出名单随房间保留，待审批成员以新请求重新申请。
+4. 原房主等客人确认已观察到新代次，最多等待 5 s 后离开。新房主在原房主离开或 5 s 宽限到期后按大厅阶段开放入口。入口写失败时，新房主可操作房间，后台继续修复入口。
+5. 准备、提交和恢复分别有 8 s、12 s 和 6 s 的期限。继任者失败时尝试归还所有权。继任者消失后，Steam 指定的剩余 owner 可在原房主仍在场时归还所有权。原房主经核验后恢复旧代次和当前阶段。恢复失败时各端结束等待并提示，实际 owner 可关闭遗留入口。
+6. 普通断线继续尝试重连。没有移交记录的强退由 Steam 确认后开始 15 s 等待，超时后客人回标题并退出大厅。
 
 ---
 
@@ -275,12 +277,13 @@ public interface ISteamGateway {
   - `FindingRoute` / `Connecting` → UI 显示“正在与房主建立 P2P 连接…”，等待 ICE/中继协商。
   - `Connected` → 客人发送 `PumpHello`（可靠，泳道 0）。
   - `ClosedByPeer` / `ProblemDetectedLocally` → 清除追踪并调用 `CloseConnection` 释放句柄，触发上层断线流程。
+- 客人 Pump 对 SNS 建连、Pump Hello 和收到 Welcome 后的 LNL/会话准入分别计时 12 s、5 s、12 s。收到 `JoinAccepted` 后结束建连计时。
 - 发送数据报统一用 `Unreliable | NoNagle | NoDelay`（`UnreliableNoDelay`），泳道 0；握手用 `Reliable | NoNagle`，泳道 0。
 - 连接质量：每秒取一次 `GetConnectionRealTimeStatus`，记录 RTT、丢包、是否中继（`relayed`）、远端 POP；显示在大厅 HUD 与诊断面板。
 
 ### 5.4 隧道握手
 
-应用协议 v25 使用 Pump v3。`PumpHello` 布局为 `magic("IOP1") | type=0x01 | pumpVersion(u16) | lobbyId(u64) | sessionNonce(u64) | clientNonce(u64) | gameFingerprintTag(8 bytes) | modVersionLen(u8)+utf8 | proofLen(u8)+proof`。密码校验值长度为 0 或 8 字节。
+应用协议 v27 使用 Pump v3。`PumpHello` 布局为 `magic("IOP1") | type=0x01 | pumpVersion(u16) | lobbyId(u64) | sessionNonce(u64) | clientNonce(u64) | gameFingerprintTag(8 bytes) | modVersionLen(u8)+utf8 | proofLen(u8)+proof`。密码校验值长度为 0 或 8 字节。
 
 `PumpWelcome`：`magic | type=0x02 | playerId(u8) | pumpToken(16 bytes) | hostTick(u32)`。
 `PumpReject`：`magic | type=0x03 | reasonCode(u8) | messageLen(u16)+utf8`。
@@ -398,8 +401,13 @@ netManager.Connect("127.0.0.1", listenPort, pumpTokenHex); // key 用于房主 L
 | 0x19 | Kick | H→C | `playerId, reason` |
 | 0x1A | SessionEnd | H→C | `reason`（房主正常结束） |
 | 0x1B | StateSyncRequest | C→H | `roundId` |
+| 0x66 | CutsceneSync | H→C | `action:u8, roundId:u32, syncId:u32, key`，Waiting／Ready 追加 `triggeredCount:u8, expectedCount:u8, remainingMs:u16` |
 | 0x67 | ChatSend | C→H | 玩家原文 `text` |
 | 0x68 | ChatBroadcast | H→C | `sender, text`，玩家号须在 0–3 内 |
+| 0x6A | CutsceneTrigger | C→H | `roundId, syncId, playbackConfirmed, key` |
+| 0x6C | PlayerPresence | C→H | `roundId, inGame, inSave` |
+| 0x6E | RespawnPointActivated | 双向 | `playerId, index, x, y, sceneName, roundId, poseSequence, checkpointId` |
+| 0x6F | CatchUpState | H→C | `selfIndex, activeIndex, gap, remainingUses, forceRemainingMs, flags, roundId` |
 | 0x75 | HostMigrating | H→C | `nextHostSteamId, reason`（移交准备记录摘要） |
 | 0x76 | TeamRespawn | H→C | `roundId, generation, deathId` |
 | 0x77 | ShurikenFx | 双向 | `owner:u8, kind:u8, combatStamp(6×u32), x/y/angle/speed/range/endX/endY:float32, visualId:u64, entityId:u32, z/anchorX/anchorY/anchorAngle:float32` |
@@ -414,7 +422,7 @@ netManager.Connect("127.0.0.1", listenPort, pumpTokenHex); // key 用于房主 L
 
 `ShurikenFx` 的 `Kind` 取值为 `0 Throw`、`1 Dash`、`2 Stick`、`3 Remove`。`VisualId` 为 `uint64`，Kind=0/2/3 必须非零，Kind=1（Dash）固定为 0。`EntityId` 为 `uint32` 的房主快照实体 ID，Kind=2 可携带实体锚点；`Z`、`AnchorX`、`AnchorY` 和 `AnchorAngle` 均为 `float32`。世界锚点使用 `EntityId=0`，实体锚点只用于 Stick。
 
-协议 v25 的 `SystemChat` 在可靠有序的 Control 通道上发给已加入的客人。键长为 1–128 字节，字符限 `[A-Za-z0-9_.-]`。每条最多 4 个 UTF-8 参数，每项最多 128 字节。客人限收每秒 10 条，最多突发 10 条。收到的键和参数数量与系统模板表匹配时，留言板按当前语言渲染。缺少本地译文时回退到可用词表，未知模板显示通用提示。客人不能发送系统留言，`ChatBroadcast` 拒绝 v23 的系统发送者 255。
+协议 v27 的 `SystemChat` 在可靠有序的 Control 通道上发给已加入的客人。键长为 1–128 字节，字符限 `[A-Za-z0-9_.-]`。每条最多 4 个 UTF-8 参数，每项最多 128 字节。客人限收每秒 10 条，最多突发 10 条。收到的键和参数数量与系统模板表匹配时，留言板按当前语言渲染。缺少本地译文时回退到可用词表，未知模板显示通用提示。客人不能发送系统留言，`ChatBroadcast` 拒绝 v23 的系统发送者 255。
 
 **LiteNetLib 通道 1 · Events（可靠有序）**
 
@@ -453,9 +461,9 @@ netManager.Connect("127.0.0.1", listenPort, pumpTokenHex); // key 用于房主 L
 |---|---|---|---|
 | 0x40 | Ping | Control | `clientSendTimeMs` |
 | 0x41 | Pong | Control | 回显 + 房主时间（仅诊断，不替代 SNS 统计） |
-| 0x50 | RejoinRequest | Control | `rejoinToken(16), lastSnapshotSeq`（M7） |
-| 0x51 | RejoinAccepted | Control | 复用 JoinAccepted 结构 + `rejoined(bool)` + `graceRemainingSec`（M7） |
-| 0x52 | RejoinRejected | Control | `reason`（InvalidToken / Expired / SceneChanged / SessionEnded）（M7） |
+| 0x50 | RejoinRequest | Control | v27 预留 |
+| 0x51 | RejoinAccepted | Control | v27 预留 |
+| 0x52 | RejoinRejected | Control | v27 预留 |
 
 ### 6.3 Snapshot 结构
 
@@ -596,6 +604,7 @@ if |e| > 2.0 单位（严重偏差/瞬移）: 硬纠正到权威位置并清空�
 ### 7.6 断线检测与重连（概要，细节见 M7 SOP）
 
 - SNS 关闭或 LNL 超时都会触发清理。传输断开后客人在同一 Steam 大厅中重新握手和加入，房主重新分配连接代次。
+- v27 的 `RejoinToken` 为预留字段。进程重启后按普通加入流程处理，重新核验入口、密码和审批。
 - 房主按 SteamID 保存同场景的断线位置。输入、姿态、标记和语音流按断开的连接清理，客人重新加入后接收当前基线。
 - 房主离开由 Steam 状态确认，移交流程见 §4.6。
 
@@ -670,9 +679,9 @@ internal static class Patch_GetMove {
 
 ---
 
-## 9. 游戏规则与流程（v1 默认值；与 `InariOnline.Core/Rules` 实现一致）
+## 9. 游戏规则与流程
 
-> 规则以 `RespawnRuleEngine`、`MarkOwnershipTracker`、`KunaiRegistry`、`CoopBalanceOptions` 的纯逻辑实现为准，均有单元测试；游戏内执行（Hub 触发、死亡接管、传送、怪物数值应用）尚未接入，见 `docs/05-implementation-status.md`。
+`InariOnline.Core/Rules` 提供规则逻辑，游戏适配与会话运行时负责接入原生事件和下发房主状态。[实现与验证记录](05-implementation-status.md)
 
 ### 9.1 规则总表
 
@@ -693,7 +702,7 @@ internal static class Patch_GetMove {
 
 ### 9.2 死亡、观战、复活与追赶传送
 
-- **重生点编号**从 0 开始。房主根据场景、附近的新鲜姿态和原生存档点校验激活上报，以场景和原生坐标为全局标识。每次首次确认发放下一个编号，重访沿用原编号。
+- **重生点编号**从 0 开始。房主核对客人当轮的在场状态、场景、检查点标识和近期附近姿态，优先采用已知原生存档点坐标。房主尚未加载目标场景时，可采用合法可加载场景中通过校验的上报坐标。检查点以场景与规范化坐标为全局标识，首次确认发放下一个编号，重访沿用原编号。客人在匹配姿态仍可用时每约 0.5 秒重试上报，最长 8 秒，收到匹配的房主检查点通知后停止重试。
 - **模式 1（观战）**。死亡后等待队伍确认新检查点。全体在场玩家都播完死亡动画且原版回调就绪时，房主按该回合和全灭代次通知各端在各自上一重生点复活。暂停和切图期间保留在场资格，回标题或离房移出等待集合。
 - **模式 2（默认，上一重生点复活）**：
   - 死亡 → `等待 = 惩罚.Enabled ? min(Max, Base + Increment × (本次重生点周期内第几次死亡 − 1)) : 0`，倒计时结束回到**本机上一处重生点**；死亡计数只在激活新重生点时清零。
@@ -701,11 +710,12 @@ internal static class Patch_GetMove {
   - Boss 战中不单独中途复活（规则与实现见 M7；全灭走 `OnTeamWipeRestart`）。
   - 故事模式魂片机制照常：魂片在外的玩家不进入普通等待，由 `SoulRecovered` 复活；`RespawnRuleEngine` 之外由宿主事件协调。
 - **追赶传送**：
-  - 条件：功能开启、玩家存活、`差距 = 最新激活的重生点编号 − 玩家所在重生点编号 ≥ GapThreshold(2)`、剩余次数 > 0。
+  - 房主已记录目标检查点，且功能开启、玩家在场存活、`差距 = 最新重生点编号 − 玩家所在重生点编号` 达到 `GapThreshold`（默认 2）并有可用额度时，才允许主动追赶。
+  - 客人通过可靠 Control 上报 `PlayerPresence`，变化时立即发送，稳定时每秒补发。`InSave` 表示参与当前回合，切场景和暂停期间保留。`InGame` 控制代理显示与战斗参与。房主在 InGame 会话内每 0.25 秒计算各已加入客人的 `CatchUpState`，状态变化时发送，稳定时约每 2 秒重发。房主 HUD 直接用本地计算结果，客人 HUD 使用房主下发的状态。
   - 主动传送（`TryCatchUpTeleport`）：预留最新检查点为目的地，验证落地后消耗 1 次额度（PerHour 记入滚动窗口；PerSave 累加，`ResetPerSaveUses` 重置）。
   - 传送失败、回退和超时释放预留。重连与迟到加入走各自的存档和位置恢复流程。
   - 强制传送（`ForceTeleportEnabled`）：`差距 > ForceGapThreshold(3)` 时由 `OnRespawnPointActivated` 启动 `ForceCountdownSeconds` 倒计时；`Update(now)` 归零后强制传送并返回 `ForcedTeleports`（不消耗额度）。差距回落到阈值内、玩家死亡/复活、主动传送、新点激活均会取消或重算倒计时。HUD 应显示倒计时。
-  - 游戏内执行：主动传送/强制传送通过 `PlayerStateMachine.OnTeleport`（或场景切换）尝试抵达最新验证检查点的重生坐标，HUD 显示操作和倒计时。
+  - 主动和强制传送都尝试在最新检查点安全落地。HUD 随 `LocalInGameplay` 检查实际活动关卡，显示差距、可用次数或强制倒计时。`[CatchUp]` 记录在场和追赶状态变化，`[Rules]` 记录新检查点，`[Gather]` 记录跨场景落地或回退。
 
 ### 9.3 苦无与记号归属
 
@@ -713,9 +723,9 @@ internal static class Patch_GetMove {
 - 房主从伤害对象解析攻击者。攻击者拥有至少一层记号时可以引爆全部层数；消费在原生成功重置后提交。超时和阶段切换的原生重置同样清理归属。
 - 投掷特效读取原生苦无预制件的精灵，在独立的显示对象池播放。闪现只上报本次成功调用的起止点。
 
-#### 战斗与回合消息（v25）
+#### 战斗与回合消息（v27）
 
-- `GameBuildCatalog.ProtocolVersion` 统一驱动大厅公告、加入握手和规则解码门禁。v23 及其他协议版本会被 v25 会话的版本门禁拒绝。布尔字段只接受 0 和 1，控制与事件消息必须完整消费对应负载。
+- `GameBuildCatalog.ProtocolVersion` 统一驱动大厅公告、加入握手和规则解码门禁。较早协议的客户端会被 v27 会话的版本门禁拒绝。布尔字段只接受 0 和 1，控制与事件消息必须完整消费对应负载。
 - `GatherRequest`、`BossGoRequest`、`CatchUpRequest`、`StateSyncRequest` 和 `StorySyncAck` 的负载为一个 `u32` 回合号。召集响应、邀请、结果、状态也带回合号。
 - 网络时钟使用 Unity 的非缩放时间。房主按固定网络步长推进，每帧最多补 8 步并合并快照发送；客人每帧最多采一个新输入，保留发送间隔的小数余量。
 
@@ -732,13 +742,15 @@ internal static class Patch_GetMove {
 
 ### 9.5 检查点、关卡与 Boss
 
-- 检查点（Hub）：房主原生激活后映射为下一个重生点编号，并驱动 9.2 的规则；激活状态进入后续基线（迟到/重连玩家从最新检查点出生）。
+- 房主记录本机激活和通过校验的客人上报，检查点序号用于计算死亡与追赶规则。迟到加入与重连各自走进档和位置恢复流程。
 - 关卡切换、Boss 房门、Boss 击败后的出口开启：均由房主原生流程触发对应事件；客人只播放表现。
 - Boss 阶段/计时器/场地机关：阶段切换和机关生成走可靠事件；连续状态（位置、HP、计时）进快照；Boss 战/过场/加载期间 `io_join=0`。
 
 ### 9.6 过场与暂停
 
-- 过场开始/结束：`GameEvent: CutsceneStarted/CutsceneEnded`；期间屏蔽输入，快照可降频。v1 只有房主可发起跳过，广播 `CutsceneSkipped`。
+- 开启「全员共同剧情」时，拦截对应的 Timeline 播放请求。房主按场景和剧情标识维护等待集合，等待房主和该段剧情开始等待时已加入的客人触发。客人通过 `CutsceneTrigger` 上报触发，房主在可靠有序的 Control 通道上约每 0.5 秒发布 `CutsceneSync` 的 `Waiting=1` 或 `Ready=2`，附带触发人数、期望人数和剩余毫秒。
+- 全员在 15 秒的触发窗口内到齐后进入独立的播放窗口。房主确认本地 Timeline 已开始后发 `Play=0`，客人按 `SyncId` 确认实际播放。播放指令可在后续最长 20 秒内重试。触发超时发 `TriggerTimedOut=4`，清理或播放等待到期发 `Release=3`，各端放行已有的本地触发。
+- 右下角 HUD 使用当前场景中最早截止的等待状态。客人按半程 RTT 校准倒计时。等待、准备播放、实际播放和触发超时由本地词表渲染，`[Cutscene]` 记录等待开始、进度变化、播放确认与超时放行。切场景、规则关闭、离场和回合切换清理对应 HUD。[剧情、死亡与检查点](gameplay-rules-v21.md)
 - 暂停：`ClientAuthorityGate` 阻止客人本地把 `Time.timeScale` 设为 0 或触发原生暂停冻结；会话中不暂停世界，菜单 UI 仍可打开。若游戏用自定义时间字段而非 `Time.timeScale`，同样处理。
 
 ---
@@ -767,7 +779,7 @@ UI 只调用 `SessionController` 与 `LobbyService` 的接口，不直接操作 
 1. 联机会话处于 `Loading` 或 `InGame` 时开启语音，按住说话键（默认 `V`）启动 `StartVoiceRecording()`。
 2. 每帧调用 `GetVoice` 取压缩数据。松开说话键后调用 `StopVoiceRecording()`，继续读到录音结束。关闭开关或结束本轮时丢弃尾音。
 3. 大于 900 字节的压缩块按 900 字节切分。完整帧使用 LNL 通道 6 的 `Sequenced` 队列，分片使用同一通道的 `ReliableUnordered` 队列，重传与完整帧的发送独立。可靠发送窗口外每连接最多保留 32 个待发分片。
-4. 联机协议 v25 使用语音包版本 2。客户端须使用联机协议 v25 才能加入。小端布局为 `version:u8 kind:u8 flags:u8 sender:u8 frameId:u64 seq:u16 fragIndex:u16 fragCount:u16 payloadLen:u16 streamId:u32 payload`。
+4. 联机协议 v27 使用语音包版本 2。客户端须使用联机协议 v27 才能加入。小端布局为 `version:u8 kind:u8 flags:u8 sender:u8 frameId:u64 seq:u16 fragIndex:u16 fragCount:u16 payloadLen:u16 streamId:u32 payload`。
 
 ### 11.2 转发拓扑
 
@@ -819,11 +831,10 @@ UI 只调用 `SessionController` 与 `LobbyService` 的接口，不直接操作 
 | `Network.Prediction` | `true` | 客人本地移动预测 |
 | `Network.CorrectionHalfLifeMs` | `100` | 纠偏衰减半衰期 |
 | `Network.HardSnapDistance` | `2.0` | 超过则硬纠正 |
-| `Network.DisconnectGraceSeconds` | `60` | 重连保留槽位时间 |
 | `Transport.Mtu` | `1024` | LNL MTU，不随意外改 |
 | `Transport.PumpThreaded` | `true` | 泵使用后台线程；关闭则主线程轮询（排障用） |
 | `Lobby.Visibility` | `FriendsOnly` | `FriendsOnly` / `Public` |
-| `Lobby.AllowLateJoin` | `true` | 游戏中是否接受迟到加入（仅安全态） |
+| `Lobby.AllowLateJoin` | `true` | 房间创建策略。游戏中仅在安全态开放新加入 |
 | `Rules.DeathMode` | `RespawnAtLastRespawnPoint` | 死亡模式（2 默认 / 1 观战到新点） |
 | `Rules.DeathPenalty.*` | `Enabled=true, Base=3, Increment=2, Max=30` | 模式 2 死亡惩罚 |
 | `Rules.CatchUp.Enabled` | `true` | 追赶传送开关 |

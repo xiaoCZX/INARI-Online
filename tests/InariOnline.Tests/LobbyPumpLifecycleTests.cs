@@ -39,6 +39,33 @@ namespace InariOnline.Tests
             Assert.Equal(capacity, room.Session.Rules.MaxPlayers);
         }
 
+        [Theory]
+        [InlineData(9)]
+        [InlineData(10)]
+        [InlineData(11)]
+        public void DelayedSnsRouteAndWelcomeStillReachJoinAccepted(int routeSeconds)
+        {
+            using var room = new Room(2);
+            room.Listener.RouteReady = false;
+            var guest = room.Add(101, autoJoin: true, delayRoute: true);
+            room.Poll();
+            room.Now = routeSeconds;
+            room.Poll();
+            Assert.Equal(ClientPumpState.WaitingForLink, guest.Pump.State);
+
+            room.Listener.RouteReady = true;
+            guest.DelayedLink.SetConnected();
+            room.Poll();
+            Assert.Equal(ClientPumpState.HelloSent, guest.Pump.State);
+            room.Now += PumpProtocol.HelloTimeoutSeconds - 1;
+            Assert.True(room.Now > PumpProtocol.JoinTimeoutSeconds);
+            room.WaitFor(() => guest.Session.State == SessionState.Lobby);
+            room.Now += PumpProtocol.JoinTimeoutSeconds + 1;
+            room.Poll();
+            Assert.Equal(ClientPumpState.Open, guest.Pump.State);
+            Assert.Equal(1, room.Session.JoinedPlayerCount);
+        }
+
         [Fact]
         public void MigrationElectionSkipsSteamOnlyPendingApprovalAndWelcomeOnlyMembers()
         {
@@ -355,9 +382,11 @@ namespace InariOnline.Tests
         {
             private readonly InMemorySnsListener _inner;
             public bool FailNextWelcome;
+            public bool RouteReady = true;
             public TestListener(InMemorySnsListener inner) => _inner = inner;
             public ISnsLink AcceptPending()
             {
+                if (!RouteReady) return null;
                 var link = (InMemorySnsLink)_inner.AcceptPending();
                 if (link != null && FailNextWelcome)
                 {
@@ -428,10 +457,10 @@ namespace InariOnline.Tests
                 return req.FreePlayerId.Value != 0 ? PumpValidationResult.Accept(req.FreePlayerId) : PumpValidationResult.Reject(PumpRejectReason.LobbyFull, "full");
             }
 
-            public Guest Add(ulong steamId, bool autoJoin = false, bool connectLnl = true)
+            public Guest Add(ulong steamId, bool autoJoin = false, bool connectLnl = true, bool delayRoute = false)
             {
                 Members.Add(steamId);
-                var guest = new Guest(steamId, Network.Connect(steamId, HostSteam), (byte)Session.Options.MaxPlayers, autoJoin, connectLnl);
+                var guest = new Guest(steamId, Network.Connect(steamId, HostSteam), (byte)Session.Options.MaxPlayers, autoJoin, connectLnl, delayRoute, () => Now);
                 _guests.Add(guest);
                 return guest;
             }
@@ -457,6 +486,7 @@ namespace InariOnline.Tests
         {
             public readonly ulong SteamId;
             public readonly InMemorySnsLink Link;
+            public readonly DelayedConnectLink DelayedLink;
             public readonly ClientPump Pump;
             public readonly LiteNetTransport Net = new LiteNetTransport();
             public readonly ClientPacketAdapter Adapter;
@@ -464,15 +494,20 @@ namespace InariOnline.Tests
             public readonly StubClientGame Game = new StubClientGame();
             public NetPeer Peer { get; private set; }
 
-            public Guest(ulong steamId, InMemorySnsLink link, byte maxPlayers, bool autoJoin, bool connectLnl)
+            public Guest(ulong steamId, InMemorySnsLink link, byte maxPlayers, bool autoJoin, bool connectLnl, bool delayRoute, Func<double> now)
             {
                 SteamId = steamId;
                 Link = link;
-                Pump = new ClientPump(link, new PumpHello { ClientNonce = steamId });
+                if (delayRoute) DelayedLink = new DelayedConnectLink(link);
+                Pump = new ClientPump((ISnsLink)DelayedLink ?? link, new PumpHello { ClientNonce = steamId }, now);
                 Net.StartClient();
                 Pump.AttachLiteNet(new IPEndPoint(IPAddress.Loopback, Net.LocalPort));
                 Adapter = new ClientPacketAdapter(Net, Pump);
-                if (autoJoin) Session = new ClientSession(Adapter, Game, new ClientOptions { ClientNonce = steamId, ExpectedMaxPlayers = maxPlayers });
+                if (autoJoin)
+                {
+                    Session = new ClientSession(Adapter, Game, new ClientOptions { ClientNonce = steamId, ExpectedMaxPlayers = maxPlayers });
+                    Session.Joined += Pump.CompleteJoin;
+                }
                 if (connectLnl) Pump.Opened += (_, token) => Peer = Net.Connect("127.0.0.1", Pump.ListenPort, token);
             }
 
