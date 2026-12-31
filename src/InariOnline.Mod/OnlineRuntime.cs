@@ -1593,7 +1593,11 @@ namespace InariOnline.Mod
             if (state.Fingerprint == null) return;
             try
             {
-                SteamGateway.LogSink = msg => InariOnlinePlugin.Log.LogInfo(msg);
+                SteamGateway.LogSink = msg =>
+                {
+                    if (msg?.StartsWith("[Lobby] 搜索完成，", StringComparison.Ordinal) == true) InariOnlinePlugin.Log.LogDebug(msg);
+                    else InariOnlinePlugin.Log.LogInfo(msg);
+                };
                 InariOnline.Game.Coop.EntitySyncRuntime.Log = msg => InariOnlinePlugin.Log.LogInfo(msg);
                 InariOnline.Game.Coop.EntitySyncRuntime.OnHostEntitySpawned = spawn =>
                 {
@@ -2208,7 +2212,7 @@ namespace InariOnline.Mod
                     HostBroadcastSystemChat(key);
                 }
             };
-            _hostSession.BaselineSent += (pid, id) => InariOnlinePlugin.Log.LogInfo($"[Session] 已向 P{pid} 下发基线 #{id}");
+            _hostSession.BaselineSent += (pid, id) => InariOnlinePlugin.Log.LogDebug($"[Session] 已向 P{pid} 下发基线 #{id}");
             _hostSession.BaselineSendFailed += (pid, err) => InariOnlinePlugin.Log.LogWarning($"[Session] P{pid} 基线发送失败：{err}");
             _hostSession.StorySyncFailed += (pid, err) => InariOnlinePlugin.Log.LogWarning($"[StorySync] P{pid} 同步失败，将重试：{err}");
             _hostSession.PlayerLoadFailed += (pid, reason) => InariOnlinePlugin.Log.LogWarning($"[Session] P{pid} 加载失败：{reason}");
@@ -2397,15 +2401,8 @@ namespace InariOnline.Mod
             _clientTransport.StartClient();
             _clientPump.AttachLiteNet(new IPEndPoint(IPAddress.Loopback, _clientTransport.LocalPort));
             _clientTransport.PeerConnected += OnClientLiteNetConnected;
-            _clientTransport.PacketReceived += (peer, channel, data) =>
-            {
-                // 高频通道（快照/语音/姿态）降到 Debug 级别，避免刷屏干扰日志排查；控制/事件/基线仍保留 Info
-                string msg = $"[Tunnel] 客人收到数据：channel={channel} bytes={data.Length}";
-                if (channel == TransportChannel.Snapshots || channel == TransportChannel.Voice || channel == TransportChannel.Avatar)
-                    InariOnlinePlugin.Log.LogDebug(msg);
-                else
-                    InariOnlinePlugin.Log.LogInfo(msg);
-            };
+            _clientTransport.PacketReceived += (_, channel, data) =>
+                InariOnlinePlugin.Log.LogDebug($"[Tunnel] 客人收到数据：channel={channel} bytes={data.Length}");
 
             // 会话层（M4）
             _clientAdapter = new ClientPacketAdapter(_clientTransport, _clientPump);
@@ -2499,7 +2496,7 @@ namespace InariOnline.Mod
                     AddLocalSystemChat(_status);
                 }
             };
-            _clientSession.BaselineApplied += bytes => InariOnlinePlugin.Log.LogInfo($"[Session] 客人收到基线 {bytes.Length} 字节");
+            _clientSession.BaselineApplied += bytes => InariOnlinePlugin.Log.LogDebug($"[Session] 客人收到基线 {bytes.Length} 字节");
             _clientSession.BaselineRecoveryFailed += err => InariOnlinePlugin.Log.LogWarning($"[Session] 基线恢复耗尽重试：{err}");
             _clientSession.CutsceneSyncReceived += GuestReceiveCutscene;
             _clientSession.CheckpointConfirmed += GuestReceiveCheckpoint;

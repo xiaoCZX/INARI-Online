@@ -18,5 +18,12 @@
     <Compile Include="..\..\src\InariOnline.Mod\GamepadGestureState.cs" Link="GamepadGestureState.cs" />
     <Compile Include="..\..\src\InariOnline.Mod\GamepadUiFocus.cs" Link="GamepadUiFocus.cs" />
     <Compile Include="..\..\src\InariOnline.Mod\LanguageChoice.cs" Link="LanguageChoice.cs" />
+    <Compile Remove="MarkDetonationHookTests.cs" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(INARI_GAME_DIR)' != '' and '$(BepInExCoreDir)' != ''">
+    <Compile Include="MarkDetonationHookTests.cs" />
+    <ProjectReference Include="..\..\src\InariOnline.Game\InariOnline.Game.csproj" />
+    <Reference Include="Inari.Runtime" HintPath="$(INARI_GAME_DIR)\Inari_Data\Managed\Inari.Runtime.dll" />
+    <Reference Include="UnityEngine.CoreModule" HintPath="$(INARI_GAME_DIR)\Inari_Data\Managed\UnityEngine.CoreModule.dll" />
   </ItemGroup>
 </Project>
