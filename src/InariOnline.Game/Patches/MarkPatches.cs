@@ -21,6 +21,21 @@ namespace InariOnline.Game.Patches
             public int Before;
             public float ResetTime;
             public bool Reset;
+            public bool OriginalCompleted;
+        }
+
+        internal static bool TryBeginExplosion(WeakPointComponent weakPoint, uint targetId, MarkOwner attacker, out ExplosionState state)
+        {
+            state = null;
+            if (Explosions.ContainsKey(weakPoint) || !CoopRuntime.Marks.TryPrepareDetonation(targetId, attacker, out var attempt))
+                return false;
+            var explosion = new ExplosionState
+            {
+                WeakPoint = weakPoint, Detonation = attempt, Before = weakPoint.WeakPoint, ResetTime = weakPoint.ResetTime
+            };
+            Explosions.Add(weakPoint, explosion);
+            state = explosion;
+            return true;
         }
 
         public static MarkOwner? ResolveOwner(DamageSender sender)
@@ -218,19 +233,19 @@ namespace InariOnline.Game.Patches
                 var weakPoint = target.EnemyWeakPointComponent;
                 if (weakPoint == null || weakPoint.WeakPoint == 0 || __1 == null || !__1.ContainsKey(weakPoint.WeakPoint)) return true;
                 var attacker = MarkHookLogic.ResolveOwner(__2);
-                if (!attacker.HasValue || !CoopRuntime.EntityIds.TryGetId(target, out uint id) || MarkHookLogic.Explosions.ContainsKey(weakPoint) ||
-                    !CoopRuntime.Marks.TryPrepareDetonation(id, attacker.Value, out var attempt)) return false;
-                __state = new MarkHookLogic.ExplosionState
-                {
-                    WeakPoint = weakPoint, Detonation = attempt, Before = weakPoint.WeakPoint, ResetTime = weakPoint.ResetTime
-                };
-                MarkHookLogic.Explosions.Add(weakPoint, __state);
-                return true;
+                if (!attacker.HasValue || !CoopRuntime.EntityIds.TryGetId(target, out uint id)) return false;
+                return MarkHookLogic.TryBeginExplosion(weakPoint, id, attacker.Value, out __state);
             }
             catch (Exception ex) { MarkHookLogic.Warn(ex); return false; }
         }
 
-        private static void Finalizer(MarkHookLogic.ExplosionState __state, Exception __exception, bool __runOriginal)
+        private static void Postfix(MarkHookLogic.ExplosionState __state, bool __runOriginal)
+        {
+            // Harmony may run postfixes even when a prefix skipped the original.
+            if (__runOriginal && __state != null) __state.OriginalCompleted = true;
+        }
+
+        private static void Finalizer(MarkHookLogic.ExplosionState __state, Exception __exception)
         {
             if (__state == null) return;
             MarkHookLogic.Explosions.Remove(__state.WeakPoint);
@@ -241,7 +256,7 @@ namespace InariOnline.Game.Patches
                     int missing = __state.Before - __state.WeakPoint.WeakPoint;
                     if (missing > 0) __state.WeakPoint.RequestWeakPoint(missing, 0f, __state.ResetTime, isStick: false, __state.WeakPoint.Owner);
                 }
-                else if (__runOriginal && __state.Reset)
+                else if (__state.OriginalCompleted && __state.Reset)
                     CoopRuntime.Marks.CommitDetonation(__state.Detonation, nativeSucceeded: true);
             }
             catch (Exception ex) { MarkHookLogic.Warn(ex); }
