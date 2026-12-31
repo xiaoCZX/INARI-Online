@@ -1,4 +1,6 @@
+using System;
 using InariOnline.Core.Input;
+using InariOnline.Game.Input;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using UnityEngine.InputSystem.LowLevel;
@@ -9,7 +11,10 @@ namespace InariOnline.Mod
     public sealed partial class NetRunner
     {
         private const string TextInputControlName = "InariOnline.TextInput";
+        private const string JoinCodeControlName = "InariOnline.JoinCode";
         private readonly KeyRepeatState _backspaceRepeat = new KeyRepeatState();
+        private IDisposable _textInputHold;
+        private int _textInputClosedFrame = -1;
         private bool _textWindowFocused;
         private bool _textWindowPaused;
         private bool _keyboardTextActive;
@@ -24,12 +29,83 @@ namespace InariOnline.Mod
         private bool _wasComposing;
         private int _compositionFrame = -1;
         private GUIStyle _keyboardTextStyle;
+        private int _joinCodeControlId;
+        private bool _joinCodeFieldDrawn;
+        private Rect _joinCodeScreenRect;
+        private IMECompositionMode _joinCodeImeMode;
 
         private bool TextWindowActive => _textWindowFocused && !_textWindowPaused;
+        private bool InlineJoinCodeOpen => _joinCodeControlId != 0;
+
+        private void SyncTextInputLock()
+        {
+            // Hold through the closing frame so the submit/cancel press cannot also operate the game.
+            bool capture = isActiveAndEnabled && UiInputGate.ShouldCaptureTextInput(TextWindowActive, TextInputOpen,
+                _steamTextInput.IsPending, _textInputClosedFrame == Time.frameCount);
+            if (capture) _textInputHold ??= UiInputGate.TextInputHold();
+            else
+            {
+                ReleaseTextInputLock();
+                return;
+            }
+            GamepadInputGate.Sync();
+        }
+
+        private void ReleaseTextInputLock()
+        {
+            _textInputHold?.Dispose();
+            _textInputHold = null;
+            GamepadInputGate.Sync();
+        }
+
+        private void DrawInlineJoinCode(Rect rect)
+        {
+            _joinCodeFieldDrawn = true;
+            _joinCodeScreenRect = new Rect(GUIUtility.GUIToScreenPoint(rect.position), rect.size);
+            var ev = Event.current;
+            if (InlineJoinCodeOpen && ev.type == EventType.KeyDown &&
+                ev.keyCode is KeyCode.Return or KeyCode.KeypadEnter or KeyCode.Escape)
+            {
+                ev.Use();
+                CloseInlineJoinCode();
+            }
+
+            GUI.SetNextControlName(JoinCodeControlName);
+            string typedCode = GUI.TextField(rect, _joinCodeText, UnmaskedTextLimit, _theme.TextField);
+            if (typedCode != _joinCodeText)
+                _joinCodeText = GamepadTextEditor.NormalizeSingleLine(typedCode, UnmaskedTextLimit, numericOnly: true);
+
+            bool focused = GUI.enabled && TextWindowActive && !_promptActive && !_chatInputActive &&
+                GUI.GetNameOfFocusedControl() == JoinCodeControlName;
+            if (focused && !InlineJoinCodeOpen)
+            {
+                _joinCodeControlId = GUIUtility.keyboardControl;
+                _joinCodeImeMode = LegacyInput.imeCompositionMode;
+                LegacyInput.imeCompositionMode = IMECompositionMode.Off;
+                SyncTextInputLock();
+                ResetTextInputNavigation();
+            }
+            else if (!focused) CloseInlineJoinCode();
+        }
+
+        private void CloseInlineJoinCode()
+        {
+            if (!InlineJoinCodeOpen) return;
+            if (GUIUtility.keyboardControl == _joinCodeControlId) GUIUtility.keyboardControl = 0;
+            if (GUIUtility.hotControl == _joinCodeControlId) GUIUtility.hotControl = 0;
+            _joinCodeControlId = 0;
+            LegacyInput.imeCompositionMode = _joinCodeImeMode;
+            _textInputClosedFrame = Time.frameCount;
+            SyncTextInputLock();
+            ResetTextInputNavigation();
+        }
+
+        private void OpenJoinCodePrompt() => OpenPrompt(() => Localization.T("prompt.join_code"), PromptTextKind.JoinCode,
+            code => { _joinCodeText = code; _invalidJoinCode = false; }, _joinCodeText);
 
         private void SyncTextInputKeyboard()
         {
-            bool active = TextWindowActive && TextInputOpen && !GamepadTextInputOpen && GamepadInput?.IsGamepadUiActive != true;
+            bool active = TextWindowActive && (_promptActive || _chatInputActive) && !GamepadTextInputOpen;
             var keyboard = TextWindowActive && (active || _virtualKeyboard != null) ? Keyboard.current : null;
             if (_keyboardTextActive == active && ReferenceEquals(_textInputKeyboard, keyboard)) return;
 
@@ -59,6 +135,13 @@ namespace InariOnline.Mod
         private void SyncTextWindowFocus()
         {
             _ignoreTextKeysFrame = Time.frameCount;
+            if (!TextWindowActive)
+            {
+                ResetMouseHijack();
+                CloseInlineJoinCode();
+                _textInputClosedFrame = -1;
+            }
+            SyncTextInputLock();
             GamepadInput?.SetFocused(TextWindowActive);
             SyncTextInputKeyboard();
         }

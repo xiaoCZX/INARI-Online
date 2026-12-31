@@ -77,7 +77,7 @@ namespace InariOnline.Mod
         private readonly List<Rect> _gatherHitRects = new List<Rect>(6); // 当前帧召集 HUD 可点击区域（随字号缩放），鼠标劫持命中判定用
 
         internal static GamepadInputService GamepadInput { get; private set; }
-        private bool TextInputOpen => _promptActive || _chatInputActive;
+        private bool TextInputOpen => _promptActive || _chatInputActive || InlineJoinCodeOpen;
         private bool GamepadPanelOpen => _f8Mode != 0 || _showOverlay || TextInputOpen;
         private JoinApproval GamepadJoinRequest => _displayedJoinRequest != null &&
             ReferenceEquals(_displayedJoinRequest, OnlineRuntime.PendingJoinRequest) ? _displayedJoinRequest : null;
@@ -87,8 +87,23 @@ namespace InariOnline.Mod
         private void OnEnable()
         {
             _textWindowFocused = Application.isFocused;
-            GamepadInput = new GamepadInputService(InariOnlinePlugin.Cfg, InariOnlinePlugin.Log,
-                () => GamepadPanelOpen, () => TextInputOpen, () => GamepadTextInputOpen, CanUseGamepadAction);
+            try
+            {
+                GamepadInput = new GamepadInputService(InariOnlinePlugin.Cfg, InariOnlinePlugin.Log,
+                    () => GamepadPanelOpen, () => TextInputOpen, () => GamepadTextInputOpen, CanUseGamepadAction);
+            }
+            catch (Exception ex) { InariOnlinePlugin.Log.LogWarning($"[Input] Gamepad input could not start: {ex.Message}"); }
+
+            UiInputGate.IsPointerOverPanel = IsPointerOverBlockingPanel;
+            UiInputGate.LeftClickHijacked = IsLeftClickHijacked;
+            UiInputGate.RightClickHijacked = IsRightClickHijacked;
+            try
+            {
+                InputSystem.onEvent += OnInputSystemEvent;
+                _inputEventSubscribed = true;
+                InariOnlinePlugin.Log.LogInfo("[UI] 输入劫持已就绪：已订阅 InputSystem.onEvent");
+            }
+            catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[UI] 订阅 InputSystem.onEvent 异常：" + ex.Message); }
         }
 
         private void OnApplicationFocus(bool focused)
@@ -108,8 +123,7 @@ namespace InariOnline.Mod
         {
             _showOverlay = false;      // 默认隐藏；F9 打开
             _f8Mode = 0;               // F8 循环：隐藏 → 房间面板 → 留言板 → 隐藏
-            // 重要：所有初始化必须彼此独立、不能让某项异常中断后面的关键接线（旧版 Start 在 PixelTheme.Create 访问 GUI.skin 抛异常，
-            // 导致 JoinPasswordPrompt / UiInputGate / InputSystem.onEvent 全部没接线，鼠标劫持因此从未生效）。
+            // 主题可以延迟到 OnGUI，密码弹窗回调仍需在 Start 注册。
             try
             {
                 _theme = PixelTheme.Create();
@@ -129,25 +143,6 @@ namespace InariOnline.Mod
                 };
             }
             catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[UI] 注册密码弹窗回调异常：" + ex.Message); }
-            try
-            {
-                UiInputGate.IsPointerOverPanel = IsPointerOverBlockingPanel;
-                UiInputGate.LeftClickHijacked = IsLeftClickHijacked;
-                UiInputGate.RightClickHijacked = IsRightClickHijacked;
-            }
-            catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[UI] 注册鼠标劫持判定异常：" + ex.Message); }
-            try
-            {
-                // 最底层拦截：在 Input System 处理事件之前，把指针位于联机 UI 上时的鼠标按键事件标记为 handled，
-                // 游戏的 InputAction（MS_Attack/MS_Throw 等）/UI 模块完全收不到这次点击；IMGUI（我们的面板按钮）不受影响。
-                if (!_inputEventSubscribed)
-                {
-                    InputSystem.onEvent += OnInputSystemEvent;
-                    _inputEventSubscribed = true;
-                    InariOnlinePlugin.Log.LogInfo("[UI] 鼠标劫持已就绪：已订阅 InputSystem.onEvent（面板/设置/诊断/输入弹窗/左上按钮劫持，留言板穿透）");
-                }
-            }
-            catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[UI] 订阅 InputSystem.onEvent 异常：" + ex.Message); }
         }
 
         private static readonly Rect LauncherRect = new Rect(18f, 16f, 188f, 54f);
@@ -195,7 +190,7 @@ namespace InariOnline.Mod
             int xi = buf[0] | (buf[1] << 8) | (buf[2] << 16) | (buf[3] << 24);
             int yi = buf[4] | (buf[5] << 8) | (buf[6] << 16) | (buf[7] << 24);
             position = new Vector2(BitConverter.Int32BitsToSingle(xi), BitConverter.Int32BitsToSingle(yi));
-            hasButtons = coveredStart <= 24 && coveredStart + coveredSize >= 26;
+            hasButtons = coveredStart <= 24 && coveredStart + coveredSize > 24; // 所有关注的鼠标按键都在低字节
             hasPos = coveredStart == 0 && coveredSize >= 8;
             return true;
         }
@@ -204,8 +199,25 @@ namespace InariOnline.Mod
         {
             try
             {
-                if (!(device is Mouse)) return;
                 if (!eventPtr.valid) return;
+                if (!TextInputOpen && _textInputHold != null && Time.frameCount != _textInputClosedFrame)
+                    SyncTextInputLock();
+                if (!eventPtr.IsA<StateEvent>() && !eventPtr.IsA<DeltaStateEvent>()) return;
+                if (device is Keyboard keyboard && TextWindowActive && Time.frameCount != _ignoreTextKeysFrame &&
+                    !TextInputOpen && !UiInputGate.TextInputActive &&
+                    !keyboard.tKey.isPressed && keyboard.tKey.ReadValueFromEvent(eventPtr, out float value) &&
+                    value >= keyboard.tKey.pressPointOrDefault)
+                {
+                    // Enter the editor before the game dispatches an action bound to the same T press.
+                    OpenChatInput();
+                }
+                if (device is Gamepad && UiInputGate.TextInputActive)
+                {
+                    // The gamepad service normally samples and consumes this event first.
+                    eventPtr.handled = true;
+                    return;
+                }
+                if (!(device is Mouse mouse)) return;
                 if (!TryReadMouseEvent(eventPtr, out ushort evButtons, out Vector2 evPos, out bool hasButtons, out bool hasPos, out string kind)) return;
                 if (!_loggedFirstMouseEvent)
                 {
@@ -231,8 +243,14 @@ namespace InariOnline.Mod
                     return;
                 }
                 ushort pressed = (ushort)(cur & ~prev & LrmMask);
-                if (pressed == 0) return;
-                bool over = IsPointerOverBlockingPanelForEvent(evPos, hasPos);
+                if (pressed == 0)
+                {
+                    if (UiInputGate.TextInputActive && MouseEventScrolled(mouse, eventPtr) &&
+                        HitTestBlocking(ToGuiPosition(hasPos ? evPos : mouse.position.ReadValue())))
+                        eventPtr.handled = true;
+                    return;
+                }
+                bool over = HitTestBlocking(ToGuiPosition(hasPos ? evPos : mouse.position.ReadValue()));
                 if (!over)
                 {
                     if ((_f8Mode != 0 || _showOverlay || _promptActive) && Time.unscaledTime >= _nextHijackLogAt)
@@ -254,27 +272,24 @@ namespace InariOnline.Mod
             catch (Exception) { }
         }
 
-        private bool IsPointerOverBlockingPanelForEvent(Vector2 evPos, bool hasPosition)
-        {
-            if (_hasGuiMousePos && HitTestBlocking(_lastGuiMousePos)) return true;
-            if (hasPosition && HitTestBlocking(new Vector2(evPos.x, Screen.height - evPos.y))) return true;
-            var mouse = Mouse.current;
-            if (mouse != null)
-            {
-                Vector2 mp = mouse.position.ReadValue();
-                if (HitTestBlocking(new Vector2(mp.x, Screen.height - mp.y))) return true;
-            }
-            return false;
-        }
+        private static bool MouseEventScrolled(Mouse mouse, InputEventPtr input) =>
+            (mouse.scroll.x.ReadValueFromEvent(input, out float x) && x != 0f) ||
+            (mouse.scroll.y.ReadValueFromEvent(input, out float y) && y != 0f);
+
+        private static Vector2 ToGuiPosition(Vector2 screenPosition) =>
+            new Vector2(screenPosition.x, Screen.height - screenPosition.y);
 
         private bool HitTestBlocking(Vector2 p)
         {
+            if (!TextWindowActive && !_steamTextInput.IsPending) return false;
             if (LauncherRect.Contains(p)) return true;
-            if (_promptActive || GamepadTextInputOpen) return true;
+            if (UiInputGate.TextInputActive && (_promptActive || GamepadTextInputOpen)) return true;
             if (_showOverlay && _diagRect.Contains(p)) return true;
             for (int i = 0; i < _gatherHitRects.Count; i++)
                 if (_gatherHitRects[i].Contains(p)) return true;
-            if (_f8Mode == 2) return _chatEntryRect.Contains(p); // 留言历史区域保持鼠标穿透
+            if (_f8Mode == 2)
+                return UiInputGate.ShouldBlockChatPointer(_chatInputActive,
+                    _chatInputRect.Contains(p), _chatEntryRect.Contains(p)); // 留言历史区域保持鼠标穿透
             if (_f8Mode == 1 && _lobbyRect.Contains(p)) return true;
             if (_f8Mode == 3 && _settingsRect.Contains(p)) return true;
             return false;
@@ -282,13 +297,9 @@ namespace InariOnline.Mod
 
         private bool IsPointerOverBlockingPanel()
         {
-            // 同时使用 OnGUI 缓存的 IMGUI 坐标（与面板矩形完全同一坐标系的权威值）与 Input System 实时坐标，任一命中即劫持
-            if (_hasGuiMousePos && HitTestBlocking(_lastGuiMousePos)) return true;
             var mouse = Mouse.current;
-            if (mouse == null) return false;
-            Vector2 mp = mouse.position.ReadValue();
-            var p = new Vector2(mp.x, Screen.height - mp.y); // Input System 原点在左下，IMGUI 在左上
-            return HitTestBlocking(p);
+            if (mouse != null) return HitTestBlocking(ToGuiPosition(mouse.position.ReadValue()));
+            return _hasGuiMousePos && HitTestBlocking(_lastGuiMousePos);
         }
 
         private void LogHijackIfNeeded(string kind)
@@ -312,9 +323,7 @@ namespace InariOnline.Mod
         private bool IsLeftClickHijacked()
         {
             var mouse = Mouse.current;
-            if (mouse == null) return false;
-            bool down = RawButtonValue(mouse.leftButton) > 0.01f || mouse.leftButton.wasPressedThisFrame || mouse.leftButton.isPressed;
-            if (!down) return false;
+            if (mouse == null || !ButtonDown(mouse.leftButton)) return false;
             bool hit = IsPointerOverBlockingPanel();
             if (hit) LogHijackIfNeeded("左键");
             return hit;
@@ -323,13 +332,14 @@ namespace InariOnline.Mod
         private bool IsRightClickHijacked()
         {
             var mouse = Mouse.current;
-            if (mouse == null) return false;
-            bool down = RawButtonValue(mouse.rightButton) > 0.01f || mouse.rightButton.wasPressedThisFrame || mouse.rightButton.isPressed;
-            if (!down) return false;
+            if (mouse == null || !ButtonDown(mouse.rightButton)) return false;
             bool hit = IsPointerOverBlockingPanel();
             if (hit) LogHijackIfNeeded("右键");
             return hit;
         }
+
+        private static bool ButtonDown(UnityEngine.InputSystem.Controls.ButtonControl button) =>
+            RawButtonValue(button) > 0.01f || button.wasPressedThisFrame || button.isPressed;
 
         private void Update()
         {
@@ -343,6 +353,7 @@ namespace InariOnline.Mod
 
         private void UpdateFrame()
         {
+            SyncTextInputLock();
             bool textWasOpen = TextInputOpen;
             if (_showFriendList && !ShowingFriends) CloseFriendList();
             GamepadInput?.Poll(_virtualKeyboard != null);
@@ -355,26 +366,19 @@ namespace InariOnline.Mod
                 {
                     if (GamepadTextInputOpen) HandleGamepadTextKeyboard(kb);
                 }
-                else
+                else if (!UiInputGate.TextInputActive && Time.frameCount != _ignoreTextKeysFrame)
                 {
-                    if (kb.f9Key.wasPressedThisFrame) ToggleDiagnostics();
-                    if (kb.f8Key.wasPressedThisFrame) CycleF8();
                     if (kb.tKey.wasPressedThisFrame) OpenChatInput();
-                    // Q 快捷键：收到召集时 Q = 同意前往；自己在 BOSS 战中时 Q = 发起召集（F8 面板/设置页/聊天输入时无效）
-                    if (kb.qKey.wasPressedThisFrame && _f8Mode != 1 && _f8Mode != 3) TryQuickGatherKey();
-                    // 房主处理被踢客人加入申请：Y 同意 / N 拒绝（10 秒有效；聊天输入/弹窗时不触发）
-                    if (_displayedJoinRequest != null)
-                    {
-                        if (kb.yKey.wasPressedThisFrame) OnlineRuntime.RespondJoinRequestFromUi(_displayedJoinRequest, true);
-                        else if (kb.nKey.wasPressedThisFrame) OnlineRuntime.RespondJoinRequestFromUi(_displayedJoinRequest, false);
-                    }
+                    else HandleKeyboardHotkeys(kb);
                 }
             }
 
-            if (TextWindowActive && !steamTextFinished && TextInputOpen == textWasOpen) HandleGamepadHotkeys();
+            if (TextWindowActive && !steamTextFinished && TextInputOpen == textWasOpen &&
+                (textWasOpen || !UiInputGate.TextInputActive)) HandleGamepadHotkeys();
             GamepadInput?.SyncGate();
             OnlineRuntime.Poll();
-            if (InariOnlinePlugin.State.OnlineEntryAvailable) UpdateCloneExperiment(kb);
+            if (InariOnlinePlugin.State.OnlineEntryAvailable)
+                UpdateCloneExperiment(TextWindowActive && !UiInputGate.TextInputActive ? kb : null);
 
             // 联机面板打开且未在房间中：定时刷新公开房间列表（实时显示人数/密码标记）
             if (_f8Mode == 1 && OnlineRuntime.Role == LobbyRole.None && OnlineRuntime.OnlineEntryReady
@@ -390,6 +394,16 @@ namespace InariOnline.Mod
                 InariOnlinePlugin.Log.LogInfo("[Online] AutoHostLobby 测试开关：自动创建大厅");
                 OnlineRuntime.HostFromUi();
             }
+        }
+
+        private void HandleKeyboardHotkeys(Keyboard keyboard)
+        {
+            if (keyboard.f9Key.wasPressedThisFrame) ToggleDiagnostics();
+            if (keyboard.f8Key.wasPressedThisFrame) CycleF8();
+            if (keyboard.qKey.wasPressedThisFrame && _f8Mode != 1 && _f8Mode != 3) TryQuickGatherKey();
+            if (_displayedJoinRequest == null) return;
+            if (keyboard.yKey.wasPressedThisFrame) OnlineRuntime.RespondJoinRequestFromUi(_displayedJoinRequest, true);
+            else if (keyboard.nKey.wasPressedThisFrame) OnlineRuntime.RespondJoinRequestFromUi(_displayedJoinRequest, false);
         }
 
         private bool CanUseGamepadAction(GamepadAction action)
@@ -455,6 +469,8 @@ namespace InariOnline.Mod
             catch (ExitGUIException) { throw; }
             catch (Exception ex)
             {
+                CloseInlineJoinCode();
+                CancelTextInput();
                 GamepadInput?.RecoverFromError(ex);
                 throw;
             }
@@ -471,6 +487,10 @@ namespace InariOnline.Mod
                 if (ev != null) { _lastGuiMousePos = ev.mousePosition; _hasGuiMousePos = true; }
             }
             catch (Exception) { }
+            _joinCodeFieldDrawn = false;
+            if (InlineJoinCodeOpen && Event.current.rawType == EventType.MouseDown &&
+                !_joinCodeScreenRect.Contains(GUIUtility.GUIToScreenPoint(Event.current.mousePosition)))
+                CloseInlineJoinCode();
             DrawNameplates();
             DrawChatBoard();
             bool guiEnabled = GUI.enabled;
@@ -491,6 +511,7 @@ namespace InariOnline.Mod
                 RaiseGamepadWindow();
             }
             finally { GUI.enabled = guiEnabled; }
+            if (!_joinCodeFieldDrawn) CloseInlineJoinCode();
             if (GamepadTextInputOpen) DrawGamepadTextInput();
             else if (_promptActive) DrawPrompt();
         }
@@ -526,6 +547,7 @@ namespace InariOnline.Mod
         private void SetF8Mode(int mode)
         {
             if (mode != 2) CloseChatInput();
+            if (mode != 1) CloseInlineJoinCode();
             _f8Mode = mode;
             _diagnosticsInFront = false;
             _visibleFocus = default;
@@ -548,24 +570,37 @@ namespace InariOnline.Mod
                 InputSystem.onEvent -= OnInputSystemEvent;
                 _inputEventSubscribed = false;
             }
-            _swallowedMouseButtons = 0;
+            ResetMouseHijack();
             UiInputGate.IsPointerOverPanel = null;
             UiInputGate.LeftClickHijacked = null;
             UiInputGate.RightClickHijacked = null;
-            CloseChatInput();
-            ClosePrompt();
+            try
+            {
+                CloseInlineJoinCode();
+                CloseChatInput();
+                ClosePrompt();
+            }
+            finally
+            {
+                _textInputClosedFrame = -1;
+                ReleaseTextInputLock();
+            }
         }
 
         private void OnDestroy()
         {
-            CloseChatInput();
-            ClosePrompt();
             _theme?.Dispose();
+        }
+
+        private void ResetMouseHijack()
+        {
+            _hasGuiMousePos = false;
+            _lastMouseButtons = _swallowedMouseButtons = 0;
         }
 
         private void OpenChatInput()
         {
-            if (TextInputOpen) return;
+            if (TextInputOpen || !TextWindowActive) return;
             _chatInputActive = true;
             _f8Mode = 2;
             OpenTextInput();
@@ -575,6 +610,7 @@ namespace InariOnline.Mod
         {
             if (!_chatInputActive) return;
             _chatInputActive = false;
+            _chatInputRect = default;
             CloseTextInput();
         }
 
@@ -591,6 +627,7 @@ namespace InariOnline.Mod
         private void OpenPrompt(Func<string> title, PromptTextKind kind, Action<string> onSubmit, string text = null)
         {
             if (!isActiveAndEnabled || (title == null && onSubmit == null)) return;
+            CloseInlineJoinCode();
             CloseChatInput();
             ClosePrompt();
             _promptActive = true;
@@ -676,6 +713,7 @@ namespace InariOnline.Mod
         // ------------------------------------------------------------------ 留言板（无边框/无背景；T 输入）
 
         private Rect _chatEntryRect;
+        private Rect _chatInputRect;
 
         private void DrawChatBoard()
         {
@@ -728,7 +766,8 @@ namespace InariOnline.Mod
             if (editing)
             {
                 float iy = bottom + 8f;
-                if (!DrawKeyboardTextInput(new Rect(x, iy, width, inputBoxH), ChatScale)) return;
+                _chatInputRect = new Rect(x, iy, width, inputBoxH);
+                if (!DrawKeyboardTextInput(_chatInputRect, ChatScale)) return;
                 t.Text.DrawWrapped(x + 14f * cu, iy + inputBoxH + 8f * cu, hint, ChatScale, inputW, PixelTheme.ColMuted);
             }
             else if (canOpen)
@@ -1246,11 +1285,8 @@ namespace InariOnline.Mod
                 float fieldW = W - joinW - 12f * U;
                 Label(0f, ref y, W, Gold(Localization.T("ui.lobby.join_with_code")), PanelScale, null, 4f);
                 var codeField = new Rect(0f, y, fieldW, BtnH);
-                string typedCode = GUI.TextField(codeField, _joinCodeText, UnmaskedTextLimit, t.TextField);
-                if (typedCode != _joinCodeText)
-                    _joinCodeText = GamepadTextEditor.NormalizeSingleLine(typedCode, UnmaskedTextLimit, numericOnly: true);
-                RegisterFocus("join-code", codeField, true, () => OpenPrompt(() => Localization.T("prompt.join_code"), PromptTextKind.JoinCode,
-                    code => { _joinCodeText = code; _invalidJoinCode = false; }, _joinCodeText));
+                DrawInlineJoinCode(codeField);
+                RegisterFocus("join-code", codeField, true, OpenJoinCodePrompt);
                 height = ButtonHeight(joinW, join);
                 FocusButton("join-with-code", new Rect(fieldW + 12f * U, y, joinW, height), join,
                     JoinWithCode, _joinCodeText.Length >= 6 && !OnlineRuntime.Busy);

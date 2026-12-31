@@ -6,6 +6,7 @@ using System.Text;
 using BepInEx;
 using InariOnline.Core.Input;
 using InariOnline.Core.Protocol;
+using InariOnline.Game.Input;
 using Steamworks;
 using UnityEngine;
 using UnityEngine.InputSystem;
@@ -351,8 +352,9 @@ namespace InariOnline.Mod
             }
 
             var cfg = InariOnlinePlugin.Cfg;
-            var keyboard = Keyboard.current;
-            var gamepad = NetRunner.GamepadInput;
+            bool readHotkeys = !UiInputGate.TextInputActive;
+            var keyboard = readHotkeys ? Keyboard.current : null;
+            var gamepad = readHotkeys ? NetRunner.GamepadInput : null;
             bool keyboardMute = keyboard != null && keyboard[GetKey(cfg.VoiceSelfMuteKey.Value, Key.M)].wasPressedThisFrame;
             if (keyboardMute || gamepad?.WasPressed(GamepadAction.SelfMute) == true) ToggleSelfMute();
             bool keyboardPtt = keyboard != null && keyboard[GetKey(cfg.VoicePushToTalkKey.Value, Key.V)].isPressed;

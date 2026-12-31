@@ -25,6 +25,7 @@ namespace InariOnline.Mod
 
         private void OpenTextInput(string text = null)
         {
+            SyncTextInputLock();
             int max = PasswordTextInput ? PasswordTextLimit : UnmaskedTextLimit;
             _textEditor = new GamepadTextEditor(max, GamepadTextEditor.NormalizeSingleLine(text, max, NumericTextInput));
             _ignoreTextKeysFrame = Time.frameCount;
@@ -35,10 +36,12 @@ namespace InariOnline.Mod
 
         private void CloseTextInput()
         {
+            _textInputClosedFrame = Time.frameCount;
             _steamTextInput.Cancel();
             _virtualKeyboard = null;
             _textEditor = null;
             ReleaseKeyboardTextFocus();
+            SyncTextInputLock();
             ResetTextInputNavigation();
         }
 
@@ -126,6 +129,13 @@ namespace InariOnline.Mod
 
         private void HandleGamepadTextInput(GamepadInputService input)
         {
+            if (InlineJoinCodeOpen)
+            {
+                if (input.WasPressed(GamepadAction.Back)) CloseInlineJoinCode();
+                else if (input.WasPressed(GamepadAction.Confirm)) OpenJoinCodePrompt();
+                return;
+            }
+            if (_keyboardTextActive && (TextCompositionLength() > 0 || _compositionFrame == Time.frameCount)) return;
             if (input.WasPressed(GamepadAction.Back))
             {
                 if (_steamTextInput.IsPending) OpenVirtualKeyboard();

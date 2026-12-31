@@ -19,6 +19,8 @@
     <Compile Include="..\..\src\InariOnline.Mod\GamepadUiFocus.cs" Link="GamepadUiFocus.cs" />
     <Compile Include="..\..\src\InariOnline.Mod\LanguageChoice.cs" Link="LanguageChoice.cs" />
     <Compile Remove="MarkDetonationHookTests.cs" />
+    <Compile Include="..\..\src\InariOnline.Game\Input\UiInputGate.cs" Link="UiInputGate.cs"
+             Condition="'$(INARI_GAME_DIR)' == '' or '$(BepInExCoreDir)' == ''" />
   </ItemGroup>
   <ItemGroup Condition="'$(INARI_GAME_DIR)' != '' and '$(BepInExCoreDir)' != ''">
     <Compile Include="MarkDetonationHookTests.cs" />

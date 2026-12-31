@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Reflection;
 using BepInEx.Logging;
 using InariOnline.Core.Input;
+using InariOnline.Game.Input;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using UnityEngine.InputSystem.Controls;
@@ -293,8 +294,8 @@ namespace InariOnline.Mod
 
         private void UpdateGate(bool openingWindow = false)
         {
-            bool blockPad = _enabled && _focused && HasGamepad &&
-                (_gamepadTextInputOpen() || (IsGamepadActive && (_panelOpen() || openingWindow)));
+            bool panelOwnsPad = _enabled && _focused && HasGamepad && IsGamepadActive && (_panelOpen() || openingWindow);
+            bool blockPad = panelOwnsPad || (_focused && UiInputGate.TextInputActive);
             if (blockPad && !_blockingPad)
             {
                 foreach (var device in Gamepad.all)
@@ -306,7 +307,7 @@ namespace InariOnline.Mod
                 }
             }
             _blockingPad = blockPad;
-            _gate.Update(_focused && (_textInputOpen() || blockPad));
+            _gate.Update(panelOwnsPad);
         }
 
         private void SampleGestures(PadState pad, uint newlyPressed, long now)
