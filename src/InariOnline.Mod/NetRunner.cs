@@ -825,7 +825,7 @@ namespace InariOnline.Mod
                 if (role == LobbyRole.Host)
                 {
                     if (gm.PlayerStateMachine != null) DrawNameplateFor(cam, 0, gm.PlayerStateMachine.transform);
-                    for (byte id = 1; id < 4; id++)
+                    for (byte id = 1; id < ProtocolConstants.MaxPlayers; id++)
                     {
                         var h = PlayerCloneService.Find(id);
                         if (h != null && h.Machine != null) DrawNameplateFor(cam, id, h.Machine.transform);
@@ -833,11 +833,12 @@ namespace InariOnline.Mod
                 }
                 else if (role == LobbyRole.Guest)
                 {
-                    // 客人端：本地角色 + 房主操控角色的镜像（快照驱动）
                     byte self = OnlineRuntime.LocalPlayerIdValue;
-                    if (self < 4 && gm.PlayerStateMachine != null) DrawNameplateFor(cam, self, gm.PlayerStateMachine.transform);
-                    var hostView = CoopRemotePlayerView.HostTransform;
-                    if (hostView != null && self != 0 && CoopRemotePlayerView.Visible) DrawNameplateFor(cam, 0, hostView);
+                    for (byte id = 0; id < ProtocolConstants.MaxPlayers; id++)
+                    {
+                        var target = id == self ? gm.PlayerStateMachine.transform : CoopRemotePlayerView.GetVisibleTransform(id);
+                        DrawNameplateFor(cam, id, target);
+                    }
                 }
             }
             catch (Exception) { }

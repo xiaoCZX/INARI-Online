@@ -2,7 +2,7 @@ using System;
 
 namespace InariOnline.Core.Rules
 {
-    /// <summary>房间内玩家编号：0 = 房主，1..3 = 客人。最多 4 人，v1 先验收 2 人合作。</summary>
+    /// <summary>房间内玩家编号：0 = 房主，1..3 = 客人。</summary>
     public readonly struct PlayerId : IEquatable<PlayerId>
     {
         public byte Value { get; }

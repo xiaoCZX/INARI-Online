@@ -78,7 +78,7 @@ namespace InariOnline.Core.Protocol
         }
 
         public static bool IsValidRules(SessionRules rules) => rules != null &&
-            rules.MaxPlayers >= 2 && rules.MaxPlayers <= ProtocolConstants.MaxPlayers &&
+            rules.MaxPlayers >= ProtocolConstants.MinPlayers && rules.MaxPlayers <= ProtocolConstants.MaxPlayers &&
             (rules.DeathMode == DeathMode.SpectateUntilNextRespawnPoint || rules.DeathMode == DeathMode.RespawnAtLastRespawnPoint) &&
             (uint)rules.CatchUpLimitMode <= (uint)CatchUpLimitMode.PerSave &&
             (rules.BalanceMode == CoopBalanceMode.Fixed || rules.BalanceMode == CoopBalanceMode.PerAdditionalPlayer) &&
@@ -209,7 +209,7 @@ namespace InariOnline.Core.Protocol
 
         public static bool ValidateAndClampPlayerHurt(ref PlayerHurtMsg msg)
         {
-            if (msg == null || msg.Target == 0 || msg.Target > 3 || msg.AttackType > 17 || msg.Damage <= 0f ||
+            if (msg == null || msg.Target == 0 || !IsPlayerId(msg.Target) || msg.AttackType > 17 || msg.Damage <= 0f ||
                 !AllFinite(msg.Damage, msg.KnockbackPower, msg.KnockbackDuration, msg.DirectionX, msg.SourceX, msg.SourceY) ||
                 !InWorld(msg.SourceX, msg.SourceY)) return false;
             msg.Damage = Clamp(msg.Damage, 0f, MaxDamage);

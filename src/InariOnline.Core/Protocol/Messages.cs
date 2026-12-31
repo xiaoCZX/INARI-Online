@@ -8,6 +8,7 @@ namespace InariOnline.Core.Protocol
     public static class ProtocolConstants
     {
         public const byte Version = GameBuildCatalog.ProtocolVersion;
+        public const int MinPlayers = 2;
         public const int MaxPlayers = 4;
         public const int MaxStringBytes = 64;
         public const int MaxEntityCount = 128;
@@ -159,7 +160,7 @@ namespace InariOnline.Core.Protocol
         public float BalanceFixedPoise = 0f;
         public float BalanceHealthPerAdditionalPlayer = 50f;
         public float BalancePoisePerAdditionalPlayer = 25f;
-        public byte MaxPlayers = 2;
+        public byte MaxPlayers = ProtocolConstants.MaxPlayers;
         /// <summary>全员共同剧情（只取房主设置，默认关闭）：任一人触发新剧情时所有玩家同时展示。</summary>
         public bool CoopCutsceneAllPlayers = false;
 
@@ -167,7 +168,7 @@ namespace InariOnline.Core.Protocol
         {
             return new SessionRules
             {
-                MaxPlayers = (byte)Math.Max(2, Math.Min(4, maxPlayers)),
+                MaxPlayers = (byte)Math.Clamp(maxPlayers, ProtocolConstants.MinPlayers, ProtocolConstants.MaxPlayers),
                 DeathMode = deathMode,
                 DeathPenaltyEnabled = penalty.Enabled,
                 DeathPenaltyBaseSeconds = penalty.BaseDelaySeconds,
@@ -791,7 +792,7 @@ namespace InariOnline.Core.Protocol
         public ushort BaselineTick;
         public ushort LastProcessedInputSeq; // 针对接收该快照的玩家
         public ulong HostTimeMs;
-        public uint SceneHash;    // 房主当前关卡场景名 CRC32（客人端据此判断是否与房主同场景，不同则隐藏房主镜像）
+        public uint SceneHash;    // 房主当前关卡场景名 CRC32，适用于快照中可见的玩家姿态与实体
         public PlayerSnapshot[] Players = Array.Empty<PlayerSnapshot>();
         public EntitySnapshot[] Entities = Array.Empty<EntitySnapshot>();
 

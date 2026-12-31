@@ -270,8 +270,8 @@ namespace InariOnline.Mod
             (Role == LobbyRole.Host ? _gather.ActiveInvite?.Summoner == PlayerId.Host : _guestStartedGather != 0);
         // ---- 留言板 / 头顶气泡 / 信号 ----
         private static readonly ChatLog _chat = new ChatLog();
-        private static readonly string[] _bubbleText = new string[4];
-        private static readonly float[] _bubbleUntil = new float[4];
+        private static readonly string[] _bubbleText = new string[ProtocolConstants.MaxPlayers];
+        private static readonly float[] _bubbleUntil = new float[ProtocolConstants.MaxPlayers];
         public static byte LocalPlayerIdValue => Role == LobbyRole.Host ? (byte)0 : (_clientSession != null ? _clientSession.LocalPlayerId : (byte)255);
 
         /// <summary>语音是否允许收发：联机会话进行中（InGame/Loading）。大厅/单机/关闭时不触碰麦克风。</summary>
@@ -471,7 +471,9 @@ namespace InariOnline.Mod
         private static SessionRules BuildRules()
         {
             var cfg = InariOnlinePlugin.Cfg;
-            int capacity = Lobby?.Role == LobbyRole.Host ? Lobby.MaxPlayers : LobbyPublication.NormalizeCapacity(cfg.MaxPlayers.Value);
+            int capacity = Lobby != null && Lobby.Role != LobbyRole.None
+                ? Lobby.MaxPlayers
+                : LobbyPublication.NormalizeCapacity(cfg.MaxPlayers.Value);
             return SessionRules.FromOptions(capacity, cfg.DeathMode.Value, cfg.BuildPenaltyOptions(),
                 cfg.BuildCatchUpOptions(), cfg.BuildBalanceOptions(), CutsceneSync.Available && cfg.CoopCutsceneAllPlayers.Value);
         }
@@ -599,7 +601,7 @@ namespace InariOnline.Mod
 
         private static void AddPlayerChatToLog(byte sender, string text)
         {
-            if (sender > 3 || string.IsNullOrEmpty(text)) return;
+            if (!ProtocolValidation.IsPlayerId(sender) || string.IsNullOrEmpty(text)) return;
             _chat.AddPlayer(new PlayerId(sender), GetPlayerDisplayName(sender), text, Time.unscaledTime);
             _bubbleText[sender] = text;
             _bubbleUntil[sender] = Time.unscaledTime + 10f; // 玩家消息在头顶显示 10 秒
@@ -660,7 +662,7 @@ namespace InariOnline.Mod
         {
             text = null;
             remainingSeconds = 0f;
-            if (playerId > 3) return false;
+            if (!ProtocolValidation.IsPlayerId(playerId)) return false;
             float rem = _bubbleUntil[playerId] - Time.unscaledTime;
             if (rem <= 0f || string.IsNullOrEmpty(_bubbleText[playerId])) return false;
             text = _bubbleText[playerId];
@@ -1467,7 +1469,6 @@ namespace InariOnline.Mod
             if (Role == LobbyRole.Host && _hostSession != null && !Busy)
             {
                 var newRules = BuildRules();
-                newRules.MaxPlayers = _hostSession.Options.MaxPlayers;
                 if (!ProtocolValidation.IsValidRules(newRules))
                 {
                     InariOnlinePlugin.Log.LogWarning("[Session] 房间规则超出协议范围，保留当前设置");
@@ -1601,7 +1602,6 @@ namespace InariOnline.Mod
             if (!OnlineEntryReady) return;
 
             SteamGateway.Pump();
-            CoopRemotePlayerView.Tick(); // 客人端房主镜像位置插值（每帧平滑）
             if (Role == LobbyRole.Guest && _clientGame?.HasActiveTempSave == true)
                 RespawnRuleRuntime.Tick(Time.unscaledTime); // 死亡惩罚倒计时
             try { VoiceEngine.Tick(); } catch (Exception) { } // M8 语音采集/转发/解码播放
@@ -2363,7 +2363,6 @@ namespace InariOnline.Mod
             _hostAdapter = new HostPacketAdapter(_hostTransport, _hostPump);
             _hostGame = new CoopHostGame(HostVoiceSteamId);
             var localRules = BuildRules();
-            localRules.MaxPlayers = (byte)Lobby.MaxPlayers;
             _localRuleSettings = new RulesUpdateMsg { Rules = localRules }.Encode();
             var options = new HostOptions
             {

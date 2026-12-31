@@ -29,8 +29,22 @@ namespace InariOnline.Core.Net
         public const string PasswordKey = "io_pw";
         public const string PasswordSaltKey = "io_pw_salt";
 
-        public static int NormalizeCapacity(int requested) => Math.Max(2, Math.Min(4, requested));
-        public static bool IsCapacity(int players) => players >= 2 && players <= 4;
+        public static int NormalizeCapacity(int requested) => Math.Clamp(requested, ProtocolConstants.MinPlayers, ProtocolConstants.MaxPlayers);
+        public static bool IsCapacity(int players) => players >= ProtocolConstants.MinPlayers && players <= ProtocolConstants.MaxPlayers;
+
+        public static bool TryReadCapacity(ILobbyMigrationStore lobby, out int capacity)
+        {
+            int limit = lobby.MemberLimit;
+            string advertised = lobby.Read(MaxKey);
+            if (string.IsNullOrEmpty(advertised))
+            {
+                capacity = limit;
+                return IsCapacity(capacity);
+            }
+            return int.TryParse(advertised, NumberStyles.None, CultureInfo.InvariantCulture, out capacity) &&
+                IsCapacity(capacity) && (limit == 0 || capacity == limit);
+        }
+
         public static string Epoch(ulong host, ulong nonce) => Id(host) + "/" + Nonce(nonce);
         public static string Nonce(ulong value) => value.ToString("x16", CultureInfo.InvariantCulture);
         public static string Id(ulong value) => value.ToString(CultureInfo.InvariantCulture);

@@ -116,6 +116,7 @@ namespace InariOnline.Game.Coop
             try
             {
                 var gm = Singleton<GameManager>.Instance;
+                uint sceneHash = AvatarStateUtil.GetLocalSceneHash(gm);
                 CoopEntityBalancePolicy.CollectPlayerRoster(dst, _inSave, playerId =>
                 {
                     if (playerId == 0)
@@ -125,7 +126,7 @@ namespace InariOnline.Game.Coop
                     if (!_spawned.Contains(playerId) || h == null || h.Machine == null) return default;
                     if (!h.IsProxy) return MakePlayer(h.Machine);
                     var av = h.LastAvatar;
-                    if (av == null) return default;
+                    if (av == null || !CoopEntityBalancePolicy.SameScene(sceneHash, av.SceneHash)) return default;
                     return new PlayerSnapshot
                     {
                         Flags = av.Flags,
@@ -364,7 +365,7 @@ namespace InariOnline.Game.Coop
         private string _lastLoggedHostScene = string.Empty;
         private bool _storySyncApplied;
         private bool _syncStoryForSave;
-        private bool _joinSyncCompleted;      // 首次加入同步（跳过房主已过剧情 + 传送到房主位置）是否已完成
+        private bool _joinSyncCompleted;      // 首次加入时的场景与位置对齐是否已完成
         private long _guestSaveGeneration;
         private uint _roundId;
         private string _beginLoadScene;
@@ -379,7 +380,7 @@ namespace InariOnline.Game.Coop
         private ClientLoadState _entryFailure;
         public StorySyncMsg PendingStorySync => _storySyncApplied ? null : LastStorySync;
         public StorySyncMsg LastStorySync { get; private set; }
-        public bool SyncStoryEnabled { get; set; } = true;
+        public bool SyncStoryEnabled { get; set; }
         /// <summary>断线自动重连后的“回到会话”模式：不重复剧情同步、不切场景/不把领先的客人拉回房主场景，只恢复快照驱动。</summary>
         public bool IsRejoin { get; set; }
         private uint _hostSceneHash;
@@ -461,7 +462,7 @@ namespace InariOnline.Game.Coop
             if (gm.PlayMode == PlayMode.GameMode) TryApplyStorySyncToCurrentSave(gm, _hostSceneName);
             EntitySyncRuntime.ApplyGuestSnapshot(snap);
             SyncLocalPlayerFromSnapshot(snap);
-            SyncHostViewFromSnapshot(snap);
+            CoopRemotePlayerView.UpdateFromSnapshot(snap, _localPlayerId);
         }
 
         /// <summary>采集客人本地角色的权威姿态/动画状态，用于 30Hz 上报给房主显示代理。</summary>
@@ -505,18 +506,6 @@ namespace InariOnline.Game.Coop
             }
             catch (Exception) { msg.Flags = 0; msg.SceneHash = 0; }
             return msg;
-        }
-
-        /// <summary>客人端显示房主操控的角色：用快照里的 PlayerId=0 状态驱动一个只做显示的克隆镜像。</summary>
-        private void SyncHostViewFromSnapshot(Snapshot snap)
-        {
-            foreach (var player in snap.Players ?? Array.Empty<PlayerSnapshot>())
-            {
-                if (player.PlayerId != 0) continue;
-                CoopRemotePlayerView.UpdateFromSnapshot(snap.SceneHash, player);
-                return;
-            }
-            CoopRemotePlayerView.ClearPose();
         }
 
         /// <summary>在回合边界释放临时档，并丢弃上一轮的入场数据。</summary>

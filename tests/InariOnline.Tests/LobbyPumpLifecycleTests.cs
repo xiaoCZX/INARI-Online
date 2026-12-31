@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
@@ -37,6 +38,63 @@ namespace InariOnline.Tests
             Assert.Equal(capacity - 1, room.Session.JoinedPlayerCount);
             Assert.Equal(capacity - 1, room.Pump.ActiveTunnelCount);
             Assert.Equal(capacity, room.Session.Rules.MaxPlayers);
+        }
+
+        [Fact]
+        public void DefaultRoomLetsP3LateJoinAndDeliversFourPlayerSnapshots()
+        {
+            using var room = new Room();
+            var first = room.Add(101, autoJoin: true);
+            room.WaitFor(() => first.Session.State == SessionState.Lobby);
+            var second = room.Add(102, autoJoin: true);
+            room.WaitFor(() => second.Session.State == SessionState.Lobby);
+            Assert.True(room.Session.BeginLoad("SceneX"));
+            room.WaitFor(() => first.Session.State == SessionState.InGame && second.Session.State == SessionState.InGame);
+
+            var third = room.Add(103, autoJoin: true);
+            room.WaitFor(() => third.Session.State == SessionState.InGame && third.Game.Baselines.Count != 0);
+            Assert.Equal(room.Session.RoundId, third.Session.RoundId);
+            Assert.Equal(3, third.Session.LocalPlayerId);
+
+            var slots = new byte[] { 0, 1, 2, 3 };
+            var roster = new VoiceRoster(slots.Select(id => new VoicePeerInfo(id, id + 1u, Room.HostSteam + id)).ToArray());
+            VoiceRoster receivedRoster = null;
+            third.Session.VoiceRosterReceived += value => receivedRoster = value;
+            room.Session.SendControl(3, roster.Encode());
+            room.Session.Tick(0.1f);
+            var guests = new[] { first, second, third };
+            room.WaitFor(() => receivedRoster != null && guests.All(guest => guest.Game.Snapshots.Count != 0));
+            Assert.All(guests, guest =>
+            {
+                Assert.Equal(4, guest.Game.Rules.MaxPlayers);
+                Assert.Equal(slots, guest.Game.Snapshots.Last().Players.Select(player => player.PlayerId));
+            });
+            Assert.Equal(slots, receivedRoster.Peers.Select(peer => peer.PlayerId));
+
+            var extra = room.Add(104);
+            room.WaitFor(() => extra.Pump.State == ClientPumpState.Rejected);
+            Assert.Equal(PumpRejectReason.LobbyFull, extra.Pump.RejectReason);
+        }
+
+        [Fact]
+        public void FullRoomElectsP1ThenP2ThenP3AsEarlierSlotsBecomeIneligible()
+        {
+            using var room = new Room();
+            for (ulong steamId = 101; steamId <= 103; steamId++)
+            {
+                var guest = room.Add(steamId, autoJoin: true);
+                room.WaitFor(() => guest.Session.State == SessionState.Lobby);
+            }
+
+            for (byte slot = 1; slot <= 3; slot++)
+            {
+                var candidate = room.Session.FindMigrationCandidate(room.Members.Contains);
+                Assert.NotNull(candidate);
+                Assert.Equal(slot, candidate.PlayerId);
+                Assert.Equal(100UL + slot, candidate.SteamId);
+                room.Members.Remove(candidate.SteamId);
+            }
+            Assert.Null(room.Session.FindMigrationCandidate(room.Members.Contains));
         }
 
         [Theory]
@@ -434,7 +492,7 @@ namespace InariOnline.Tests
             public double Now;
             private readonly List<Guest> _guests = new List<Guest>();
 
-            public Room(int capacity)
+            public Room(int capacity = ProtocolConstants.MaxPlayers)
             {
                 Admission = new LobbyAdmission(() => Now, Members.Contains, null);
                 Listener = new TestListener(Network.CreateHostListener(HostSteam));

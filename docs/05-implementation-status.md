@@ -1,10 +1,10 @@
-# 05 · 实现进度与验证记录（截至 2026-12-31）
+# 05 · 实现进度与验证记录（截至 2027-01-01）
 
 > 对应代码：`src/`、`tests/`；基线与决策更新见 [04-risk-register.md](04-risk-register.md)；侦察事实见 [recon/00-recon-report.md](recon/00-recon-report.md)。
 
 ## 1. 一句话状态
 
-当前 Playtest 使用协议 **v27 / Pump v3**。Steam 联机已接入角色和战斗同步、客人临时存档、死亡与追赶规则、全员共同剧情 HUD。最新验证与待测步骤见 [3.64 追赶按钮恢复与双端回归](#364-追赶按钮恢复与双端回归协议-v27--pump-v3)。
+当前 Playtest 使用协议 **v27 / Pump v3**。Steam 合作房间默认容量为四名玩家，包含房主和最多三位客人。客人剧情、能力与重生点进度同步默认关闭，客人复制最新兼容本地档至临时存档 #99 后进入房主场景。
 
 ## 2. 已实现并验证
 
@@ -17,7 +17,7 @@
 | 苦无归属（只能瞬移自己的苦无） | `Core/Rules/KunaiRegistry.cs` | 单元测试；游戏原生 `ShurikenObject.PlayerInGameEntity` 已有归属字段，克隆阶段接入 |
 | 联机平衡（怪物血量/韧性条增幅，可选固定值或每加入一人，默认关闭） | `Core/Rules/CoopBalanceOptions.cs` | 单元测试 4 项 |
 | 回环数据报泵 + LiteNetLib 隧道 | `Transport/HostPump.cs`、`ClientPump.cs`、`LiteNetTransport.cs` | 集成测试 8 项：1 房主 + 2 客人经真实回环 UDP + LiteNetLib，5 个通道、8KB 可靠分片、拒绝原因、超长包丢弃、断开释放、错误 key 拒绝 |
-| 大厅创建/搜索/加入/邀请/富状态 | `Steam/SteamLobbyService.cs` | 真实游戏内创建 2 人大厅成功；搜索/加入代码路径已编译但**未做双账号实测** |
+| 大厅创建/搜索/加入/邀请/富状态 | `Steam/SteamLobbyService.cs` | 真实游戏内曾创建 2 人大厅成功；alpha-0.1.0 默认容量为 4 人，搜索/加入代码路径已编译但**未做双账号实测** |
 | SNS P2P 监听/连接 | `Steam/SteamSns.cs` | 真实游戏内 `CreateListenSocketP2P` 成功（句柄 131073）；中继状态变为 Current；客人 `ConnectP2P` 待双账号实测 |
 | 像素风 UI + Zpix | `Mod/PixelTheme.cs`、`NetRunner.cs`、`assets/fonts/zpix.ttf` | 字体加载成功（`fontNames=Zpix/…`）；截图确认 F9 面板可显示（新版像素主题界面已部署到 `.tools/game-run`，待再次截图确认视觉细节） |
 | 自动化测试 | `tests/InariOnline.Tests` | `dotnet test`：**50 通过 / 0 失败** |
@@ -28,6 +28,8 @@
 
 | 规则 | 默认 | 配置键（`BepInEx/config/io.inari.online.cfg`） |
 |---|---|---|
+| 房间容量 | **默认四人，范围二至四人**；房主可调低新房间容量 | `Network.MaxPlayers` |
+| 剧情同步 | **默认关闭**；客人复制自己最新本地进度到 #99，没有兼容本地档时使用全新临时档；客人仍会进入房主场景并完成首次位置对齐。开启时同步房主剧情、能力和重生点并对齐位置 | `Story.SyncStoryWithHost` |
 | 死亡模式 | **模式 2：在上一（最新激活的）重生点复活** | `Rules.DeathMode = RespawnAtLastRespawnPoint` |
 | 死亡惩罚 | **开启**：第 1 次 3s，同一重生点周期每多死一次 +2s，上限 30s；激活新重生点后重置 | `Rules.DeathPenalty.*` |
 | 模式 1 | 可选（观战到新重生点激活） | `Rules.DeathMode = SpectateUntilNextRespawnPoint` |
@@ -99,7 +101,7 @@
 - **场景同步**：房主基线改为 `OutGameData.CurrentSceneName`（当前关卡场景名）；客人收到基线后若本地场景不同，在游戏模式下调用 `GameManager.MoveScene(hostScene, false, true)` 切换场景；每次快照用客人在房主世界的克隆体位置对齐客人本地角色（首次偏差 >0.5 单位立即 `OnTeleport`，之后 >3 单位且 1.5 秒冷却才纠偏）。
 - **召集 / 前往BOSS战（房主权威）**：`Core/Rules/GatherRuleEngine`（单元测试覆盖：单召集、15 秒过期、BOSS 战中的玩家不接收/不能接受、目标顺序 0>1>2>3）＋协议消息 `GatherRequest/Invite/Response/Resolved/State`、`BossGoRequest`；`CoopWorldQuery` 通过 `BossBlackboard.IsBossStarted + BossArena.Contains` 计算谁在 BOSS 战中；游戏内 HUD 显示“召集队友 / 召集进行中 Ns / 前往 BOSS 战 / 同意前往 / 拒绝”与提示。
 - **剧情设置（UI/规则/协议已加，游戏过场钩子待接）**：
-  - 个人开关 `Story.SyncStoryWithHost`（默认开）：大厅内可切换；用于“自动跳过房主已看过的剧情，共同推进的新剧情仍展示”。
+  - 个人开关 `Story.SyncStoryWithHost`（默认关）：大厅内可切换；开启时自动跳过房主已看过的剧情并同步房主能力，关闭时保留客人自己的剧情与能力进度。
   - 房间规则 `Story.CoopCutsceneAllPlayers`（默认关，只取房主设置，写入 `SessionRules` 并随 JoinAccepted/StartSession 下发；协议 v2）：大厅内房主可切换；`CutsceneSyncMsg` 协议已预留。
   - 本轮只完成了设置/规则/协议与 UI；实际跳过/全员同时播放过场需要接入游戏的 `ScenarioManager/TimelineModulePlayer.Skip()` 流程，尚未接入。
 - 协议版本升级为 **2**（`GameBuildCatalog.ProtocolVersion = 2`、`PluginInfo.ProtocolVersion = 2`）；旧包与新包不能互通。测试总数 **90 通过 / 0 失败**。
@@ -116,7 +118,7 @@
 ## 3.11 剧情同步改为“仅在客人加入房间时执行一次”（2026-12-29）
 
 - 移除“全员共同剧情”房间功能与界面入口（`CoopCutsceneAllPlayers` 字段仅保留兼容，不再生效）；不再做“全员触发后同时播放剧情”的持续同步。
-- **剧情与房主同步**（个人开关，默认开）只在客人加入房间/开局时执行一次：
+- **剧情与房主同步**（个人开关，默认关）只在客人加入房间/开局时执行一次：
   1. 房主在客人加入时生成 `StorySyncMsg`（场景、重生点坐标 `OutGameData.SpawnPoint`（为零时用房主当前位置）、房主 `InGameData` 中所有 `*_IsPlayed=true` 的时间线记录键），随基线后通过控制通道发送一次；
   2. 客人开启该开关时：自动进入游戏改用“载入本地存档 → 写入房主已播放剧情记录（`SaveInGameDataPartial`）→ 把本地 `SpawnPoint` 设为房主位置并保存 → 直接 `MoveScene(房主场景)`”，游戏原生 `SkipsAutoPlayForSavedSpawn`（`SpawnPoint != zero`）与已播放记录会让入场/已看过的剧情自动跳过；加载完成后由快照对齐把客人角色传送到房主克隆体（房主位置）并开始输入同步；
   3. 客人关闭该开关时：忽略剧情记录与跳过，仅保留必要的场景/位置同步（仍可正常操作同步）。
@@ -616,7 +618,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/run-test-game.ps1
   - `OnlineRuntime.IsLocalInGameMode` 在 `IsMainMenuSceneLoaded()` 为真时返回 false，使标题页上 `CanEnterGameFromPanel` 正确为真并显示“进入游戏”按钮。
 - **怪物血量/韧性增幅未生效**：
   - 根因 1：`HostSession.StartSession` 先 `SetState(InGame)` 触发房主的 `RefreshAllInScene()`，之后才调用 `_game.OnSessionStarted(rules)` 设置 `CoopRuntime.Rules`——场景加载阶段已生成的怪物在规则生效前被跳过，之后不再刷新；现在 `CoopHostGame.OnSessionStarted`/`CoopClientGame.OnSessionStarted` 设置规则后立即调用 `RefreshAllInScene()`。
-  - 根因 2：`CoopBalanceRuntime` 用 `rules.MaxPlayers`（房间槽位上限）而不是实际玩家数，且客人加入/离开后不刷新；新增 `CoopRuntime.PlayerCount`（房主随 `_joined` 人数变化更新，客人按 2 人起），`CoopHostGame.OnPlayerJoined/OnPlayerLeft` 更新并刷新场景敌人。
+  - 根因 2：`CoopBalanceRuntime` 用 `rules.MaxPlayers`（房间槽位上限）而不是实际玩家数，且客人加入/离开后不刷新；新增 `CoopRuntime.PlayerCount`（房主随 `_joined` 人数变化更新，客人按快照中的实际玩家数更新），`CoopHostGame.OnPlayerJoined/OnPlayerLeft` 更新并刷新场景敌人。
   - 应用后主动通知 HUD：写入 `Health` 并触发 `OnHealthChanged/OnHealthRatioChanged` 与 `EnemyRunTimeData.NotifyMaxHpChanged/NotifyHpChanged`，血条/韧性条立即按新上限显示。
 - **死亡模式1（观战）全体阵亡统一在上一重生点复活**：
   - 新增 `TeamRespawn(0x76)`（房主→所有客人，可靠控制）；`HostSession.BroadcastTeamRespawn`、`ClientSession.TeamRespawnReceived`。
@@ -754,8 +756,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/run-test-game.ps1
 - Steam 所有权传播和音频设备切换的实机步骤见 [LobbyVoiceAudit.manual.md](../tests/InariOnline.Tests/LobbyVoiceAudit.manual.md)。
 - `VoiceEngine`、`VoicePlayback` 和 `VoiceCaptureWatchdog` 的生命周期、设备切换与静音清理沿用大厅审核修复，`OnlineRuntime` 同时保留死亡等待、按收件人召集、跨场景落地回执、追赶与共同剧情 HUD。
 
+
 ## 3.66 模式 1 死亡等待、按收件人召集与跨场景落地回执（协议 v27 / Pump v3）
 
 - 模式 1 在房主取消开局、回大厅或客人离房时保留死亡等待，依靠 `InterruptHostRound` 与 `TeamRespawnState` 继续到原版回调完成。
 - 召集使用每个收件人的 `Pending`、`Accepted`、`Declined`、`Expired`、`Unavailable` 终态，房主不预传送客人代理，跨场景传送通过 `GatherTransferTracker` 和 `GatherArrival` 回执提交实际落点。
 - Release 自动化测试共 **481 通过 / 0 失败 / 0 跳过**，四语词表各 **541 keys**，通过 `python tests/check_language_tables.py --expected-count 541`。手工步骤见 [DeathGather.manual.md](../tests/InariOnline.Tests/DeathGather.manual.md)。
+
+## 3.67 alpha-0.1.0 默认剧情与四人容量（协议 v27 / Pump v3，2027-01-01）
+
+- `Story.SyncStoryWithHost` 与 `CoopClientGame.SyncStoryEnabled` 默认关闭，连接隧道时继续从配置写入运行时开关。剧情同步关闭时客人使用最新兼容主档及 Zone 快照的 #99 副本，无兼容主档时使用干净临时档。房主剧情、能力和重生点数据不会写入客人存档，客人仍通过基线/场景路径进入房主场景，仅在首次加入时对齐位置。
+- `Network.MaxPlayers`、`HostOptions` 与 `SessionRules` 默认四人，配置有效范围为二至四人。无效 Host 容量回退至协议上限，Lobby/Pump/会话、Steam `CreateLobby` 和 `io_max`、成员槽位及 P1→P2→P3 移交均使用相同容量，原 v27 玩家 ID `0–3` 无变更。
+- 客人快照视图按玩家槽位保存同场景队友镜像，客人名牌显示本机与可见远端队友。四人联机测试覆盖三位客人加入、满员拒绝、四人快照/语音成员表、接管顺序与迁移容量。
+- Release 自动化测试 **507 通过 / 0 失败 / 0 跳过**，四语词表各 **541 keys** 并通过语言 QA。协议仍为 v27、Pump 仍为 v3。实机 Steam 双端和三客人场景表现仍需验证。

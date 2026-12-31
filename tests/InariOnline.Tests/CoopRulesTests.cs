@@ -232,6 +232,33 @@ namespace InariOnline.Tests
         }
 
         [Fact]
+        public void FourPlayersKeepIndependentCatchUpReservationsAndRespawnState()
+        {
+            var thirdGuest = new PlayerId(3);
+            var engine = RespawnRuleEngine.CreateDefault(new[] { A, B, C, thirdGuest });
+            engine.OnRespawnPointActivated(1, 5f, thirdGuest);
+            engine.OnRespawnPointActivated(2, 10f, thirdGuest);
+            engine.OnPlayerDied(C, 11f);
+            Assert.Equal(CatchUpReason.PlayerDead, engine.CheckCatchUpTeleport(C, 11f).Reason);
+            Assert.Equal(CatchUpReason.GapTooSmall, engine.CheckCatchUpTeleport(thirdGuest, 11f).Reason);
+
+            var host = engine.ReserveCatchUpTeleport(A, 12f);
+            var guest = engine.ReserveCatchUpTeleport(B, 12f);
+            Assert.True(host.Success);
+            Assert.True(guest.Success);
+            Assert.True(engine.CommitCatchUpTeleport(A, host.ReservationId, landed: true, 13f));
+            Assert.False(engine.CommitCatchUpTeleport(B, guest.ReservationId, landed: false, 13f));
+            engine.Update(14f);
+            Assert.True(engine.TryRespawn(C, 14f));
+            Assert.Equal(2, engine.GetState(A).RespawnPointIndex);
+            Assert.Equal(0, engine.GetState(B).RespawnPointIndex);
+            Assert.Equal(2, engine.GetState(C).RespawnPointIndex);
+            Assert.Equal(2, engine.GetRemainingTeleports(A, 14f));
+            Assert.Equal(3, engine.GetRemainingTeleports(B, 14f));
+            Assert.Equal(3, engine.GetRemainingTeleports(C, 14f));
+        }
+
+        [Fact]
         public void PerHourLimit_ThreeUses_ThenBlocked_UntilWindowSlides()
         {
             var e = Default2P();

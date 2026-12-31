@@ -87,7 +87,7 @@ namespace InariOnline.Game.Coop
         private static CloneHandle SpawnCore(byte playerId, Vector3 worldPos, out string error)
         {
             error = null;
-            if (playerId == 0 || playerId > 3) { error = "playerId must be 1..3"; return null; }
+            if (playerId == 0 || playerId >= ProtocolConstants.MaxPlayers) { error = "playerId must be 1..3"; return null; }
             if (Find(playerId) != null) { error = $"clone for P{playerId} already exists"; return null; }
             try
             {
@@ -186,7 +186,7 @@ namespace InariOnline.Game.Coop
         private static CloneHandle SpawnProxyCore(byte playerId, Vector3 worldPos, out string error)
         {
             error = null;
-            if (playerId == 0 || playerId > 3) { error = "playerId must be 1..3"; return null; }
+            if (playerId == 0 || playerId >= ProtocolConstants.MaxPlayers) { error = "playerId must be 1..3"; return null; }
             if (Find(playerId) != null) { error = $"clone for P{playerId} already exists"; return null; }
             try
             {
@@ -240,7 +240,7 @@ namespace InariOnline.Game.Coop
         public static void ApplyAvatarState(byte playerId, AvatarStateMsg msg)
         {
             if (msg == null) return;
-            if (playerId == 0 || playerId > 3) return;
+            if (playerId == 0 || playerId >= ProtocolConstants.MaxPlayers) return;
             _pendingAvatar[playerId] = msg;
             var h = Find(playerId);
             if (h == null || !h.IsProxy) return;
