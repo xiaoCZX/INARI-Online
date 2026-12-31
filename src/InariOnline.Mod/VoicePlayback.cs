@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using InariOnline.Core.Protocol;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -14,6 +15,10 @@ namespace InariOnline.Mod
         private VoicePcmBuffer _pcm;
         private AudioSource _source;
         private AudioClip _clip;
+        private int _sourceRate;
+        private byte _playerId;
+        private int _configurationChanged;
+        private float _retryOutputAt;
         private volatile float _gain = 1f;
         private bool _registered, _released;
 
@@ -25,7 +30,7 @@ namespace InariOnline.Mod
             {
                 DontDestroyOnLoad(go);
                 playback = go.AddComponent<VoicePlayback>();
-                playback.Init(sourceRate, gain);
+                playback.Init(playerId, sourceRate, gain);
                 return playback;
             }
             catch
@@ -36,13 +41,11 @@ namespace InariOnline.Mod
             }
         }
 
-        private void Init(int sourceRate, float gain)
+        private void Init(byte playerId, int sourceRate, float gain)
         {
-            int outputRate = AudioSettings.outputSampleRate;
-            if (outputRate <= 0) outputRate = 48000;
-            _pcm = new VoicePcmBuffer(sourceRate, outputRate);
+            _sourceRate = sourceRate;
+            _playerId = playerId;
             SetGain(gain);
-            _clip = AudioClip.Create("inari_voice_silence", outputRate / 10, 1, outputRate, false);
             _source = gameObject.AddComponent<AudioSource>();
             _source.playOnAwake = false;
             _source.loop = true;
@@ -53,22 +56,76 @@ namespace InariOnline.Mod
             _source.bypassEffects = true;
             _source.bypassListenerEffects = true;
             _source.bypassReverbZones = true;
-            _source.clip = _clip;
-
             _registered = true;
             if (++_activePlaybacks == 1)
             {
                 SceneManager.sceneLoaded += OnSceneLoaded;
                 SceneManager.sceneUnloaded += OnSceneUnloaded;
             }
-            RefreshListener();
-            _source.Play();
+            bool createdListener = RefreshListener();
+            int outputRate = OutputRate();
+            RebuildOutput(outputRate);
+            AudioSettings.OnAudioConfigurationChanged += OnAudioConfigurationChanged;
+            string listener = createdListener ? "新建 AudioListener" : "复用 AudioListener";
+            InariOnlinePlugin.Log?.LogInfo($"[Voice] 语音播放器已创建：sender=P{playerId} sourceRate={sourceRate} outputRate={outputRate} {listener}");
+        }
+
+        private static int OutputRate()
+        {
+            int rate = AudioSettings.outputSampleRate;
+            return rate > 0 ? rate : 48000;
+        }
+
+        private void OnAudioConfigurationChanged(bool deviceWasChanged) => Interlocked.Exchange(ref _configurationChanged, 1);
+
+        private void Update()
+        {
+            if (_released || Time.unscaledTime < _retryOutputAt || Interlocked.Exchange(ref _configurationChanged, 0) == 0) return;
+            try
+            {
+                int rate = OutputRate();
+                bool createdListener = RefreshListener();
+                RebuildOutput(rate);
+                string listener = createdListener ? "新建 AudioListener" : "复用 AudioListener";
+                InariOnlinePlugin.Log?.LogInfo($"[Voice] 输出设备已刷新：sender=P{_playerId} outputRate={rate} {listener}");
+            }
+            catch (Exception ex)
+            {
+                _retryOutputAt = Time.unscaledTime + 2f;
+                Interlocked.Exchange(ref _configurationChanged, 1);
+                InariOnlinePlugin.Log?.LogWarning("[Voice] 重建输出设备失败：" + ex.GetType().Name);
+            }
+        }
+
+        private void RebuildOutput(int outputRate)
+        {
+            var pcm = new VoicePcmBuffer(_sourceRate, outputRate);
+            var clip = AudioClip.Create("inari_voice_silence", outputRate / 10, 1, outputRate, false);
+            if (clip == null) throw new InvalidOperationException("Unity AudioClip creation failed");
+            var previousClip = _clip;
+            try
+            {
+                _source.Stop();
+                _source.clip = clip;
+                _clip = clip;
+                Interlocked.Exchange(ref _pcm, pcm)?.Close();
+                _source.Play();
+            }
+            finally
+            {
+                if (_clip != clip)
+                {
+                    pcm.Close();
+                    Destroy(clip);
+                }
+                else if (previousClip != null) Destroy(previousClip);
+            }
         }
 
         private static void OnSceneLoaded(Scene scene, LoadSceneMode mode) => RefreshListener();
         private static void OnSceneUnloaded(Scene scene) => RefreshListener();
 
-        private static void RefreshListener()
+        private static bool RefreshListener()
         {
             // 游戏主要使用 FMOD。没有 Unity AudioListener 的场景由所有语音源共享一个监听器。
             var listeners = FindObjectsByType<AudioListener>(FindObjectsSortMode.None);
@@ -77,15 +134,16 @@ namespace InariOnline.Mod
                 if (listener != _fallbackListener && listener.isActiveAndEnabled)
                 {
                     RemoveFallbackListener();
-                    return;
+                    return false;
                 }
             }
-            if (_fallbackListener != null) return;
+            if (_fallbackListener != null) return false;
             var go = new GameObject("InariOnline_Voice_Listener") { hideFlags = HideFlags.HideAndDontSave };
             try
             {
                 DontDestroyOnLoad(go);
                 _fallbackListener = go.AddComponent<AudioListener>();
+                return true;
             }
             catch
             {
@@ -108,7 +166,8 @@ namespace InariOnline.Mod
 
         private void OnAudioFilterRead(float[] data, int channels)
         {
-            if (_pcm != null) _pcm.Read(data, channels, _gain);
+            var pcm = Volatile.Read(ref _pcm);
+            if (pcm != null) pcm.Read(data, channels, _gain);
             else Array.Clear(data, 0, data.Length);
         }
 
@@ -125,8 +184,9 @@ namespace InariOnline.Mod
         {
             if (_released) return;
             _released = true;
+            AudioSettings.OnAudioConfigurationChanged -= OnAudioConfigurationChanged;
             // 先阻断音频回调读入旧 PCM，再在主线程停播、解除 Clip 引用并销毁对象。
-            _pcm?.Close();
+            Interlocked.Exchange(ref _pcm, null)?.Close();
             if (_source != null)
             {
                 _source.Stop();

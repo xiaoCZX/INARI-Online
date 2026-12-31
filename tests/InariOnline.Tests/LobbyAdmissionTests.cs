@@ -7,6 +7,22 @@ namespace InariOnline.Tests
 {
     public sealed class LobbyAdmissionTests
     {
+        [Fact]
+        public void UnsafeLateJoinClosesNewAdmissionButKeepsExistingMemberReconnect()
+        {
+            var admission = new LobbyAdmission(() => 0, _ => true, null);
+            var first = new HostConnection(1, 11, 1, 101);
+            var newMember = new HostConnection(1, 22, 2, 202);
+            admission.Joined(first);
+            admission.AllowNewJoins = false;
+            Assert.Null(admission.ValidateJoin(first, new JoinRequestMsg { ClientNonce = 101 }));
+            Assert.Equal(JoinRejectReason.GameInProgress, admission.ValidateJoin(newMember, new JoinRequestMsg { ClientNonce = 202 }));
+            admission.MemberLeft(11);
+            Assert.Equal(JoinRejectReason.GameInProgress, admission.ValidateJoin(first, new JoinRequestMsg { ClientNonce = 101 }));
+            admission.AllowNewJoins = true;
+            Assert.Null(admission.ValidateJoin(newMember, new JoinRequestMsg { ClientNonce = 202 }));
+        }
+
         [Theory]
         [InlineData(false, JoinApprovalState.Rejected)]
         [InlineData(true, JoinApprovalState.Approved)]

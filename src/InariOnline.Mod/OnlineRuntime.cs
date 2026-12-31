@@ -79,8 +79,8 @@ namespace InariOnline.Mod
                 if (req.RemoteSteamId == _lobby.HostSteamId || !_lobby.IsMember(req.RemoteSteamId))
                     return PumpValidationResult.Reject(PumpRejectReason.NotMember, "not a guest in this lobby");
                 ulong owner = _lobby.GetCurrentOwnerSteamId();
-                if (_admission.Paused || (owner != 0 && owner != _lobby.HostSteamId))
-                    return PumpValidationResult.Reject(PumpRejectReason.GameInProgress, "host handoff in progress");
+                if (owner != _lobby.HostSteamId || !_admission.CanStartJoin(req.RemoteSteamId))
+                    return PumpValidationResult.Reject(PumpRejectReason.GameInProgress, "room admission paused");
                 if (!_admission.PasswordMatches(req.Hello.PasswordProof))
                     return PumpValidationResult.Reject(PumpRejectReason.InvalidPassword, "room password required");
                 var approval = _admission.GetApproval(req.RemoteSteamId, req.Hello.ClientNonce);
@@ -172,15 +172,17 @@ namespace InariOnline.Mod
         private static float _migrationReconnectDeadline;
         private static float _nextGuestHandoffPoll;
         private static LobbyHandoff _outgoingHandoff;
-        private static float _handoffDeadline, _handoffRetryAt;
+        private static float _handoffDeadline, _handoffRetryAt, _handoffRecoveryDeadline, _handoffDepartureDeadline;
         private static bool _transferRequested, _handoffAborting;
         private static UiMessage _handoffLeaveStatus;
         private static LobbyHandoff _guestHandoff;
         private static bool _guestHandoffFailed;
+        private static LobbyHandoff _followedHandoff;
         private static LobbyHandoff _hostAwaitingOldLeave;
         private static bool _migratedHostAwaitingTitle;
         private static byte[] _localRuleSettings;
-        private static ulong _joinedHostNonce, _joinAttemptId;
+        private static ulong _admittedHostNonce, _joinAttemptId;
+        private static bool _handoffPasswordRequired;
         private static float _nextLobbyMetaMaintain;
         private static readonly Dictionary<byte, bool> _guestBossFight = new Dictionary<byte, bool>(); // 客人本机上报的“在 BOSS 战中”状态
         private static readonly Dictionary<byte, string> _guestSceneNames = new Dictionary<byte, string>(); // 客人本机上报的当前关卡场景名
@@ -239,6 +241,10 @@ namespace InariOnline.Mod
         private static bool _joinApprovalWaiting;
         private static float _joinApprovalStartedAt;
         public static Action<ulong, bool> JoinPasswordPrompt;
+        internal static Action<bool, Action<string>> HandoffPasswordPrompt;
+        internal static bool HandoffPasswordNeeded => Role == LobbyRole.Guest && _handoffPasswordRequired;
+        internal static bool ShowHostHandoffStatus => Role == LobbyRole.Host &&
+            (_outgoingHandoff != null || _hostAwaitingOldLeave != null || _status.Key?.StartsWith("lobby.handoff_", StringComparison.Ordinal) == true);
         public static bool RoomIsPublic => _roomIsPublic;
         /// <summary>本机是否被该大厅的房主踢出过（在加入前直接拦截，避免反复加入大厅再被隧道握手拒绝）。</summary>
         public static bool IsKickedFromLobby(ulong lobbyId) => _kickedLobbyId != 0 && lobbyId == _kickedLobbyId;
@@ -312,8 +318,6 @@ namespace InariOnline.Mod
         public static bool RoomCoopCutscene => CutsceneSync.Available && CurrentRoomRules?.CoopCutsceneAllPlayers == true;
 
         private static float _nextRelayPoll;
-        private static float _clientTunnelStartedAt;
-        private static bool _clientTunnelTimedOut;
         private static float _nextOwnerCheck;
 
         public sealed class FriendEntry
@@ -1430,7 +1434,7 @@ namespace InariOnline.Mod
 
         private static void TryBeginHostLoad(string sceneName)
         {
-            if (_hostSession == null || _hostSession.State != SessionState.Lobby) return;
+            if (_hostSession == null || _hostSession.State != SessionState.Lobby || _outgoingHandoff != null || _hostAwaitingOldLeave != null) return;
             if (_hostSession.JoinedPlayerCount == 0)
             {
                 _hostBeginLoadPending = true;
@@ -1472,6 +1476,26 @@ namespace InariOnline.Mod
         private static string LoadRecoveryKey(RoundEndReason reason) => reason == RoundEndReason.LoadTimedOut
             ? "ui.lobby.round_load_timeout" : "ui.lobby.round_load_failed";
 
+        private static bool IsSafeForLateJoin()
+        {
+            var gm = Singleton<GameManager>.Instance;
+            return Lobby.AllowLateJoin && _hostSession.HostSceneReady && gm?.PlayMode == PlayMode.GameMode &&
+                gm.SceneTranslationManager?.IsLoadingScene == false && !BossFightActive &&
+                _cutsceneGates.Count == 0 && !CoopWorldQuery.IsLocalCutsceneActive();
+        }
+
+        private static bool CanOpenHostEntry(SessionState state) =>
+            LobbyPublication.CanOpenEntry(state, state == SessionState.InGame && IsSafeForLateJoin());
+
+        private static void SyncHostLobbyState(SessionState state)
+        {
+            if (Lobby?.Role != LobbyRole.Host || _outgoingHandoff != null || _hostAwaitingOldLeave != null) return;
+            bool joinable = CanOpenHostEntry(state);
+            _admission.AllowNewJoins = joinable;
+            string phase = LobbyPublication.StateName(state);
+            if (Lobby.LobbyState != phase || Lobby.IsJoinable != joinable) Lobby.SetLobbyState(phase, joinable);
+        }
+
         public static void Poll()
         {
             CoopClientGame.PollGuestSaveCleanup();
@@ -1506,20 +1530,27 @@ namespace InariOnline.Mod
 
             if (Role == LobbyRole.Host)
             {
+                if (_migratedHostAwaitingTitle && IsMainMenuSceneLoaded()) _migratedHostAwaitingTitle = false;
                 bool inGame = _hostAwaitingOldLeave == null && !_migratedHostAwaitingTitle && ObserveHostRoundScene();
+                if (_hostSession != null) SyncHostLobbyState(_hostSession.State);
                 _hostSession?.SetCombatScene(combatScene);
                 _hostAdapter?.Poll();
                 _admission?.Tick();
                 _hostSession?.Tick(networkDelta);
                 TickHostHandoff(now);
                 if (Role != LobbyRole.Host) return;
-                if (_hostAwaitingOldLeave != null || (_migratedHostAwaitingTitle && !IsMainMenuSceneLoaded())) return;
-                _migratedHostAwaitingTitle = false;
                 if (_outgoingHandoff == null && _hostAwaitingOldLeave == null && now >= _nextLobbyMetaMaintain)
                 {
                     _nextLobbyMetaMaintain = Time.unscaledTime + 1f;
-                    try { Lobby?.MaintainHostMetadata(); } catch (Exception) { }
+                    if (Lobby.HostedLobbyOwnerChanged())
+                    {
+                        CloseFailedHandoff();
+                        return;
+                    }
+                    if (Lobby.MaintainHostMetadata() && _status.Key == "lobby.handoff_open_retry")
+                        _status = Localized("lobby.handoff_new_host");
                 }
+                if (_hostAwaitingOldLeave != null || _migratedHostAwaitingTitle) return;
                 RegisterHostPlayerIfNeeded();
                 HostPollGather();
                 if (inGame)
@@ -1531,6 +1562,7 @@ namespace InariOnline.Mod
                 HostPollCatchUp(now);
                 HostPollCutsceneGates(now);
                 TickPendingHostTeleport(now);
+                if (_hostSession != null) SyncHostLobbyState(_hostSession.State);
             }
             else if (Role == LobbyRole.Guest)
             {
@@ -1542,9 +1574,9 @@ namespace InariOnline.Mod
                 }
                 TickGuestHandoff(now);
                 if (Role != LobbyRole.Guest) return;
-                if (!_migrationWaiting && _joinApprovalWaiting)
+                if (!_migrationWaiting && _guestHandoff == null && _joinApprovalWaiting)
                 {
-                    if (now >= _joinApprovalStartedAt + LobbyAdmission.ApprovalSeconds + 3f)
+                    if (now >= _joinApprovalStartedAt + LobbyAdmission.ApprovalSeconds + PumpProtocol.JoinTimeoutSeconds + PumpProtocol.HelloTimeoutSeconds)
                     {
                         LeaveRoom(Localized("lobby.approval_expired"));
                         return;
@@ -1555,17 +1587,10 @@ namespace InariOnline.Mod
                         StartClientTunnel(isRetry: true);
                     }
                 }
-                if (!_joinApprovalWaiting && !_migrationWaiting && _clientRetryAt > 0f && now >= _clientRetryAt)
+                if (!_joinApprovalWaiting && !_migrationWaiting && _guestHandoff == null && _clientRetryAt > 0f && now >= _clientRetryAt)
                 {
                     _clientRetryAt = 0f;
                     StartClientTunnel(isRetry: true);
-                }
-                if (!_migrationWaiting && _clientPump != null && !_clientTunnelTimedOut && !TunnelReady && now - _clientTunnelStartedAt > 8f)
-                {
-                    _clientTunnelTimedOut = true;
-                    _clientAdapter?.DisconnectPeer(ClientSession.HostPeerId, DisconnectReasonCode.Timeout);
-                    _clientPump.Close();
-                    TryScheduleClientRetry(Localized("error.timeout"));
                 }
                 _clientPump?.Poll();
                 _clientSession?.SetCombatScene(_clientGame?.HasActiveTempSave == true && IsLocalInGameMode() ? combatScene : 0);
@@ -1837,6 +1862,7 @@ namespace InariOnline.Mod
                 InariOnlinePlugin.Log.LogWarning("[Online] Leave：" + ex.Message);
             }
             LeaveLocalSession();
+            Busy = false;
             _status = statusOverride ?? Localized("lobby.left");
         }
 
@@ -1855,8 +1881,9 @@ namespace InariOnline.Mod
                 Busy = true;
                 _admission.Paused = true;
                 _handoffLeaveStatus = leaveStatus;
-                _handoffDeadline = Time.unscaledTime + 8f;
+                _handoffDeadline = Time.unscaledTime + LobbyHandoff.PrepareSeconds;
                 _handoffRetryAt = 0f;
+                _handoffRecoveryDeadline = _handoffDepartureDeadline = 0f;
                 _transferRequested = false;
                 _handoffAborting = !Lobby.PrepareHandoff(_outgoingHandoff);
                 if (!_handoffAborting)
@@ -1884,22 +1911,26 @@ namespace InariOnline.Mod
             {
                 if (_hostAwaitingOldLeave != null)
                 {
-                    if (!Lobby.IsMember(SteamGateway.LocalSteamId) || Lobby.IsMember(_hostAwaitingOldLeave.OldHost)) return;
-                    if (_hostAwaitingOldLeave.WasJoinable && !Lobby.OpenHostedLobby())
+                    bool graceElapsed = now >= _handoffDepartureDeadline;
+                    if (!Lobby.CanOpenAfterHandoff(_hostAwaitingOldLeave, graceElapsed))
                     {
-                        _status = Localized("lobby.handoff_open_retry");
+                        if (graceElapsed) CloseFailedHandoff();
                         return;
                     }
+                    bool opened = Lobby.SetLobbyState("lobby", true);
                     _hostAwaitingOldLeave = null;
                     Busy = false;
-                    _status = Localized("lobby.handoff_new_host");
+                    _status = Localized(opened ? "lobby.handoff_new_host" : "lobby.handoff_open_retry");
                     AddLocalSystemChat(_status);
                     return;
                 }
 
                 var handoff = _outgoingHandoff;
-                if (Lobby.ConfirmHandoff(handoff))
+                bool committed = _handoffDepartureDeadline > 0f ? Lobby.HasCommittedHandoffOwner(handoff) : Lobby.ConfirmHandoff(handoff);
+                if (committed)
                 {
+                    if (_handoffDepartureDeadline == 0f) _handoffDepartureDeadline = now + LobbyHandoff.OldHostLeaveGraceSeconds;
+                    if (now < _handoffDepartureDeadline && !Lobby.HandoffObservedByGuests(handoff)) return;
                     Lobby.LeaveForMigration();
                     var result = _handoffLeaveStatus ?? Localized("lobby.handoff_left");
                     LeaveLocalSession();
@@ -1907,44 +1938,82 @@ namespace InariOnline.Mod
                     _status = result;
                     return;
                 }
+                if (_handoffDepartureDeadline > 0f) _handoffDepartureDeadline = 0f;
 
-                ulong owner = Lobby.GetCurrentOwnerSteamId();
-                if (owner != handoff.OldHost)
+                if (_handoffAborting || now >= _handoffDeadline || Lobby.HandoffSuccessorUnavailable(handoff))
                 {
-                    if (now >= _handoffDeadline) _status = Localized("lobby.handoff_waiting_for_commit");
+                    RecoverHostHandoff(handoff, now);
                     return;
                 }
+                if (Lobby.GetCurrentOwnerSteamId() != handoff.OldHost) return;
 
                 string response = Lobby.HandoffResponse(handoff);
                 bool candidateConnected = _hostPump.TryGetPlayerIdBySteam(handoff.Successor, out var slot) &&
                     _hostSession.TryGetPeer(slot.Value, out var peer) && peer.Connected && peer.Joined && peer.SteamId == handoff.Successor;
-                if (_handoffAborting || now >= _handoffDeadline || response == "!" + handoff.ReadyValue ||
-                    (!_transferRequested && !candidateConnected))
+                if (response == "!" + handoff.ReadyValue || (!_transferRequested && !candidateConnected))
                 {
-                    _handoffAborting = true;
-                    if (!Lobby.RestoreHandoff(handoff))
-                    {
-                        _status = Localized("lobby.handoff_restore_retry");
-                        return;
-                    }
-                    _outgoingHandoff = null;
-                    _admission.Paused = false;
-                    Busy = false;
-                    _status = Localized("lobby.handoff_restored");
-                    HostBroadcastSystemChat("lobby.handoff_cancelled");
+                    RecoverHostHandoff(handoff, now);
                     return;
                 }
                 if (_transferRequested || response != handoff.ReadyValue) return;
                 _transferRequested = Lobby.TransferLobbyOwnership(handoff);
                 _handoffAborting = !_transferRequested;
-                _handoffDeadline = now + 12f;
+                _handoffDeadline = now + LobbyHandoff.CommitSeconds;
                 _status = _transferRequested ? Localized("lobby.handoff_confirming_owner") : Localized("lobby.handoff_owner_refused");
             }
             catch (Exception ex)
             {
-                _status = Localized("lobby.handoff_error");
                 InariOnlinePlugin.Log.LogWarning("[Migration] 移交处理失败：" + ex.Message);
+                if ((_handoffDepartureDeadline > 0f && now >= _handoffDepartureDeadline) ||
+                    (_handoffRecoveryDeadline > 0f && now >= _handoffRecoveryDeadline) ||
+                    (_handoffDepartureDeadline == 0f && now >= _handoffDeadline + LobbyHandoff.RecoverySeconds))
+                {
+                    CloseFailedHandoff();
+                    return;
+                }
+                _status = Localized("lobby.handoff_error");
                 _handoffRetryAt = now + 1f;
+            }
+        }
+
+        private static void RecoverHostHandoff(LobbyHandoff handoff, float now)
+        {
+            _handoffAborting = true;
+            if (_handoffRecoveryDeadline == 0f) _handoffRecoveryDeadline = now + LobbyHandoff.RecoverySeconds;
+            var state = _hostSession.State;
+            bool joinable = CanOpenHostEntry(state);
+            switch (Lobby.RecoverHandoff(handoff, LobbyPublication.StateName(state), joinable, now >= _handoffRecoveryDeadline))
+            {
+                case LobbyHandoffRecovery.Restored:
+                    _outgoingHandoff = null;
+                    _handoffLeaveStatus = null;
+                    _admission.AllowNewJoins = joinable;
+                    _admission.Paused = false;
+                    Busy = false;
+                    _status = Localized("lobby.handoff_restored");
+                    HostBroadcastSystemChat("lobby.handoff_cancelled");
+                    break;
+                case LobbyHandoffRecovery.Failed:
+                    CloseFailedHandoff();
+                    break;
+                default:
+                    _status = Localized("lobby.handoff_restore_retry");
+                    break;
+            }
+        }
+
+        private static void CloseFailedHandoff()
+        {
+            HostNotifyClose("lobby.host_closed", "host handoff failed");
+            try
+            {
+                Lobby.Leave();
+                LeaveLocalSession();
+            }
+            finally
+            {
+                Busy = false;
+                _status = Localized("lobby.handoff_unconfirmed");
             }
         }
 
@@ -1970,7 +2039,7 @@ namespace InariOnline.Mod
         {
             if (_migrationWaiting || Lobby?.HostDepartureConfirmed() != true) return false;
             _migrationWaiting = true;
-            _migrationDeadline = Time.unscaledTime + 15f;
+            if (_guestHandoff == null) _migrationDeadline = Time.unscaledTime + 15f;
             _clientRetryAt = 0f;
             _clientRetryScheduled = false;
             if (_guestHandoff == null)
@@ -1989,46 +2058,66 @@ namespace InariOnline.Mod
             _nextGuestHandoffPoll = now + 0.25f;
             try
             {
-                if (Lobby.TryReadHandoff(out var handoff) && IsAuthorizedHandoff(handoff))
+                if (_migrationWaiting && _followedHandoff != null)
                 {
-                    bool selected = handoff.Successor == SteamGateway.LocalSteamId && _joinedHostNonce == handoff.OldNonce;
-                    if (_guestHandoff?.NewNonce != handoff.NewNonce)
+                    if (TryRestoreFollowedHandoff()) return;
+                    if (now >= _handoffRetryAt)
+                    {
+                        _handoffRetryAt = now + 1f;
+                        Lobby.ReturnHandoffOwnership(_followedHandoff);
+                    }
+                }
+                if (Lobby.TryReadHandoff(out var handoff) && Lobby.IsHandoffAuthorized(handoff, _guestHandoff, _hostHandoffNotice))
+                {
+                    ulong local = SteamGateway.LocalSteamId;
+                    bool selected = handoff.Successor == local && _admittedHostNonce == handoff.OldNonce;
+                    if (_guestHandoff?.Encoded != handoff.Encoded)
                     {
                         _guestHandoff = handoff;
                         _guestHandoffFailed = false;
-                        if (selected) Lobby.RespondToHandoff(handoff, ready: true);
+                        _handoffRetryAt = 0f;
+                        _migrationDeadline = now + LobbyHandoff.GuestWaitSeconds;
                     }
-                    if (Lobby.GetCurrentOwnerSteamId() == SteamGateway.LocalSteamId)
+                    if (selected && !_guestHandoffFailed && _guestAutoLeaveAt == 0f) Lobby.RespondToHandoff(handoff, ready: true);
+                    ulong owner = Lobby.GetCurrentOwnerSteamId();
+                    if (owner == local)
                     {
-                        if (selected && !_guestHandoffFailed) BecomeMigratedHost(handoff, now);
+                        if (selected && !_guestHandoffFailed && _guestAutoLeaveAt == 0f) BecomeMigratedHost(handoff, now);
                         else if (now >= _handoffRetryAt)
                         {
                             _handoffRetryAt = now + 1f;
                             Lobby.ReturnHandoffOwnership(handoff);
                         }
                     }
-                    else if (_joinedHostNonce == handoff.OldNonce && Lobby.FollowHandoff(handoff))
+                    else if (_guestAutoLeaveAt == 0f && Lobby.FollowHandoff(handoff))
                     {
+                        try { Lobby.RespondToHandoff(handoff, ready: true); }
+                        catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[Migration] 无法确认已跟随移交：" + ex.GetType().Name); }
                         ResetGuestForHandoff();
+                        _followedHandoff = handoff;
                         _joinAttemptId = NewNonce();
                         _guestHandoff = null;
                         _hostHandoffNotice = null;
                         _migrationWaiting = false;
-                        _migrationReconnectDeadline = now + 25f;
-                        _status = Localized("lobby.handoff_reconnecting");
-                        AddLocalSystemChat(_status);
-                        StartClientTunnel();
+                        if (Lobby.TryRefreshJoinPassword()) ResumeMigratedGuest();
+                        else RequireHandoffPassword();
                     }
+                    else if (owner != 0 && owner != handoff.OldHost) HandleHostGone("Steam 大厅所有权已变化");
                 }
-                else if (_guestHandoff != null && !Lobby.HandoffStillPublished(_guestHandoff) && !Lobby.HostDepartureConfirmed())
+                else if ((_guestHandoff != null || _migrationWaiting) && Lobby.HasRestoredHost())
                 {
                     bool reconnect = _guestHandoffFailed || _clientSession == null || _clientSession.State == SessionState.Closed;
                     _guestHandoff = null;
                     _hostHandoffNotice = null;
                     _guestHandoffFailed = false;
                     _migrationWaiting = false;
+                    _hostLostChecks = 0;
                     _status = Localized("lobby.handoff_cancelled");
-                    if (reconnect && _guestAutoLeaveAt == 0f && !_joinApprovalWaiting) StartClientTunnel(isRetry: true);
+                    if (reconnect && _guestAutoLeaveAt == 0f && !_joinApprovalWaiting)
+                    {
+                        if (Lobby.TryRefreshJoinPassword()) StartClientTunnel(isRetry: true);
+                        else RequireHandoffPassword();
+                    }
                 }
             }
             catch (Exception ex)
@@ -2036,22 +2125,60 @@ namespace InariOnline.Mod
                 InariOnlinePlugin.Log.LogWarning("[Migration] 无法确认移交状态：" + ex.Message);
             }
             if (Role != LobbyRole.Guest) return;
-            if (_migrationWaiting && now >= _migrationDeadline)
-            {
-                // A failed successor keeps trying to return ownership while the old host is still here.
-                if (_guestHandoffFailed && _guestHandoff != null && Lobby.IsMember(_guestHandoff.OldHost))
-                {
-                    _status = Localized("lobby.handoff_returning_owner");
-                    return;
-                }
+            if ((_migrationWaiting || _guestHandoff != null) && now >= _migrationDeadline)
                 LeaveRoom(Localized("lobby.handoff_unconfirmed"));
-            }
             else if (_migrationReconnectDeadline > 0f && now >= _migrationReconnectDeadline)
                 LeaveRoom(Localized("lobby.handoff_reconnect_timeout"));
         }
 
-        private static bool IsAuthorizedHandoff(LobbyHandoff handoff) => _guestHandoff?.Encoded == handoff.Encoded ||
-            handoff.MatchesNotice(_hostHandoffNotice) || Lobby.IsHandoffPreparedByOldOwner(handoff);
+        private static bool TryRestoreFollowedHandoff()
+        {
+            if (_followedHandoff == null || !Lobby.TryFollowRestoredHandoff(_followedHandoff)) return false;
+            ResetGuestForHandoff();
+            _followedHandoff = null;
+            _migrationWaiting = false;
+            _joinAttemptId = NewNonce();
+            if (Lobby.TryRefreshJoinPassword()) ResumeMigratedGuest();
+            else RequireHandoffPassword();
+            return true;
+        }
+
+        private static void RequireHandoffPassword()
+        {
+            if (_handoffPasswordRequired) return;
+            _handoffPasswordRequired = true;
+            _status = Localized("lobby.handoff_password_required");
+            _joinApprovalWaiting = false;
+            _joinApprovalRetryAt = _clientRetryAt = 0f;
+            _clientRetryScheduled = false;
+            _migrationReconnectDeadline = Time.unscaledTime + 60f;
+            OpenHandoffPasswordPrompt();
+        }
+
+        internal static void OpenHandoffPasswordPrompt() => OpenHandoffPasswordPrompt(incorrect: false);
+
+        private static void OpenHandoffPasswordPrompt(bool incorrect)
+        {
+            if (!HandoffPasswordNeeded) return;
+            ulong id = Lobby.CurrentLobbyId;
+            ulong nonce = Lobby.SessionNonce;
+            HandoffPasswordPrompt?.Invoke(incorrect, password =>
+            {
+                if (!HandoffPasswordNeeded || Lobby.CurrentLobbyId != id || Lobby.SessionNonce != nonce) return;
+                if (Lobby.TryRefreshJoinPassword(password)) ResumeMigratedGuest();
+                else OpenHandoffPasswordPrompt(incorrect: true);
+            });
+        }
+
+        private static void ResumeMigratedGuest()
+        {
+            _handoffPasswordRequired = false;
+            _migrationReconnectDeadline = Time.unscaledTime + PumpProtocol.JoinTimeoutSeconds * 2 +
+                PumpProtocol.HelloTimeoutSeconds + LobbyAdmission.ApprovalSeconds + 5f;
+            _status = Localized("lobby.handoff_reconnecting");
+            AddLocalSystemChat(_status);
+            StartClientTunnel();
+        }
 
         private static void ResetGuestForHandoff()
         {
@@ -2064,6 +2191,10 @@ namespace InariOnline.Mod
             _clientRetryAt = 0f;
             _clientRetryScheduled = false;
             _hostLostChecks = 0;
+            _pendingHostGoneReason = null;
+            _admittedHostNonce = 0;
+            _handoffPasswordRequired = false;
+            TunnelReady = false;
         }
 
         private static void BecomeMigratedHost(LobbyHandoff handoff, float now)
@@ -2083,6 +2214,7 @@ namespace InariOnline.Mod
                 _migrationWaiting = false;
                 Busy = true;
                 _handoffRetryAt = 0f;
+                _handoffDepartureDeadline = now + LobbyHandoff.OldHostLeaveGraceSeconds;
                 _status = Localized("lobby.handoff_waiting_for_departure");
             }
             catch (Exception ex)
@@ -2091,7 +2223,7 @@ namespace InariOnline.Mod
                 CoopRuntime.ResetSession();
                 _guestHandoffFailed = true;
                 _migrationWaiting = true;
-                _migrationDeadline = now + 15f;
+                _migrationDeadline = now + LobbyHandoff.GuestWaitSeconds;
                 _handoffRetryAt = now;
                 _status = Localized("lobby.handoff_returning_owner");
                 InariOnlinePlugin.Log.LogWarning("[Migration] 接管失败：" + ex.Message);
@@ -2198,6 +2330,7 @@ namespace InariOnline.Mod
             };
             _hostSession.StateChanged += st =>
             {
+                SyncHostLobbyState(st);
                 if (st != SessionState.InGame) ClearCombatRound();
                 if (st == SessionState.Loading) StartVoiceRound();
                 else if (st == SessionState.Lobby || st == SessionState.Closed)
@@ -2351,7 +2484,7 @@ namespace InariOnline.Mod
         {
             bool wasConnected = TunnelReady;
             TunnelReady = false;
-            if (_clientRetryScheduled || _migrationWaiting || _guestAutoLeaveAt > 0f || Role != LobbyRole.Guest) return;
+            if (_clientRetryScheduled || _migrationWaiting || _handoffPasswordRequired || _guestAutoLeaveAt > 0f || Role != LobbyRole.Guest) return;
             if (Lobby.HostDepartureConfirmed())
             {
                 _pendingHostGoneReason = reason.Render();
@@ -2409,8 +2542,6 @@ namespace InariOnline.Mod
                 PasswordProof = Lobby.PasswordProof
             };
             _clientPump = new ClientPump(_clientLink, hello);
-            _clientTunnelStartedAt = Time.unscaledTime;
-            _clientTunnelTimedOut = false;
             _clientPump.Opened += OnClientPumpOpened;
             _clientPump.Rejected += OnClientPumpRejected;
 
@@ -2438,6 +2569,11 @@ namespace InariOnline.Mod
             _clientGame.OnSessionEndedCallback = (reason, message) =>
             {
                 var rejection = _clientSession?.LastJoinRejection;
+                if (rejection == JoinRejectReason.InvalidPassword && _migrationReconnectDeadline > 0f)
+                {
+                    RequireHandoffPassword();
+                    return;
+                }
                 bool kicked = reason == DisconnectReasonCode.Kicked || rejection == JoinRejectReason.Kicked;
                 UiMessage leaveStatus = kicked ? Localized("lobby.kicked") : (reason, rejection) switch
                 {
@@ -2474,7 +2610,8 @@ namespace InariOnline.Mod
             });
             _clientSession.Joined += () =>
             {
-                _joinedHostNonce = Lobby.SessionNonce;
+                _clientPump.CompleteJoin();
+                _admittedHostNonce = Lobby.SessionNonce;
                 _migrationReconnectDeadline = 0f;
                 _clientConnectAttempts = 0;
                 _clientRetryAt = 0f;
@@ -2671,7 +2808,10 @@ namespace InariOnline.Mod
                 case PumpRejectReason.ApprovalCancelled: QueueGuestLeave(Localized("lobby.approval_cancelled"), kicked: true); break;
                 case PumpRejectReason.ApprovalVanished: QueueGuestLeave(Localized("lobby.approval_vanished"), kicked: true); break;
                 case PumpRejectReason.SessionClosed: QueueGuestLeave(Localized("lobby.host_closed")); break;
-                case PumpRejectReason.InvalidPassword: QueueGuestLeave(Localized("lobby.password_changed")); break;
+                case PumpRejectReason.InvalidPassword:
+                    if (_migrationReconnectDeadline > 0f) RequireHandoffPassword();
+                    else QueueGuestLeave(Localized("lobby.password_changed"));
+                    break;
                 case PumpRejectReason.VersionMismatch: QueueGuestLeave(Localized("ui.lobby.protocol_mismatch")); break;
                 case PumpRejectReason.GameBuildMismatch: QueueGuestLeave(Localized("ui.lobby.build_mismatch")); break;
                 case PumpRejectReason.NotMember: QueueGuestLeave(Localized("lobby.not_member")); break;
@@ -2780,9 +2920,13 @@ namespace InariOnline.Mod
             _handoffLeaveStatus = null;
             _guestHandoff = null;
             _guestHandoffFailed = false;
+            _followedHandoff = null;
             _hostAwaitingOldLeave = null;
             _migratedHostAwaitingTitle = false;
-            _joinedHostNonce = 0;
+            _admittedHostNonce = 0;
+            _handoffPasswordRequired = false;
+            _handoffDeadline = _handoffRecoveryDeadline = _handoffDepartureDeadline = _handoffRetryAt = 0f;
+            _nextLobbyMetaMaintain = 0f;
             _joinAttemptId = 0;
             _joinApprovalRetryAt = 0f;
             _joinApprovalWaiting = false;

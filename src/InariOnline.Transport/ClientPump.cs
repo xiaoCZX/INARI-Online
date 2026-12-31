@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 
@@ -21,13 +22,16 @@ namespace InariOnline.Transport
     /// </summary>
     public sealed class ClientPump : IDisposable
     {
+        internal const string JoinTimeoutReason = "join-timeout";
         private readonly ISnsLink _link;
+        private readonly Func<double> _now;
         private readonly byte[] _helloBytes;
         private readonly byte[] _snsBuffer = new byte[PumpProtocol.MaxDatagramBytes];
         private readonly byte[] _loopBuffer = new byte[PumpProtocol.MaxDatagramBytes + 1];
         private Socket _loopback;
         private IPEndPoint _lnlEndPoint;
-        private bool _helloSent;
+        private double _deadline;
+        private bool _linkEstablished;
         private bool _disposed;
 
         public ClientPumpState State { get; private set; } = ClientPumpState.WaitingForLink;
@@ -44,11 +48,13 @@ namespace InariOnline.Transport
         public event Action<PumpRejectReason, string> Rejected;
         public event Action<string> Closed;
 
-        public ClientPump(ISnsLink link, PumpHello hello)
+        public ClientPump(ISnsLink link, PumpHello hello, Func<double> now = null)
         {
             _link = link ?? throw new ArgumentNullException(nameof(link));
             if (hello == null) throw new ArgumentNullException(nameof(hello));
             _helloBytes = PumpCodec.EncodeHello(hello);
+            _now = now ?? (() => (double)Stopwatch.GetTimestamp() / Stopwatch.Frequency);
+            _deadline = _now() + PumpProtocol.JoinTimeoutSeconds;
 
             _loopback = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp) { Blocking = false };
             try
@@ -74,22 +80,28 @@ namespace InariOnline.Transport
 
             // 外层 SNS 连接可能仍在 Connecting/FindingRoute：此时 IsConnected=false 但 IsClosed=false，必须继续等待，
             // 不能当成断开处理（真实 Steam P2P 建连需要时间；旧实现会在这里误判 sns-closed 导致永远连不上）。
-            if (!_helloSent && _link.IsConnected)
+            double now = _now();
+            if (State == ClientPumpState.WaitingForLink && _link.IsConnected)
             {
-                if (!_link.Send(_helloBytes, _helloBytes.Length, reliable: true))
+                if (!_linkEstablished)
                 {
-                    return; // 发送队列暂时不可用，下次重试
+                    _linkEstablished = true;
+                    _deadline = now + PumpProtocol.HelloTimeoutSeconds;
                 }
-                _helloSent = true;
-                State = ClientPumpState.HelloSent;
+                if (_link.Send(_helloBytes, _helloBytes.Length, reliable: true)) State = ClientPumpState.HelloSent;
             }
 
             // 先读取连接上已有的消息：即使底层刚刚关闭，也要先把 Reject/Welcome 读出来
-            if (_helloSent && DrainLinkMessages()) return;
+            if (State != ClientPumpState.WaitingForLink && DrainLinkMessages()) return;
 
             if (_link.IsClosed)
             {
                 OnLinkClosed();
+                return;
+            }
+            if (now >= _deadline)
+            {
+                TransitionClosed(JoinTimeoutReason);
                 return;
             }
             if (!_link.IsConnected)
@@ -172,6 +184,7 @@ namespace InariOnline.Transport
                 PlayerId = welcome.PlayerId;
                 PumpToken = HostPump.ToHex(welcome.PumpToken);
                 State = ClientPumpState.Open;
+                _deadline = _now() + PumpProtocol.JoinTimeoutSeconds;
                 Opened?.Invoke(PlayerId, PumpToken);
                 return;
             }
@@ -246,6 +259,12 @@ namespace InariOnline.Transport
             ReleaseSocket();
             try { _link.Close(0, reason); } catch (Exception) { }
             Closed?.Invoke(reason);
+        }
+
+        /// <summary>JoinAccepted 到达后结束建连计时，后续断线由 SNS/LiteNetLib 检测。</summary>
+        public void CompleteJoin()
+        {
+            if (State == ClientPumpState.Open) _deadline = double.PositiveInfinity;
         }
 
         public void Close()

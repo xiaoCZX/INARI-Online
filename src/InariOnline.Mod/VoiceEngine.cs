@@ -24,6 +24,9 @@ namespace InariOnline.Mod
         private static readonly VoiceReceiveSession<VoicePlayback> _receive = new VoiceReceiveSession<VoicePlayback>();
         private static readonly VoiceRouter _router = new VoiceRouter();
         private static readonly Action<VoicePeer<VoicePlayback>, byte[]> _playFrame = PlayFrame;
+        private static readonly Predicate<VoicePeer<VoicePlayback>> _isMuted = peer => GetPeerPreference(peer).Muted;
+        private static readonly VoiceCaptureWatchdog _captureWatchdog = new VoiceCaptureWatchdog();
+        private const float CaptureTailSeconds = 1f;
         private static uint _nextStreamId;
 
         private const string PrefsFileName = "inari.online.voice.json";
@@ -38,7 +41,9 @@ namespace InariOnline.Mod
         private static ushort _seq;
         private static bool _sentStart;
         private static CaptureTail _tail;
+        private static float _tailDeadline;
         private static float _nextRetryAt;
+        private static bool _recording, _captureUnavailable;
         private static bool _loggedUnavailable;
         private static bool _loggedFirstPacket;
         private static bool _loggedFirstDecode;
@@ -57,7 +62,7 @@ namespace InariOnline.Mod
             VoiceStatus.Unavailable => Localization.T("voice.status.unavailable"),
             _ => Localization.T("voice.status.inactive")
         };
-        public static bool IsRecording { get; private set; }
+        public static bool IsRecording => _recording && !_captureUnavailable;
         public static bool SelfMuted { get; private set; }
         public static int ActiveReceivers => CountPeers(peer => peer.HasReceiver);
         public static int ActivePlaybacks => CountPeers(peer => peer.Playback != null);
@@ -94,6 +99,12 @@ namespace InariOnline.Mod
             _router.Reset();
             _frameId = 0;
             _seq = 0;
+            _nextRetryAt = 0f;
+            _captureUnavailable = false;
+            _loggedUnavailable = _loggedFirstPacket = _loggedFirstDecode = false;
+            _decodeErrorLogs = 0;
+            _lastLogAt = float.NegativeInfinity;
+            PacketsSent = PacketsReceived = FramesDecoded = DecodeErrors = PcmBytesDecoded = 0;
             _status = VoiceStatus.Inactive;
         }
 
@@ -230,6 +241,9 @@ namespace InariOnline.Mod
 
         private static VoicePreference GetPref(byte sender) => GetPref(OnlineRuntime.ResolveVoiceSenderKey(sender), _receive.GetPeer(sender));
 
+        private static VoicePreference GetPeerPreference(VoicePeer<VoicePlayback> peer) =>
+            GetPref(peer.PreferenceKey ?? OnlineRuntime.ResolveVoiceSenderKey(peer.Info.PlayerId), peer);
+
         public static bool IsSenderMuted(byte sender) => GetPref(sender)?.Muted == true;
         public static float GetSenderVolume(byte sender) => GetPref(sender)?.Volume ?? 1f;
 
@@ -240,6 +254,7 @@ namespace InariOnline.Mod
             var pref = GetPref(key, peer);
             if (pref == null) return;
             pref.Muted = muted;
+            _receive.SetMuted(sender, muted);
             if (muted && peer?.Playback != null) peer.Playback.Clear();
             if (key != null) SavePrefsNow();
         }
@@ -293,7 +308,7 @@ namespace InariOnline.Mod
 
         private static void FeedReceived(byte[] data, long now)
         {
-            if (!RefreshEnabled() || !_receive.Receive(LocalSenderId, data, now, InariOnlinePlugin.Cfg.VoiceJitterMs.Value, out byte sender)) return;
+            if (!RefreshEnabled() || !_receive.Receive(LocalSenderId, data, now, InariOnlinePlugin.Cfg.VoiceJitterMs.Value, out byte sender, _isMuted)) return;
             PacketsReceived++;
             if (_loggedFirstPacket) return;
             _loggedFirstPacket = true;
@@ -359,23 +374,24 @@ namespace InariOnline.Mod
             if (keyboardMute || gamepad?.WasPressed(GamepadAction.SelfMute) == true) ToggleSelfMute();
             bool keyboardPtt = keyboard != null && keyboard[GetKey(cfg.VoicePushToTalkKey.Value, Key.V)].isPressed;
             bool held = !SelfMuted && (keyboardPtt || gamepad?.IsHeld(GamepadAction.VoicePushToTalk) == true);
-            if (held && !IsRecording)
+            if (held && !_recording)
             {
                 try
                 {
                     SteamUser.StartVoiceRecording();
-                    IsRecording = true;
+                    _recording = true;
                 }
                 catch (Exception ex)
                 {
-                    CaptureFailed(ex);
+                    CaptureFailed(ex.GetType().Name);
                     return;
                 }
             }
             else if (!held) StopRecording();
 
-            _status = IsRecording ? VoiceStatus.Recording : SelfMuted ? VoiceStatus.Muted : VoiceStatus.Idle;
-            if (IsRecording || _tail != CaptureTail.None) ReadCapture();
+            _status = _recording ? (IsRecording ? VoiceStatus.Recording : VoiceStatus.Unavailable)
+                : SelfMuted ? VoiceStatus.Muted : VoiceStatus.Idle;
+            if (_recording || _tail != CaptureTail.None) ReadCapture();
         }
 
         private static Key GetKey(string value, Key fallback) =>
@@ -383,20 +399,23 @@ namespace InariOnline.Mod
 
         private static void StopRecording()
         {
-            if (!IsRecording) return;
-            IsRecording = false;
+            if (!_recording) return;
+            _recording = false;
             _tail = CaptureTail.Send;
+            _tailDeadline = Time.unscaledTime + CaptureTailSeconds;
+            _captureWatchdog.Reset();
             try { SteamUser.StopVoiceRecording(); }
             catch (Exception ex)
             {
                 _tail = CaptureTail.Discard;
-                CaptureFailed(ex);
+                CaptureFailed(ex.GetType().Name);
             }
         }
 
         private static void AbortCapture()
         {
             StopRecording();
+            _captureWatchdog.Reset();
             if (_tail != CaptureTail.None) _tail = CaptureTail.Discard;
             _sentStart = false;
             _fragBuffer.Clear();
@@ -405,6 +424,11 @@ namespace InariOnline.Mod
         private static void ReadCapture()
         {
             if (Time.unscaledTime < _nextRetryAt) return;
+            if (_tail != CaptureTail.None && Time.unscaledTime >= _tailDeadline)
+            {
+                FinishCaptureTail();
+                return;
+            }
             try
             {
                 var result = SteamUser.GetVoice(true, _captureBuf, (uint)_captureBuf.Length, out uint written);
@@ -415,37 +439,58 @@ namespace InariOnline.Mod
                     _captureBuf = new byte[needed];
                     result = SteamUser.GetVoice(true, _captureBuf, (uint)_captureBuf.Length, out written);
                 }
-                if (result == EVoiceResult.k_EVoiceResultOK)
+                if (result == EVoiceResult.k_EVoiceResultOK && written > 0)
                 {
-                    if (_tail != CaptureTail.Discard && written > 0 && SendCaptured((int)written, _sentStart ? (byte)0 : VoiceConstants.FlagStart))
+                    _captureWatchdog.Reset();
+                    if (_recording)
+                    {
+                        _captureUnavailable = _loggedUnavailable = false;
+                        _status = VoiceStatus.Recording;
+                    }
+                    if (_tail != CaptureTail.Discard && SendCaptured((int)written, _sentStart ? (byte)0 : VoiceConstants.FlagStart))
                         _sentStart = true;
                 }
-                else if (result == EVoiceResult.k_EVoiceResultNotRecording || result == EVoiceResult.k_EVoiceResultNotInitialized)
+                else if (result == EVoiceResult.k_EVoiceResultNoData || result == EVoiceResult.k_EVoiceResultOK)
                 {
-                    if (_tail == CaptureTail.Send && _sentStart) SendCaptured(0, VoiceConstants.FlagEnd);
-                    _tail = CaptureTail.None;
-                    IsRecording = false;
-                    _sentStart = false;
+                    if (_recording && _captureWatchdog.ObserveNoData(Time.unscaledTime))
+                    {
+                        if (_sentStart) SendCaptured(0, VoiceConstants.FlagEnd);
+                        AbortCapture();
+                        CaptureFailed("Steam Voice 连续 NoData 超时");
+                    }
                 }
-                else if (result != EVoiceResult.k_EVoiceResultNoData)
+                else if (result == EVoiceResult.k_EVoiceResultNotRecording && _tail != CaptureTail.None)
                 {
-                    throw new InvalidOperationException(result.ToString());
+                    FinishCaptureTail();
+                }
+                else
+                {
+                    AbortCapture();
+                    CaptureFailed(result.ToString());
                 }
             }
             catch (Exception ex)
             {
                 AbortCapture();
-                CaptureFailed(ex);
+                CaptureFailed(ex.GetType().Name);
             }
         }
 
-        private static void CaptureFailed(Exception ex)
+        private static void FinishCaptureTail()
+        {
+            if (_tail == CaptureTail.Send && _sentStart) SendCaptured(0, VoiceConstants.FlagEnd);
+            _tail = CaptureTail.None;
+            _sentStart = false;
+        }
+
+        private static void CaptureFailed(string reason)
         {
             _nextRetryAt = Time.unscaledTime + 2f;
+            _captureUnavailable = true;
             _status = VoiceStatus.Unavailable;
             if (_loggedUnavailable) return;
             _loggedUnavailable = true;
-            InariOnlinePlugin.Log?.LogWarning("[Voice] Steam Voice 采集异常：" + ex.Message);
+            InariOnlinePlugin.Log?.LogWarning("[Voice] Steam Voice 采集异常：" + reason);
         }
 
         private static bool SendCaptured(int length, byte flags)
@@ -476,7 +521,7 @@ namespace InariOnline.Mod
 
         private static float PlaybackGain(VoicePeer<VoicePlayback> peer)
         {
-            var pref = GetPref(peer.PreferenceKey ?? OnlineRuntime.ResolveVoiceSenderKey(peer.Info.PlayerId), peer);
+            var pref = GetPeerPreference(peer);
             return pref.Muted ? 0f : InariOnlinePlugin.Cfg.VoiceVolume.Value * pref.Volume;
         }
 

@@ -173,7 +173,7 @@ public interface ISteamGateway {
 | `io_mod` | 房主 | `0.1.0` | 模组版本（仅提示，兼容性以 `io_proto` 与 `io_game` 为准） |
 | `io_game` | 房主 | `a1b2c3d4` | 游戏程序集构建哈希（M0 定义，取主程序集 MVID 或文件哈希前 8 位） |
 | `io_mode` | 房主 | `coop` | 玩法模式；为未来扩展保留 |
-| `io_state` | 房主 | `lobby` / `loading` / `playing` | 会话阶段 |
+| `io_state` | 房主 | `lobby` / `loading` / `playing` / `closed` | 会话阶段 |
 | `io_join` | 房主 | `1` / `0` | 是否接受新成员；0 时同时 `SetLobbyJoinable(false)` |
 | `io_max` | 房主 | `2` | 最大玩家数（含房主），2–4，和 Steam 大厅容量一致 |
 | `io_host` | 房主 | `7656119...` | 当前已发布房主的 SteamID |
@@ -199,7 +199,8 @@ public interface ISteamGateway {
 **搜索（客人）**
 
 1. `AddRequestLobbyListStringFilter("io_proto", ProtoVersion, EqualTo)`、`io_mode=coop`、`io_join=1`；**不按 `io_state` 过滤**，这样处于 `playing` 且安全态（允许迟到加入）的大厅也能出现，并在列表里标注“游戏中”；`AddRequestLobbyListFilterSlotsAvailable(1)`；`AddRequestLobbyListResultCountFilter(50)`；距离过滤先用 Worldwide，后续可加 Near。排序时 `lobby` 状态优先于 `playing`。
-2. 拿到列表后逐个读 `GetLobbyData`，按 `io_game` 分组展示；不兼容的条目标灰并说明原因（协议/游戏版本不一致）。
+2. 回调返回后再次读取阶段和 `io_join`，展示仍可加入的公开房间。进入 Steam 大厅后，邀请、加入码和搜索条目统一重查入口。房主在隧道与会话准入两处复核。
+3. 大厅阶段为 `lobby/1`，加载阶段为 `loading/0`。游戏中为 `playing`，入口随加载、BOSS 战和过场切换。回到大厅恢复 `lobby/1`。房主每秒核对 Steam 元数据并重试入口写入。
 
 **加入（客人）**
 
@@ -226,15 +227,16 @@ public interface ISteamGateway {
                                    └── Error ◄──┴── Rejected/Timeout ─┴── Disconnected ──► Reconnecting（限时）
 ```
 
-状态只由 `SessionController` 修改；UI 订阅状态变化事件。每个状态有超时（创建 15 s、加入 15 s、SNS 连接 20 s、LiteNetLib 握手 10 s、加载 60 s）。
+会话阶段由 `HostSession` 和 `ClientSession` 管理。创建和 Steam 大厅加入各有 15 s 期限，会话加载期限为 60 s。隧道建连按 §5.3 分阶段计时。
 
 ### 4.6 房主移交
 
-1. 原房主从当前已通过会话准入且仍在 Steam 大厅的客人中按 P1 → P2 → P3 选择继任者。原房主暂停新接入并写入 `io_handoff`，通过现有 `HostMigrating` 消息发送准备记录的摘要。继任者以该次移交的 nonce 确认准备就绪。客人切换隧道时清除当前回合的玩法和语音状态。
+1. 原房主从当前已通过会话准入且仍在 Steam 大厅的客人中按 P1 → P2 → P3 选择继任者。原房主暂停接入并写入 `io_handoff`，通过 `HostMigrating` 和自己的 Steam 成员数据 `io_handoff_ready` 发布准备记录摘要。继任者以该次移交的 nonce 确认准备就绪。仍在大厅等待审批的成员也可核验原房主的摘要。
 2. 原房主调用 `SetLobbyOwner` 并等待 Steam 确认。继任者取得所有权后启动 SNS 和 LiteNetLib 监听，核验并发布继承的容量、规则、密码和踢出名单。`io_epoch` 最后提交。
-3. 原房主看到已验证的新代次后才离开。等待重连的客人核验 Steam owner、原 nonce 和新 nonce 以及大厅元数据。新房主在原房主离开后恢复加入入口。
-4. 所有权转交遭拒或发布失败时，原房主留在房间。继任者尝试退回所有权，原房主恢复原代次和加入状态。客人等待超时会看到明确的失败提示。
-5. 普通重连失败时继续提示连接故障。Steam 确认所有权变化、房间关闭或原房主离开后，客人才进入迁移检测。强退时若没有已验证的移交，客人等待超时后退房。
+3. 客人核验 Steam owner、新旧代次和大厅元数据，清除旧回合状态，在新代次重新握手。当前密码校验值与本地凭据失配时，客人在原 Steam 大厅内重新输入密码。踢出名单随房间保留，待审批成员以新请求重新申请。
+4. 原房主等客人确认已观察到新代次，最多等待 5 s 后离开。新房主在原房主离开或 5 s 宽限到期后按大厅阶段开放入口。入口写失败时，新房主可操作房间，后台继续修复入口。
+5. 准备、提交和恢复分别有 8 s、12 s 和 6 s 的期限。继任者失败时尝试归还所有权。继任者消失后，Steam 指定的剩余 owner 可在原房主仍在场时归还所有权。原房主经核验后恢复旧代次和当前阶段。恢复失败时各端结束等待并提示，实际 owner 可关闭遗留入口。
+6. 普通断线继续尝试重连。没有移交记录的强退由 Steam 确认后开始 15 s 等待，超时后客人回标题并退出大厅。
 
 ---
 
@@ -275,6 +277,7 @@ public interface ISteamGateway {
   - `FindingRoute` / `Connecting` → UI 显示“正在与房主建立 P2P 连接…”，等待 ICE/中继协商。
   - `Connected` → 客人发送 `PumpHello`（可靠，泳道 0）。
   - `ClosedByPeer` / `ProblemDetectedLocally` → 清除追踪并调用 `CloseConnection` 释放句柄，触发上层断线流程。
+- 客人 Pump 对 SNS 建连、Pump Hello 和收到 Welcome 后的 LNL/会话准入分别计时 12 s、5 s、12 s。收到 `JoinAccepted` 后结束建连计时。
 - 发送数据报统一用 `Unreliable | NoNagle | NoDelay`（`UnreliableNoDelay`），泳道 0；握手用 `Reliable | NoNagle`，泳道 0。
 - 连接质量：每秒取一次 `GetConnectionRealTimeStatus`，记录 RTT、丢包、是否中继（`relayed`）、远端 POP；显示在大厅 HUD 与诊断面板。
 
@@ -453,9 +456,9 @@ netManager.Connect("127.0.0.1", listenPort, pumpTokenHex); // key 用于房主 L
 |---|---|---|---|
 | 0x40 | Ping | Control | `clientSendTimeMs` |
 | 0x41 | Pong | Control | 回显 + 房主时间（仅诊断，不替代 SNS 统计） |
-| 0x50 | RejoinRequest | Control | `rejoinToken(16), lastSnapshotSeq`（M7） |
-| 0x51 | RejoinAccepted | Control | 复用 JoinAccepted 结构 + `rejoined(bool)` + `graceRemainingSec`（M7） |
-| 0x52 | RejoinRejected | Control | `reason`（InvalidToken / Expired / SceneChanged / SessionEnded）（M7） |
+| 0x50 | RejoinRequest | Control | v26 预留 |
+| 0x51 | RejoinAccepted | Control | v26 预留 |
+| 0x52 | RejoinRejected | Control | v26 预留 |
 
 ### 6.3 Snapshot 结构
 
@@ -596,6 +599,7 @@ if |e| > 2.0 单位（严重偏差/瞬移）: 硬纠正到权威位置并清空�
 ### 7.6 断线检测与重连（概要，细节见 M7 SOP）
 
 - SNS 关闭或 LNL 超时都会触发清理。传输断开后客人在同一 Steam 大厅中重新握手和加入，房主重新分配连接代次。
+- v26 的 `RejoinToken` 为预留字段。进程重启后按普通加入流程处理，重新核验入口、密码和审批。
 - 房主按 SteamID 保存同场景的断线位置。输入、姿态、标记和语音流按断开的连接清理，客人重新加入后接收当前基线。
 - 房主离开由 Steam 状态确认，移交流程见 §4.6。
 
@@ -819,11 +823,10 @@ UI 只调用 `SessionController` 与 `LobbyService` 的接口，不直接操作 
 | `Network.Prediction` | `true` | 客人本地移动预测 |
 | `Network.CorrectionHalfLifeMs` | `100` | 纠偏衰减半衰期 |
 | `Network.HardSnapDistance` | `2.0` | 超过则硬纠正 |
-| `Network.DisconnectGraceSeconds` | `60` | 重连保留槽位时间 |
 | `Transport.Mtu` | `1024` | LNL MTU，不随意外改 |
 | `Transport.PumpThreaded` | `true` | 泵使用后台线程；关闭则主线程轮询（排障用） |
 | `Lobby.Visibility` | `FriendsOnly` | `FriendsOnly` / `Public` |
-| `Lobby.AllowLateJoin` | `true` | 游戏中是否接受迟到加入（仅安全态） |
+| `Lobby.AllowLateJoin` | `true` | 房间创建策略。游戏中仅在安全态开放新加入 |
 | `Rules.DeathMode` | `RespawnAtLastRespawnPoint` | 死亡模式（2 默认 / 1 观战到新点） |
 | `Rules.DeathPenalty.*` | `Enabled=true, Base=3, Increment=2, Max=30` | 模式 2 死亡惩罚 |
 | `Rules.CatchUp.Enabled` | `true` | 追赶传送开关 |

@@ -80,5 +80,33 @@ namespace InariOnline.Tests
             Assert.Equal("sns-closed", reason);
             pump.Dispose();
         }
+
+        [Theory]
+        [InlineData(ClientPumpState.WaitingForLink, PumpProtocol.JoinTimeoutSeconds)]
+        [InlineData(ClientPumpState.HelloSent, PumpProtocol.HelloTimeoutSeconds)]
+        [InlineData(ClientPumpState.Open, PumpProtocol.JoinTimeoutSeconds)]
+        public void EachUnfinishedClientHandshakePhaseTimesOut(ClientPumpState phase, int seconds)
+        {
+            var network = new InMemorySnsNetwork(1001UL);
+            var listener = network.CreateHostListener(1001UL);
+            var delayed = new DelayedConnectLink(network.Connect(2002UL, 1001UL));
+            double now = 0;
+            using var pump = new ClientPump(delayed, new PumpHello { LobbyId = 42, SessionNonce = 7 }, () => now);
+            if (phase != ClientPumpState.WaitingForLink) delayed.SetConnected();
+            pump.Poll();
+            if (phase == ClientPumpState.Open)
+            {
+                var welcome = PumpCodec.EncodeWelcome(new PumpWelcome { PlayerId = new PlayerIdValue(1) });
+                Assert.True(listener.AcceptPending().Send(welcome, welcome.Length, reliable: true));
+                pump.Poll();
+            }
+            Assert.Equal(phase, pump.State);
+            now = seconds - 0.1;
+            pump.Poll();
+            Assert.Equal(phase, pump.State);
+            now = seconds;
+            pump.Poll();
+            Assert.Equal(ClientPumpState.Closed, pump.State);
+        }
     }
 }

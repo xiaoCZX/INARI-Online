@@ -215,7 +215,8 @@ namespace InariOnline.Transport
         private void OnPumpClosed(string reason)
         {
             ClosePeer();
-            PeerDisconnected?.Invoke(ClientSession.HostPeerId, DisconnectReasonCode.TransportClosed);
+            PeerDisconnected?.Invoke(ClientSession.HostPeerId, reason == ClientPump.JoinTimeoutReason
+                ? DisconnectReasonCode.Timeout : DisconnectReasonCode.TransportClosed);
         }
 
         private void OnPumpRejected(PumpRejectReason reason, string message) => ClosePeer();
