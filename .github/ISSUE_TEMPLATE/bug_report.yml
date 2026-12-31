@@ -1,0 +1,334 @@
+name: 错误报告
+description: 报告 INARI Online 模组中的崩溃、联机异常、同步错误或界面问题
+title: "[Bug] "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈 INARI Online 的问题。该项目是《INARI: The Seven Daughters》的非官方社区联机合作模组。
+
+        提交前请先查阅 docs/USAGE.md 与 README 中的说明，并搜索已有 Issues，确认问题尚未被记录。请在附加日志、截图或录屏前脱敏 SteamID、Steam 昵称、加入码、房间密码、IP 地址和本机路径。日志中其他可能识别个人或机器的信息也请一并处理。
+
+        请尽量在同一问题中提供房主与客人两端的信息。F9 诊断面板顶部的版本、协议、Pump、游戏构建和指纹对定位联机兼容性很重要。
+
+  - type: markdown
+    attributes:
+      value: |
+        ## 环境信息
+
+  - type: textarea
+    id: mod_protocol_pump
+    attributes:
+      label: 模组版本、协议版本和 Pump 版本
+      description: 请抄录 F9 诊断面板顶部的完整信息。若房主与客人不同，请分别标注来源。
+      placeholder: |
+        房主：模组版本 / 协议版本 / Pump 版本
+        客人：模组版本 / 协议版本 / Pump 版本
+        （请按各自 F9 诊断面板顶部实际显示填写）
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: game_build_fingerprint
+    attributes:
+      label: 游戏构建与指纹
+      description: 请抄录 F9 显示的游戏构建、指纹和版本门禁结果，并说明是否为受支持的 Playtest 构建。
+      placeholder: |
+        构建：（按 F9 顶部显示填写）
+        指纹：（按 F9 顶部显示填写）
+        版本门禁：（受支持 Playtest 构建 / 不受支持 / 不确定）
+      render: text
+    validations:
+      required: true
+
+  - type: input
+    id: device_system
+    attributes:
+      label: 设备与操作系统
+      description: 请填写设备类型、Windows 版本、系统架构和必要的硬件信息。
+      placeholder: 例如：台式机，Windows 11 24H2 x64，Xbox 手柄无线连接
+    validations:
+      required: true
+
+  - type: dropdown
+    id: network_role
+    attributes:
+      label: 联机角色
+      description: 请选择问题发生时的身份。单机复现可选择相应选项。
+      options:
+        - 房主
+        - 客人
+        - 房主与客人均发生
+        - 未进入联机，仅单机复现
+        - 不确定
+    validations:
+      required: true
+
+  - type: input
+    id: room_info
+    attributes:
+      label: 房间人数与模式
+      description: 请填写当前人数、人数上限和公开/私密/密码模式。没有房间时填写“不适用”。
+      placeholder: 例如：3/4 人，私密房间，启用密码
+    validations:
+      required: true
+
+  - type: dropdown
+    id: controller_type
+    attributes:
+      label: 手柄与输入设备
+      description: 请说明是否使用手柄，并在使用时标明 PS 或 Xbox 设备。Steam Input 的状态会在下方单独填写。
+      options:
+        - 未使用手柄，键盘和鼠标
+        - Xbox 手柄
+        - PlayStation 手柄（PS4/PS5）
+        - 其他手柄或通用 XInput 手柄
+        - 混用键盘与手柄
+        - 不确定
+    validations:
+      required: true
+
+  - type: dropdown
+    id: interface_language
+    attributes:
+      label: 界面语言
+      description: 请选择 F8 设置中的界面语言，或填写实际使用的语言。
+      options:
+        - 自动
+        - 简体中文
+        - 日本語
+        - 한국어
+        - English
+        - 其他或不确定
+    validations:
+      required: true
+
+  - type: dropdown
+    id: steam_input
+    attributes:
+      label: Steam Input 状态
+      description: 请说明是否启用 Steam Input，以及手柄是否由 Steam 识别或映射。
+      options:
+        - 未使用 Steam Input
+        - 已启用 Steam Input
+        - Steam Input 状态不确定
+        - 不适用
+    validations:
+      required: true
+
+  - type: dropdown
+    id: steam_relay
+    attributes:
+      label: Steam 直连与 SDR 中继
+      description: 请从 F9 或日志中确认连接是否走 Steam Datagram Relay（SDR）中继。无法判断时请明确填写。
+      options:
+        - Steam 直连
+        - 使用 Steam Datagram Relay（SDR）中继
+        - 直连/中继自动选择，无法确认实际路径
+        - 不适用
+    validations:
+      required: true
+
+  - type: textarea
+    id: other_mods
+    attributes:
+      label: 其他 Mod
+      description: 请列出同时加载的其他 Mod、插件和版本。没有其他 Mod 时填写“无”。
+      placeholder: |
+        无
+        或：Mod 名称 版本；Mod 名称 版本
+    validations:
+      required: true
+
+  - type: textarea
+    id: config_settings
+    attributes:
+      label: 模组配置与联机规则
+      description: 请填写 F8 设置或配置文件中与问题有关的值，至少覆盖死亡模式、剧情与房主同步、全员共同剧情、联机平衡、追赶/强制传送和语音开关。
+      placeholder: |
+        死亡模式：
+        剧情与房主同步：
+        全员共同剧情：
+        联机平衡：
+        追赶传送：
+        强制传送：
+        语音开关：
+      render: text
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ## 问题与复现
+
+  - type: dropdown
+    id: problem_category
+    attributes:
+      label: 问题分类
+      options:
+        - 崩溃
+        - 联机大厅与加入
+        - 房主迁移与踢人审批
+        - 剧情同步与共同剧情
+        - 存档与临时存档
+        - 追赶传送与召集
+        - 战斗与敌人同步
+        - 苦无与特效
+        - 语音
+        - 界面与输入法
+        - 手柄
+        - 国际化与字体
+        - 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction_steps
+    attributes:
+      label: 复现步骤
+      description: 请按可复现的顺序编号，写出从启动游戏到问题出现的操作、玩家动作和网络状态。
+      placeholder: |
+        1. 房主和客人使用相同构建启动游戏。
+        2. 房主创建……
+        3. 客人加入并在……
+        4. 执行……后出现问题。
+    validations:
+      required: true
+
+  - type: dropdown
+    id: frequency
+    attributes:
+      label: 发生频率
+      options:
+        - 必现
+        - 经常
+        - 偶发
+        - 仅一次
+        - 只在特定玩家或特定房间出现
+        - 不确定
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_result
+    attributes:
+      label: 预期结果
+      description: 请说明按当前文档或现有规则应当发生什么。
+      placeholder: 例如：房主迁移完成后，客人仍留在房间并能继续选择存档。
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual_result
+    attributes:
+      label: 实际结果
+      description: 请描述实际发生的现象、界面提示、角色状态、数据变化和是否需要重启。
+      placeholder: 例如：客人被送回标题页，F8 显示旧房间仍在列表中，但再次加入失败。
+    validations:
+      required: true
+
+  - type: textarea
+    id: occurrence_time_scene
+    attributes:
+      label: 发生时间与场景/关卡名称
+      description: 请填写日期和大致时间、游戏回合或进度，以及具体场景/关卡名称。跨时区时请标注时区。
+      placeholder: |
+        时间：2027-01-01 20:30（UTC+8）
+        回合/进度：第 2 轮，BOSS 前
+        场景/关卡：场景名称
+    validations:
+      required: true
+
+  - type: dropdown
+    id: single_player_reproduction
+    attributes:
+      label: 单机是否复现
+      description: 请在同一游戏构建和相近流程下测试，无法测试时选择未测试。
+      options:
+        - 是，单机也能复现
+        - 否，仅联机复现
+        - 未测试
+        - 不适用
+    validations:
+      required: true
+
+  - type: dropdown
+    id: player_scope
+    attributes:
+      label: 影响范围
+      description: 请说明是只有当前玩家、部分玩家还是所有玩家看到问题。
+      options:
+        - 只有我
+        - 部分玩家
+        - 所有玩家
+        - 只有房主
+        - 只有客人
+        - 不确定或未测试
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: trigger_phase
+    attributes:
+      label: 触发阶段
+      description: 可多选。请勾选问题发生时所在的阶段，必要时在附加信息中补充细节。
+      options:
+        - label: 过场或共同剧情播放
+        - label: 加载、进入场景或切换场景
+        - label: 暂停或打开 F8/F9 面板
+        - label: 回合切换、重生或存档切换
+        - label: 聊天、留言板或文本输入（含输入法）
+        - label: 其他阶段或无法确定
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: BepInEx/LogOutput.log 关键片段
+      description: 必须提供关键日志片段。请优先附上房主与客人双方的日志，并在每段前标注“房主”或“客人”。提交前请脱敏 SteamID、昵称、加入码、密码、IP 和本机路径。
+      placeholder: |
+        [房主]
+        [Lobby] ……
+        [Tunnel] ……
+
+        [客人]
+        [Lobby] ……
+        [Session] ……
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: media
+    attributes:
+      label: 截图或录屏
+      description: 可拖入截图/录屏文件，或填写附件链接和时间戳。请确认附件已经脱敏。
+      placeholder: 说明附件内容、复现时间点或无法提供附件的原因。
+
+  - type: textarea
+    id: additional_workaround
+    attributes:
+      label: 附加信息与临时规避方式
+      description: 请补充相关存档或临时存档情况、其他线索、已尝试的处理方式，以及是否存在可行的临时规避方法。
+      placeholder: 例如：关闭全员共同剧情后暂时不再出现；重新开房仍可复现。
+
+  - type: markdown
+    attributes:
+      value: |
+        ## 提交检查
+
+  - type: checkboxes
+    id: submission_check
+    attributes:
+      label: 请确认
+      description: 提交前请确认以下项目均已完成。
+      options:
+        - label: 我已搜索已有 Issues，确认没有明显重复的错误报告。
+          required: true
+        - label: 我已阅读 docs/USAGE.md 和 README，并按文档步骤复现或排查。
+          required: true
+        - label: 我已对日志、截图和录屏完成脱敏，没有提交 SteamID、昵称、加入码、密码、IP 或本机路径。
+          required: true
