@@ -46,9 +46,8 @@ namespace InariOnline.Mod
         {
             public CutsceneBarrier Barrier;
             public uint SyncId;
-            public float SendUntil;
-            public float SendAt;
-            public bool Queued;
+            public float PlaybackDeadline;
+            public float NextSendAt;
         }
 
         private static readonly TeamWipeTracker _team = new TeamWipeTracker();
@@ -66,7 +65,10 @@ namespace InariOnline.Mod
         private static readonly Dictionary<string, HostCutsceneGate> _cutsceneGates = new Dictionary<string, HostCutsceneGate>();
         private static readonly Dictionary<string, uint> _guestCutsceneCommands = new Dictionary<string, uint>();
         private static readonly Dictionary<string, uint> _finishedGuestCutscenes = new Dictionary<string, uint>();
+        private static readonly CutsceneHudStateModel _cutsceneHud = new CutsceneHudStateModel();
         private static uint _nextCutsceneSyncId;
+        private const float CutsceneHudStateInterval = 0.5f;
+        private const float CutsceneDeliveryGrace = 1f;
         private static DeathStateMsg _lastGuestLife;
         private static bool? _guestAvatarPresence;
         private static CatchUpArrivalMsg _guestArrival;
@@ -77,14 +79,17 @@ namespace InariOnline.Mod
 
         private static bool CanGateCutscenes() => Role == LobbyRole.Host
             ? _hostSession?.State == SessionState.InGame && _hostSession.JoinedPlayerCount > 0
-            : _clientSession?.State == SessionState.InGame && _clientGame?.HasActiveTempSave == true;
+            : Role == LobbyRole.Guest && !_migrationWaiting && _clientSession?.State == SessionState.InGame &&
+                _clientGame?.HasActiveTempSave == true;
 
         private static void AttachGameplayRules()
         {
             CutsceneSync.CanGate = CanGateCutscenes;
             CutsceneSync.ReportLocalTrigger = ReportCutscene;
+            CutsceneSync.LocalWaitingStarted += OnLocalCutsceneWaiting;
+            CutsceneSync.LocalTriggerTimedOut += OnLocalCutsceneTriggerTimedOut;
             CutsceneSync.PlaybackConfirmed += ConfirmCutscenePlayback;
-            CutsceneSync.PlaybackReleased += FinishGuestCutscene;
+            CutsceneSync.PlaybackReleased += OnCutsceneReleased;
             RespawnRuleRuntime.IsActiveSession = () => Role == LobbyRole.Host
                 ? _hostSession != null && _hostSession.State != SessionState.Closed
                 : _clientSession?.State == SessionState.InGame;
@@ -95,6 +100,8 @@ namespace InariOnline.Mod
         private static void OnRuleSceneUnloaded(Scene scene)
         {
             CutsceneSync.SceneUnloaded(scene);
+            _cutsceneHud.RemoveScene(scene.name);
+            if (Role == LobbyRole.Host) ClearHostCutsceneGates(scene.name);
             _knownCheckpoints.SceneUnloaded(scene);
         }
 
@@ -102,8 +109,10 @@ namespace InariOnline.Mod
         {
             CutsceneSync.CanGate = null;
             CutsceneSync.ReportLocalTrigger = null;
+            CutsceneSync.LocalWaitingStarted -= OnLocalCutsceneWaiting;
+            CutsceneSync.LocalTriggerTimedOut -= OnLocalCutsceneTriggerTimedOut;
             CutsceneSync.PlaybackConfirmed -= ConfirmCutscenePlayback;
-            CutsceneSync.PlaybackReleased -= FinishGuestCutscene;
+            CutsceneSync.PlaybackReleased -= OnCutsceneReleased;
             RespawnRuleRuntime.IsActiveSession = null;
             RespawnRuleRuntime.LocalCheckpointActivated = null;
             SceneManager.sceneUnloaded -= OnRuleSceneUnloaded;
@@ -118,6 +127,7 @@ namespace InariOnline.Mod
             RespawnRuleRuntime.ResetForSession();
             CutsceneSync.ResetSession(resumeLocalTriggers: resumeDeath);
             _cutsceneGates.Clear();
+            _cutsceneHud.Clear();
             _guestCutsceneCommands.Clear();
             _finishedGuestCutscenes.Clear();
             _nextCutsceneSyncId = 0;
@@ -164,8 +174,9 @@ namespace InariOnline.Mod
             CoopRuntime.Rules = rules;
             if (!rules.CoopCutsceneAllPlayers)
             {
-                _cutsceneGates.Clear();
+                if (Role == LobbyRole.Host) ClearHostCutsceneGates();
                 CutsceneSync.Tick(Time.unscaledTime);
+                _cutsceneHud.Clear();
             }
             if (!rules.CatchUpEnabled)
             {
@@ -188,9 +199,10 @@ namespace InariOnline.Mod
             {
                 _team.Remove(pid);
                 _catchUpEngine?.RemovePlayer(new PlayerId(pid));
-                foreach (var gate in _cutsceneGates.Values) gate.Barrier.Remove(pid);
             }
             else _catchUpEngine?.ClearPlayerCheckpointProgress(new PlayerId(pid));
+            foreach (var gate in _cutsceneGates.Values)
+                if (gate.Barrier.Remove(pid)) LogCutsceneProgress(gate);
         }
 
         private static void HostObservePresence(byte pid, bool present)
@@ -358,6 +370,36 @@ namespace InariOnline.Mod
                 RespawnRuleRuntime.OnRemoteCheckpointActivated(msg.PlayerId);
         }
 
+        internal static CutsceneHudSnapshot CutsceneHud
+        {
+            get
+            {
+                if (!RoomCoopCutscene || !CanGateCutscenes()) return default;
+                string scene = CutsceneSync.ActiveSceneName;
+                return scene == null ? default : _cutsceneHud.Snapshot(Time.unscaledTime, scene);
+            }
+        }
+
+        private static void OnLocalCutsceneWaiting(string key)
+        {
+            if (Role != LobbyRole.Guest || _guestCutsceneCommands.ContainsKey(key)) return;
+            float now = Time.unscaledTime;
+            _cutsceneHud.Expire(now);
+            if (_cutsceneHud.TryGetDeadline(key, now, out float deadline, out bool ready))
+                CutsceneSync.UpdateTriggerDeadline(key, deadline + CutsceneDeliveryGrace, ready);
+            else
+                _cutsceneHud.Upsert(key, 0, 0, 0, now + CutscenePlaybackQueue<object>.TriggerTimeout, CutsceneHudPhase.Waiting);
+        }
+
+        private static void OnLocalCutsceneTriggerTimedOut(string key)
+        {
+            if (Role == LobbyRole.Guest)
+            {
+                _cutsceneHud.ShowNotice(key, CutsceneHudNotice.TimedOut, Time.unscaledTime);
+                InariOnlinePlugin.Log.LogInfo("[Cutscene] 本地等待共同剧情超时，已放行 " + key);
+            }
+        }
+
         private static bool ReportCutscene(string key)
         {
             if (Role == LobbyRole.Host && _hostSession?.State == SessionState.InGame)
@@ -369,38 +411,82 @@ namespace InariOnline.Mod
                 { Key = key, RoundId = _clientSession?.RoundId ?? 0 }.Encode());
         }
 
+        private static uint NextCutsceneSyncId()
+        {
+            if (++_nextCutsceneSyncId == 0) ++_nextCutsceneSyncId;
+            return _nextCutsceneSyncId;
+        }
+
         private static void HostReceiveCutscene(byte pid, CutsceneTriggerMsg msg)
         {
-            if (!RoomCoopCutscene || string.IsNullOrWhiteSpace(msg.Key)) return;
-            if (_cutsceneGates.TryGetValue(msg.Key, out var gate))
+            if (!RoomCoopCutscene || _hostSession?.State != SessionState.InGame) return;
+            string key = msg.Key;
+            float now = Time.unscaledTime;
+            if (_cutsceneGates.TryGetValue(key, out var gate))
             {
-                if (msg.PlaybackConfirmed && gate.SendUntil > 0f && msg.SyncId == gate.SyncId) gate.Barrier.Confirm(pid);
-                if (!msg.PlaybackConfirmed) gate.Barrier.Trigger(pid);
+                if (msg.PlaybackConfirmed)
+                {
+                    if (msg.SyncId == gate.SyncId && gate.Barrier.HasConfirmed(0) && gate.Barrier.Confirm(pid))
+                        InariOnlinePlugin.Log.LogInfo($"[Cutscene] P{pid} 已确认共同剧情播放 #{gate.SyncId}");
+                    return;
+                }
+                if (!gate.Barrier.Expects(pid))
+                {
+                    SendCutscene(pid, key, CutsceneSyncMsg.Release, gate.SyncId);
+                    return;
+                }
+                if (gate.PlaybackDeadline == 0f && now < gate.Barrier.Deadline)
+                {
+                    if (gate.Barrier.Trigger(pid)) LogCutsceneProgress(gate);
+                    if (pid == 0) CutsceneSync.UpdateTriggerDeadline(key, gate.Barrier.Deadline);
+                }
                 return;
             }
             if (msg.PlaybackConfirmed) return;
-            if (CutsceneSync.HasConfirmed(msg.Key))
+            if (pid != 0 && CutsceneSync.HasConfirmed(key) && !CutsceneSync.WasReleased(key))
             {
-                if (pid != 0) SendCutscene(pid, msg.Key, CutsceneSyncMsg.Play, ++_nextCutsceneSyncId);
+                SendCutscene(pid, key, CutsceneSyncMsg.Play, NextCutsceneSyncId());
                 return;
             }
-            if (_cutsceneGates.Count >= 32) return;
+
             _hostSession.GetJoinedPlayerIds(_joinedScratch);
-            var barrier = new CutsceneBarrier(_joinedScratch, Time.unscaledTime + CutscenePlaybackQueue<object>.TriggerTimeout);
+            if (CutsceneSync.WasReleased(key) || _joinedScratch.Count == 0 ||
+                _cutsceneGates.Count >= CutscenePlaybackQueue<object>.MaxPending)
+            {
+                if (pid == 0) CutsceneSync.Release(key);
+                else SendCutscene(pid, key, CutsceneSyncMsg.Release, NextCutsceneSyncId());
+                return;
+            }
+
+            var barrier = new CutsceneBarrier(_joinedScratch, now + CutscenePlaybackQueue<object>.TriggerTimeout);
             barrier.Trigger(pid);
-            _cutsceneGates.Add(msg.Key, new HostCutsceneGate { Barrier = barrier, SyncId = ++_nextCutsceneSyncId });
+            gate = new HostCutsceneGate { Barrier = barrier, SyncId = NextCutsceneSyncId() };
+            _cutsceneGates.Add(key, gate);
+            if (pid == 0) CutsceneSync.UpdateTriggerDeadline(key, barrier.Deadline);
+            InariOnlinePlugin.Log.LogInfo($"[Cutscene] 开始等待共同剧情 #{gate.SyncId} {key}");
+            LogCutsceneProgress(gate);
         }
+
+        private static void LogCutsceneProgress(HostCutsceneGate gate) =>
+            InariOnlinePlugin.Log.LogInfo($"[Cutscene] 剧情 #{gate.SyncId} 已触发 {gate.Barrier.TriggeredCount}/{gate.Barrier.ExpectedCount}");
 
         private static void ConfirmCutscenePlayback(string key)
         {
-            if (Role == LobbyRole.Host && _cutsceneGates.TryGetValue(key, out var gate) && gate.Queued)
+            float now = Time.unscaledTime;
+            if (Role == LobbyRole.Host && _cutsceneGates.TryGetValue(key, out var gate) &&
+                gate.PlaybackDeadline > 0f && gate.Barrier.Confirm(0))
             {
-                gate.Barrier.Confirm(0);
-                gate.SendUntil = Time.unscaledTime + CutscenePlaybackQueue<object>.PlaybackTimeout;
+                InariOnlinePlugin.Log.LogInfo($"[Cutscene] 房主已确认共同剧情播放 #{gate.SyncId}");
+                gate.PlaybackDeadline = now + CutscenePlaybackQueue<object>.PlaybackTimeout;
+                gate.NextSendAt = now + 1f;
+                _cutsceneHud.Remove(key, gate.SyncId);
+                _cutsceneHud.ShowNotice(key, CutsceneHudNotice.Playing, now);
+                SendCutsceneToGate(gate, CreateCutsceneCommand(key, CutsceneSyncMsg.Play, gate.SyncId), pendingOnly: true);
             }
             else if (Role == LobbyRole.Guest && _guestCutsceneCommands.TryGetValue(key, out uint syncId))
             {
-                FinishGuestCutscene(key);
+                FinishGuestCutscene(key, syncId);
+                _cutsceneHud.ShowNotice(key, CutsceneHudNotice.Playing, now);
                 SendCutsceneConfirmation(key, syncId);
             }
         }
@@ -411,81 +497,175 @@ namespace InariOnline.Mod
                 Key = key, RoundId = _clientSession?.RoundId ?? 0, PlaybackConfirmed = true, SyncId = syncId
             }.Encode());
 
-        private static void FinishGuestCutscene(string key)
+        private static void FinishGuestCutscene(string key, uint syncId)
         {
-            if (!_guestCutsceneCommands.TryGetValue(key, out uint syncId)) return;
             _guestCutsceneCommands.Remove(key);
             _finishedGuestCutscenes[key] = syncId;
+            _cutsceneHud.Remove(key, syncId);
+        }
+
+        private static void OnCutsceneReleased(string key)
+        {
+            _cutsceneHud.Remove(key);
+            if (_guestCutsceneCommands.TryGetValue(key, out uint syncId)) FinishGuestCutscene(key, syncId);
         }
 
         private static void GuestReceiveCutscene(CutsceneSyncMsg msg)
         {
             if (!RoomCoopCutscene || _migrationWaiting || _clientGame?.HasActiveTempSave != true) return;
-            if (_finishedGuestCutscenes.TryGetValue(msg.Key, out uint finished) && msg.SyncId <= finished)
+            string key = msg.Key;
+            float now = Time.unscaledTime;
+            if (_finishedGuestCutscenes.TryGetValue(key, out uint finished) && !Sequence.IsNewer(msg.SyncId, finished))
             {
-                if (msg.Action == CutsceneSyncMsg.Play && msg.SyncId == finished && CutsceneSync.HasConfirmed(msg.Key))
-                    SendCutsceneConfirmation(msg.Key, msg.SyncId);
+                if (msg.Action == CutsceneSyncMsg.Play && msg.SyncId == finished && CutsceneSync.HasConfirmed(key))
+                    SendCutsceneConfirmation(key, msg.SyncId);
                 return;
             }
-            if (msg.Action == CutsceneSyncMsg.Release)
+
+            switch (msg.Action)
             {
-                CutsceneSync.Release(msg.Key);
-                _finishedGuestCutscenes[msg.Key] = msg.SyncId;
-            }
-            else if (msg.Action == CutsceneSyncMsg.Play)
-            {
-                if (CutsceneSync.HasConfirmed(msg.Key))
-                {
-                    _finishedGuestCutscenes[msg.Key] = msg.SyncId;
-                    SendCutsceneConfirmation(msg.Key, msg.SyncId);
-                }
-                else if (CutsceneSync.QueuePlayback(msg.Key)) _guestCutsceneCommands[msg.Key] = msg.SyncId;
+                case CutsceneSyncMsg.Waiting:
+                case CutsceneSyncMsg.Ready:
+                    bool ready = msg.Action == CutsceneSyncMsg.Ready;
+                    float remaining = msg.RemainingMs / 1000f;
+                    // Allow the host's terminal command to arrive before falling back to local playback.
+                    float deliverySeconds = Mathf.Clamp(_clientSession.RttMs / 2000f, 0f, 0.5f);
+                    float deadline = now + Mathf.Max(0f, remaining - deliverySeconds);
+                    _cutsceneHud.Upsert(key, msg.SyncId, msg.TriggeredCount, msg.ExpectedCount, deadline,
+                        ready ? CutsceneHudPhase.Ready : CutsceneHudPhase.Waiting);
+                    CutsceneSync.UpdateTriggerDeadline(key, deadline + CutsceneDeliveryGrace, ready);
+                    break;
+                case CutsceneSyncMsg.Play:
+                    _cutsceneHud.Remove(key, msg.SyncId);
+                    if (CutsceneSync.HasConfirmed(key))
+                    {
+                        FinishGuestCutscene(key, msg.SyncId);
+                        SendCutsceneConfirmation(key, msg.SyncId);
+                    }
+                    else if (CutsceneSync.QueuePlayback(key)) _guestCutsceneCommands[key] = msg.SyncId;
+                    break;
+                case CutsceneSyncMsg.Release:
+                case CutsceneSyncMsg.TriggerTimedOut:
+                    bool timedOut = msg.Action == CutsceneSyncMsg.TriggerTimedOut;
+                    FinishGuestCutscene(key, msg.SyncId);
+                    CutsceneSync.Release(key);
+                    if (timedOut)
+                    {
+                        _cutsceneHud.ShowNotice(key, CutsceneHudNotice.TimedOut, now);
+                        InariOnlinePlugin.Log.LogInfo($"[Cutscene] 收到剧情 #{msg.SyncId} 等待超时放行");
+                    }
+                    break;
             }
         }
 
         private static void HostPollCutsceneGates(float now)
         {
             if (_cutsceneGates.Count == 0) return;
-            if (!RoomCoopCutscene || _hostSession?.State != SessionState.InGame)
+            if (!RoomCoopCutscene || !CanGateCutscenes())
             {
-                _cutsceneGates.Clear();
+                ClearHostCutsceneGates();
                 return;
             }
+
             foreach (string key in new List<string>(_cutsceneGates.Keys))
             {
                 var gate = _cutsceneGates[key];
-                if (gate.SendUntil > 0f)
+                var barrier = gate.Barrier;
+                if (gate.PlaybackDeadline > 0f)
                 {
-                    if (gate.Barrier.IsComplete) _cutsceneGates.Remove(key);
-                    else if (now >= gate.SendUntil || !CutsceneSync.HasConfirmed(key))
+                    if (barrier.IsComplete) _cutsceneGates.Remove(key);
+                    else if (now >= gate.PlaybackDeadline)
                     {
-                        _cutsceneGates.Remove(key);
-                        foreach (var peer in gate.Barrier.Players)
-                            if (!gate.Barrier.HasConfirmed(peer)) SendCutscene(peer, key, CutsceneSyncMsg.Release, gate.SyncId);
+                        EndHostCutscene(key, gate, CutsceneSyncMsg.Release);
+                        InariOnlinePlugin.Log.LogInfo($"[Cutscene] 剧情 #{gate.SyncId} 播放等待结束，已放行");
                     }
-                    else if (now >= gate.SendAt)
+                    else if (barrier.HasConfirmed(0))
                     {
-                        gate.SendAt = now + 1f;
-                        foreach (var peer in gate.Barrier.Players)
-                            if (!gate.Barrier.HasConfirmed(peer)) SendCutscene(peer, key, CutsceneSyncMsg.Play, gate.SyncId);
+                        if (now >= gate.NextSendAt)
+                        {
+                            gate.NextSendAt = now + 1f;
+                            SendCutsceneToGate(gate, CreateCutsceneCommand(key, CutsceneSyncMsg.Play, gate.SyncId), pendingOnly: true);
+                        }
                     }
+                    else UpdateHostCutsceneProgress(key, gate, now);
+                    continue;
                 }
-                else if (now >= gate.Barrier.Deadline)
+
+                if (barrier.TriggeredCount == 0)
                 {
-                    _cutsceneGates.Remove(key);
-                    CutsceneSync.Release(key);
-                    foreach (var peer in gate.Barrier.Players)
-                        if (peer != 0) SendCutscene(peer, key, CutsceneSyncMsg.Release, gate.SyncId);
+                    EndHostCutscene(key, gate, CutsceneSyncMsg.Release);
+                    continue;
                 }
-                else if (!gate.Queued && gate.Barrier.IsReady(now))
+                if (now >= barrier.Deadline)
                 {
-                    gate.Queued = CutsceneSync.QueuePlayback(key);
+                    EndHostCutscene(key, gate, CutsceneSyncMsg.TriggerTimedOut);
+                    continue;
                 }
+                if (barrier.IsReady(now) && CutsceneSync.QueuePlayback(key))
+                {
+                    gate.PlaybackDeadline = now + CutscenePlaybackQueue<object>.PlaybackTimeout;
+                    gate.NextSendAt = now;
+                    InariOnlinePlugin.Log.LogInfo($"[Cutscene] 剧情 #{gate.SyncId} 全员已触发，准备共同播放");
+                }
+                UpdateHostCutsceneProgress(key, gate, now);
             }
         }
 
+        private static void UpdateHostCutsceneProgress(string key, HostCutsceneGate gate, float now)
+        {
+            bool ready = gate.PlaybackDeadline > 0f;
+            float deadline = ready ? gate.PlaybackDeadline : gate.Barrier.Deadline;
+            _cutsceneHud.Upsert(key, gate.SyncId, gate.Barrier.TriggeredCount, gate.Barrier.ExpectedCount, deadline,
+                ready ? CutsceneHudPhase.Ready : CutsceneHudPhase.Waiting);
+            if (now < gate.NextSendAt) return;
+            gate.NextSendAt = now + CutsceneHudStateInterval;
+            float remaining = ready ? deadline - now : gate.Barrier.Remaining(now);
+            int maxMs = (int)(1000 * (ready ? CutscenePlaybackQueue<object>.PlaybackTimeout : CutscenePlaybackQueue<object>.TriggerTimeout));
+            SendCutsceneToGate(gate, new CutsceneSyncMsg
+            {
+                RoundId = _hostSession.RoundId, Key = key, SyncId = gate.SyncId,
+                Action = ready ? CutsceneSyncMsg.Ready : CutsceneSyncMsg.Waiting,
+                TriggeredCount = (byte)gate.Barrier.TriggeredCount, ExpectedCount = (byte)gate.Barrier.ExpectedCount,
+                RemainingMs = (ushort)Mathf.Clamp(Mathf.CeilToInt(remaining * 1000f), 1, maxMs)
+            }.Encode());
+        }
+
+        private static void EndHostCutscene(string key, HostCutsceneGate gate, byte action)
+        {
+            _cutsceneGates.Remove(key);
+            _cutsceneHud.Remove(key, gate.SyncId);
+            bool timedOut = action == CutsceneSyncMsg.TriggerTimedOut;
+            CutsceneSync.Release(key);
+            if (_hostSession?.State == SessionState.InGame)
+                SendCutsceneToGate(gate, CreateCutsceneCommand(key, action, gate.SyncId), pendingOnly: true);
+            if (timedOut)
+            {
+                _cutsceneHud.ShowNotice(key, CutsceneHudNotice.TimedOut, Time.unscaledTime);
+                InariOnlinePlugin.Log.LogInfo($"[Cutscene] 剧情 #{gate.SyncId} 等待触发超时，已放行");
+            }
+        }
+
+        private static void ClearHostCutsceneGates(string scene = null)
+        {
+            foreach (string key in new List<string>(_cutsceneGates.Keys))
+            {
+                var gate = _cutsceneGates[key];
+                if (scene == null || (ProtocolValidation.IsCutsceneInScene(key, scene) && !gate.Barrier.HasConfirmed(0)))
+                    EndHostCutscene(key, gate, CutsceneSyncMsg.Release);
+            }
+        }
+
+        private static byte[] CreateCutsceneCommand(string key, byte action, uint syncId) =>
+            new CutsceneSyncMsg { RoundId = _hostSession.RoundId, Action = action, Key = key, SyncId = syncId }.Encode();
+
         private static void SendCutscene(byte pid, string key, byte action, uint syncId) =>
-            TrySendHostRule(pid, new CutsceneSyncMsg { RoundId = _hostSession.RoundId, Action = action, Key = key, SyncId = syncId }.Encode());
+            TrySendHostRule(pid, CreateCutsceneCommand(key, action, syncId));
+
+        private static void SendCutsceneToGate(HostCutsceneGate gate, byte[] bytes, bool pendingOnly = false)
+        {
+            foreach (byte peer in gate.Barrier.Players)
+                if (peer != 0 && (!pendingOnly || !gate.Barrier.HasConfirmed(peer))) TrySendHostRule(peer, bytes);
+        }
 
         private static bool TrySendHostRule(byte pid, byte[] data)
         {
@@ -527,6 +707,7 @@ namespace InariOnline.Mod
         private static void PollGuestGameplayRules(float now, bool hasTempSave)
         {
             if (_clientSession?.State != SessionState.InGame) return;
+            _cutsceneHud.Expire(now);
             var gm = Singleton<GameManager>.Instance;
             // Loading, cutscenes and pause keep an existing player present. Only leaving the owned save removes them.
             bool present = hasTempSave && (_guestPresenceInGame == true || RespawnCheckpointObjects.TryGetActiveScene(gm, out _));
@@ -536,6 +717,8 @@ namespace InariOnline.Mod
                 if (_guestPresenceInGame == true && !present)
                 {
                     CutsceneSync.ResetSession();
+                    _cutsceneHud.Clear();
+                    _guestCutsceneCommands.Clear();
                     RespawnRuleRuntime.ResetLocalProgress();
                     _localCheckpointReports.Clear();
                     _lastGuestLife = null;

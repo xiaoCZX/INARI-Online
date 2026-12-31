@@ -26,6 +26,7 @@ namespace InariOnline.Game.Coop
         private static readonly Dictionary<string, PlaybackAttempt> _attempts = new Dictionary<string, PlaybackAttempt>();
         private static readonly Dictionary<string, TimelineModulePlayer> _released = new Dictionary<string, TimelineModulePlayer>();
         private static readonly Dictionary<string, float> _releaseUntil = new Dictionary<string, float>();
+        private const float ReleaseRetrySeconds = 5f;
         private static bool _resetting;
 
         public static bool Available { get; internal set; }
@@ -41,6 +42,8 @@ namespace InariOnline.Game.Coop
         public static Action<string> LocalCutscenePlayed;
         public static Func<string, bool> ReportLocalTrigger;
         public static Func<bool> CanGate;
+        public static event Action<string> LocalWaitingStarted;
+        public static event Action<string> LocalTriggerTimedOut;
 
         public static void ResetSession() => ResetSession(resumeLocalTriggers: false);
 
@@ -49,8 +52,8 @@ namespace InariOnline.Game.Coop
             _resetting = true;
             try
             {
-                _queue.Reset(ReleaseLocalTrigger);
-                TickReleased(Time.unscaledTime);
+                if (resumeLocalTriggers) _queue.Reset(ReleaseLocalTrigger);
+                else _queue.Clear();
                 foreach (var attempt in _attempts.Values) attempt.StartEvent?.RemoveListener(attempt.Listener);
                 _attempts.Clear();
                 _confirmed.Clear();
@@ -59,6 +62,7 @@ namespace InariOnline.Game.Coop
                     _released.Clear();
                     _releaseUntil.Clear();
                 }
+                else TickReleased(Time.unscaledTime);
             }
             finally { _resetting = false; }
         }
@@ -95,19 +99,42 @@ namespace InariOnline.Game.Coop
                 if (_resetting || _bypass == target || !CoopRuntime.InSession || !Enabled || !IsCutscene(target) || !IsActiveTarget(target)) return false;
                 if (ReportLocalTrigger == null && LocalCutscenePlayed == null) return false;
                 string key = KeyOf(target);
-                if (Encoding.UTF8.GetByteCount(key) > CutsceneSyncMsg.MaxKeyBytes || HasConfirmed(key)) return false;
-                if (_released.TryGetValue(key, out var released) && released == target)
+                if (!ProtocolValidation.IsCutsceneKey(key) || Encoding.UTF8.GetByteCount(key) > CutsceneSyncMsg.MaxKeyBytes || HasConfirmed(key)) return false;
+                if (_released.TryGetValue(key, out var released) && (released == null || released == target)) return false;
+                bool alreadyHeld = _queue.HasLocalTrigger(key);
+                bool held = _queue.Hold(key, target, Time.unscaledTime);
+                if (held && !alreadyHeld)
                 {
-                    _releaseUntil.Remove(key);
-                    return false;
+                    CoopLog.I("[Cutscene] 开始等待共同剧情 " + key);
+                    LocalWaitingStarted?.Invoke(key);
                 }
-                return _queue.Hold(key, target, Time.unscaledTime);
+                return held;
             }
             catch (Exception) { return false; }
         }
 
         public static bool QueuePlayback(string key) => _queue.Authorize(key, Time.unscaledTime);
-        public static void Release(string key) => _queue.Release(key, ReleaseLocalTrigger);
+        public static void UpdateTriggerDeadline(string key, float deadline, bool allTriggered = false) =>
+            _queue.UpdateTriggerDeadline(key, deadline, allTriggered);
+        public static bool HasLocalTrigger(string key) => _queue.HasLocalTrigger(key);
+        public static bool WasReleased(string key) => _released.ContainsKey(key);
+
+        public static void Release(string key)
+        {
+            _queue.Release(key, ReleaseLocalTrigger);
+        }
+
+        public static string ActiveSceneName
+        {
+            get
+            {
+                var gm = Singleton<GameManager>.Instance;
+                if (gm == null || gm.PlayMode == PlayMode.MenuMode || gm.PlayMode == PlayMode.LoadingMode ||
+                    gm.SceneTranslationManager?.IsTransitionInProgress == true || gm.SceneTranslationManager?.IsLoadingScene == true) return null;
+                var scene = ActiveScene(gm);
+                return scene.IsValid() && scene.isLoaded ? scene.name : null;
+            }
+        }
 
         public static bool HasConfirmed(string key)
         {
@@ -122,7 +149,7 @@ namespace InariOnline.Game.Coop
 
         public static void Tick(float now)
         {
-            _queue.Tick(now, Enabled, Report, PlayQueued, ReleaseLocalTrigger);
+            _queue.Tick(now, Enabled, Report, PlayQueued, ReleaseLocalTrigger, key => LocalTriggerTimedOut?.Invoke(key));
             TickReleased(now);
         }
 
@@ -144,16 +171,16 @@ namespace InariOnline.Game.Coop
 
         private static bool PlayQueued(string key, TimelineModulePlayer target, bool retry)
         {
-            if (!TryPlayRemote(key, target, retry)) return false;
+            if (!TryPlayRemote(key, target, retry, false)) return false;
             PlaybackConfirmed?.Invoke(key);
             return true;
         }
 
-        public static bool PlayRemote(string key, bool pendingRetry = false) => TryPlayRemote(key, null, pendingRetry);
+        public static bool PlayRemote(string key, bool pendingRetry = false) => TryPlayRemote(key, null, pendingRetry, false);
 
-        private static bool TryPlayRemote(string key, TimelineModulePlayer original, bool pendingRetry)
+        private static bool TryPlayRemote(string key, TimelineModulePlayer original, bool pendingRetry, bool allowDisabled)
         {
-            if (!Enabled || !CoopRuntime.InSession || string.IsNullOrEmpty(key)) return false;
+            if ((!Enabled && !allowDisabled) || !CoopRuntime.InSession || string.IsNullOrEmpty(key)) return false;
             try
             {
                 var gm = Singleton<GameManager>.Instance;
@@ -229,7 +256,7 @@ namespace InariOnline.Game.Coop
             PlaybackReleased?.Invoke(key);
             if (target == null) { RemoveAttempt(key); return; }
             _released[key] = target;
-            _releaseUntil[key] = Time.unscaledTime + 5f;
+            _releaseUntil[key] = Time.unscaledTime + ReleaseRetrySeconds;
             CoopLog.I("[Cutscene] 放行本地剧情 " + key);
         }
 
@@ -241,11 +268,16 @@ namespace InariOnline.Game.Coop
                 if (!_releaseUntil.TryGetValue(key, out var deadline) || !_released.TryGetValue(key, out var target)) continue;
                 if (IsActiveTarget(target))
                 {
-                    if (Singleton<GameManager>.Instance?.PlayMode == PlayMode.PauseMode ||
-                        (TimelineModulePlayer.PlayingCount != 0 && !target.IsPlaybackActive)) continue;
+                    var gm = Singleton<GameManager>.Instance;
+                    if (gm?.PlayMode == PlayMode.PauseMode || gm?.SceneTranslationManager?.IsLoadingScene == true ||
+                        (TimelineModulePlayer.PlayingCount != 0 && !target.IsPlaybackActive))
+                    {
+                        _releaseUntil[key] = now + ReleaseRetrySeconds;
+                        continue;
+                    }
                     try
                     {
-                        if (TryPlay(key, target))
+                        if (TryPlayRemote(key, target, pendingRetry: true, allowDisabled: true))
                         {
                             _releaseUntil.Remove(key);
                             continue;
@@ -274,7 +306,8 @@ namespace InariOnline.Game.Coop
             foreach (var key in new List<string>(_confirmed.Keys))
                 if (_confirmed[key] == null || _confirmed[key].gameObject.scene == scene) _confirmed.Remove(key);
             foreach (var key in new List<string>(_released.Keys))
-                if (_released[key] == null || _released[key].gameObject.scene == scene)
+                if (ProtocolValidation.IsCutsceneInScene(key, scene.name) ||
+                    (_released[key] != null && _released[key].gameObject.scene == scene))
                 {
                     _released.Remove(key);
                     _releaseUntil.Remove(key);
@@ -290,9 +323,14 @@ namespace InariOnline.Game.Coop
             if (!scene.IsValid() || !scene.isLoaded) return false;
             var gm = Singleton<GameManager>.Instance;
             if (gm == null || gm.PlayMode == PlayMode.MenuMode) return false;
+            return ActiveScene(gm) == scene;
+        }
+
+        private static Scene ActiveScene(GameManager gm)
+        {
             // INARI activates its current SceneRoot in an additive scene.
             var root = gm.CurrentGameSequenceManager?.CurrentSceneRoot;
-            return root != null ? root.IsActivate && root.gameObject.scene == scene : SceneManager.GetActiveScene() == scene;
+            return root == null ? SceneManager.GetActiveScene() : root.IsActivate ? root.gameObject.scene : default;
         }
     }
 }

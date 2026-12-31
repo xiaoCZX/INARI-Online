@@ -479,6 +479,7 @@ namespace InariOnline.Mod
             {
                 DrawLauncherButton();
                 DrawGatherHud();
+                DrawCutsceneHud();
                 DrawJoinRequestHud(DrawRespawnHud());
                 DrawVoiceHud();
                 if (_showOverlay)
@@ -932,6 +933,47 @@ namespace InariOnline.Mod
                 _gatherHitRects.Add(nr);
                 t.Text.DrawWrapped(x + 12f * u, y + 8f * u, OnlineRuntime.GatherNotice, PanelScale, innerW, PixelTheme.ColText);
             }
+        }
+
+        private void DrawCutsceneHud()
+        {
+            if (Event.current.type != EventType.Repaint) return;
+            var state = OnlineRuntime.CutsceneHud;
+            if (!state.HasActiveGate && !state.HasNotice) return;
+
+            float width = Mathf.Min(700f * U, (Screen.width - 36f) * 0.48f);
+            if (width <= 24f * U) return;
+            float bottom = Screen.height - Mathf.Max(18f, Screen.height * 0.13f);
+            if (state.Notice == CutsceneHudNotice.TimedOut)
+                bottom = DrawCutsceneHudLine(Localization.T("hud.cutscene_timeout"), PixelTheme.ColGold, width, bottom);
+            else if (state.Notice == CutsceneHudNotice.Playing)
+                bottom = DrawCutsceneHudLine(Localization.T("hud.cutscene_playing"), PixelTheme.ColTeal, width, bottom);
+            if (!state.HasActiveGate) return;
+
+            int seconds = Mathf.CeilToInt(state.RemainingSeconds);
+            if (state.Phase == CutsceneHudPhase.Ready)
+                bottom = DrawCutsceneHudLine(Localization.T("hud.cutscene_ready", state.TriggeredCount, state.ExpectedCount), PixelTheme.ColTeal, width, bottom);
+            else if (state.ExpectedCount == 0)
+                bottom = DrawCutsceneHudLine(Localization.T("hud.cutscene_waiting_teammates", seconds), PixelTheme.ColText, width, bottom);
+            else
+            {
+                string waiting = CutsceneSync.HasLocalTrigger(state.Key)
+                    ? Localization.T("hud.cutscene_waiting", state.TriggeredCount, state.ExpectedCount, seconds)
+                    : Localization.T("hud.cutscene_teammate_waiting", state.TriggeredCount, state.ExpectedCount, seconds);
+                DrawCutsceneHudLine(waiting, PixelTheme.ColText, width, bottom);
+            }
+        }
+
+        private float DrawCutsceneHudLine(string text, Color color, float width, float bottom)
+        {
+            var t = _theme;
+            float u = U;
+            float innerW = width - 24f * u;
+            float h = t.Text.MeasureHeight(text, PanelScale, innerW) + 20f * u;
+            var rect = new Rect(Screen.width - width - 18f, bottom - h, width, h);
+            t.Box.Draw(rect, GUIContent.none, false, false, false, false);
+            t.Text.DrawWrapped(rect.x + 12f * u, rect.y + 10f * u, text, PanelScale, innerW, color);
+            return rect.y - 8f * u;
         }
 
         private void DrawJoinRequestHud(float respawnHudHeight)

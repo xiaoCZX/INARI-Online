@@ -447,6 +447,7 @@ namespace InariOnline.Core.Net
                     break;
                 case MsgId.CutsceneSync:
                     if (!CutsceneSyncMsg.TryDecode(r, out var cs)) InvalidPackets++;
+                    else if (cs.ExpectedCount > Rules.MaxPlayers) InvalidPackets++;
                     else if (IsCurrentRound(cs.RoundId)) CutsceneSyncReceived?.Invoke(cs);
                     break;
                 case MsgId.RespawnPointActivated:
