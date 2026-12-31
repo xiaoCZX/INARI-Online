@@ -17,6 +17,9 @@ namespace InariOnline.Mod
         private const float LandingRadius = 72f; // 原版安全传送会向下探测最多 64 单位。
         private const float PoseMaxAge = 1.5f;
         private const float GuestCatchUpTimeout = 42f;
+        private const float PresenceResendInterval = 1f;
+        private const float GuestCheckpointReportTimeout = 8f;
+        private const float GuestCheckpointReportRetryInterval = 0.5f;
 
         private readonly struct RulePose
         {
@@ -32,6 +35,7 @@ namespace InariOnline.Mod
             public CheckpointLocation Point;
             public ushort PoseSequence;
             public float Deadline;
+            public float NextSendAt;
         }
 
         private sealed class GuestCatchUp
@@ -74,6 +78,7 @@ namespace InariOnline.Mod
         private static float _nextCheckpointScan;
         private static float _nextCheckpointNotice;
         private static float _nextWipeSend;
+        private static float _nextPresenceSend;
 
         private static bool CanGateCutscenes() => Role == LobbyRole.Host
             ? _hostSession?.State == SessionState.InGame && _hostSession.JoinedPlayerCount > 0
@@ -142,8 +147,9 @@ namespace InariOnline.Mod
             _guestAvatarPresence = null;
             _lastGuestLife = null;
             _guestArrival = null;
-            _nextCheckpointScan = _nextCheckpointNotice = _nextCatchUpPoll = _nextAvatarSendAt = _nextWipeSend = 0f;
+            _nextCheckpointScan = _nextCheckpointNotice = _nextCatchUpPoll = _nextAvatarSendAt = _nextWipeSend = _nextPresenceSend = 0f;
             _lastCatchUpStateSent.Clear();
+            _lastCatchUpStateSentAt.Clear();
             ClearCatchUpUi();
             if (hadCatchUp) { _gatherNotice = null; _gatherNoticeUntil = 0f; }
         }
@@ -184,6 +190,7 @@ namespace InariOnline.Mod
             foreach (var key in new List<(byte Player, string Scene, string Id)>(_checkpointReports.Keys))
                 if (key.Player == pid) _checkpointReports.Remove(key);
             _lastCatchUpStateSent.Remove(pid);
+            _lastCatchUpStateSentAt.Remove(pid);
             if (disconnected)
             {
                 _team.Remove(pid);
@@ -195,7 +202,10 @@ namespace InariOnline.Mod
 
         private static void HostObservePresence(byte pid, bool present)
         {
+            bool wasPresent = _team.IsPresent(pid);
             _team.SetPresence(pid, present);
+            if (wasPresent != present)
+                InariOnlinePlugin.Log.LogInfo($"[CatchUp] presence P{pid}: {(present ? "present" : "absent")}");
             if (!present) RemoveGuestRuleState(pid, disconnected: false);
         }
 
@@ -261,14 +271,36 @@ namespace InariOnline.Mod
             else if (_clientSession?.State == SessionState.InGame && _clientGame?.HasActiveTempSave == true)
             {
                 float now = Time.unscaledTime;
+                PendingCheckpoint queued = QueueLocalCheckpointReport(point, now);
                 if (_guestPresenceInGame == true)
                 {
                     var pose = SendGuestRulePose();
-                    if (pose != null && new RulePose(pose, now).IsNear(point, CheckpointRadius) && SendCheckpointReport(point, pose.Seq)) return;
+                    if (pose != null && new RulePose(pose, now).IsNear(point, CheckpointRadius))
+                    {
+                        queued.PoseSequence = pose.Seq;
+                        if (SendCheckpointReport(point, pose.Seq)) queued.NextSendAt = now + GuestCheckpointReportRetryInterval;
+                    }
                 }
-                if (_localCheckpointReports.Count < 8 && !_localCheckpointReports.Exists(report => report.Point.Scene == point.Scene && report.Point.Id == point.Id))
-                    _localCheckpointReports.Add(new PendingCheckpoint { Point = point, Deadline = now + PoseMaxAge });
             }
+        }
+
+        private static PendingCheckpoint QueueLocalCheckpointReport(CheckpointLocation point, float now)
+        {
+            foreach (var report in _localCheckpointReports)
+                if (report.Point.Scene == point.Scene && report.Point.Id == point.Id)
+                {
+                    report.Deadline = Math.Max(report.Deadline, now + GuestCheckpointReportTimeout);
+                    return report;
+                }
+            if (_localCheckpointReports.Count >= 8) _localCheckpointReports.RemoveAt(0);
+            var pending = new PendingCheckpoint
+            {
+                Point = point,
+                Deadline = now + GuestCheckpointReportTimeout,
+                NextSendAt = now
+            };
+            _localCheckpointReports.Add(pending);
+            return pending;
         }
 
         private static void HostReceiveCheckpoint(byte pid, RespawnActivatedMsg report)
@@ -313,7 +345,16 @@ namespace InariOnline.Mod
                     _checkpointReports.Remove(key);
                     continue;
                 }
-                if (!_knownCheckpoints.TryResolve(report.Point, out var canonical)) continue;
+                // The host and guest can be in different scenes. A checkpoint object may therefore
+                // not be loaded on the host yet. Keep the wire, scene, pose and proximity checks
+                // above, and use the reported canonical coordinates until the host loads the object.
+                var canonical = report.Point;
+                if (_knownCheckpoints.TryResolve(report.Point, out var loadedCanonical)) canonical = loadedCanonical;
+                else if (!AvatarStateUtil.CanLoadGameplayScene(report.Point.Scene))
+                {
+                    _checkpointReports.Remove(key);
+                    continue;
+                }
                 if (!HasNearbyRulePose(key.Player, report.PoseSequence, canonical, CheckpointRadius, now)) continue;
                 _checkpointReports.Remove(key);
                 if ((_checkpointPoseUsed.TryGetValue(key.Player, out var used) && !Sequence.IsNewer(report.PoseSequence, used)) ||
@@ -340,7 +381,7 @@ namespace InariOnline.Mod
                 _hostSession.GetJoinedPlayerIds(_joinedScratch);
                 foreach (byte guest in _joinedScratch)
                 {
-                    if (guest == pid || !_team.IsPresent(guest)) continue;
+                    if (!_team.IsPresent(guest)) continue;
                     _team.InvalidateWaitingReceipt(guest);
                     _wipeNotices.Remove(guest);
                     if (TrySendHostRule(guest, bytes)) _checkpointNotices.Remove(guest);
@@ -352,9 +393,18 @@ namespace InariOnline.Mod
 
         private static void GuestReceiveCheckpoint(RespawnActivatedMsg msg)
         {
-            if (_clientGame?.HasActiveTempSave == true && _guestPresenceInGame == true && IsValidTeleportTarget(msg.SceneName, msg.X, msg.Y) &&
-                CheckpointLocation.TryCreate(msg.SceneName, msg.X, msg.Y, out var point) && point.Id == msg.CheckpointId &&
-                _receivedCheckpoints.TryConfirm(msg.Index, point))
+            if (_clientGame?.HasActiveTempSave != true || _guestPresenceInGame != true || !IsValidTeleportTarget(msg.SceneName, msg.X, msg.Y) ||
+                !CheckpointLocation.TryCreate(msg.SceneName, msg.X, msg.Y, out var point) || point.Id != msg.CheckpointId) return;
+
+            if (_clientSession != null && msg.PlayerId == _clientSession.LocalPlayerId)
+            {
+                for (int i = _localCheckpointReports.Count - 1; i >= 0; i--)
+                    if (_localCheckpointReports[i].Point.Scene == point.Scene && _localCheckpointReports[i].Point.Id == point.Id)
+                        _localCheckpointReports.RemoveAt(i);
+                return;
+            }
+
+            if (_receivedCheckpoints.TryConfirm(msg.Index, point))
                 RespawnRuleRuntime.OnRemoteCheckpointActivated(msg.PlayerId);
         }
 
@@ -531,7 +581,8 @@ namespace InariOnline.Mod
             // Loading, cutscenes and pause keep an existing player present. Only leaving the owned save removes them.
             bool present = hasTempSave && (_guestPresenceInGame == true || RespawnCheckpointObjects.TryGetActiveScene(gm, out _));
             bool showAvatar = present && IsLocalInGameMode();
-            if (present != _guestPresenceInGame || showAvatar != _guestAvatarPresence)
+            bool presenceChanged = present != _guestPresenceInGame || showAvatar != _guestAvatarPresence;
+            if (presenceChanged || now >= _nextPresenceSend)
             {
                 if (_guestPresenceInGame == true && !present)
                 {
@@ -548,7 +599,11 @@ namespace InariOnline.Mod
                     if (present != _guestPresenceInGame) _lastGuestLife = null;
                     _guestPresenceInGame = present;
                     _guestAvatarPresence = showAvatar;
+                    _nextPresenceSend = now + PresenceResendInterval;
+                    if (presenceChanged)
+                        InariOnlinePlugin.Log.LogInfo($"[CatchUp] guest presence report: save={present} inGame={showAvatar} round={_clientSession.RoundId}");
                 }
+                else _nextPresenceSend = now + 0.25f;
             }
 
             if (!hasTempSave)
@@ -577,11 +632,13 @@ namespace InariOnline.Mod
             {
                 var report = _localCheckpointReports[i];
                 if (now >= report.Deadline) _localCheckpointReports.RemoveAt(i);
-                else if (avatar != null && new RulePose(avatar, now).IsNear(report.Point, CheckpointRadius) &&
-                    SendCheckpointReport(report.Point, avatar.Seq))
+                else if (now >= report.NextSendAt && avatar != null && new RulePose(avatar, now).IsNear(report.Point, CheckpointRadius))
                 {
-                    _localCheckpointReports.RemoveAt(i);
-                    break;
+                    report.PoseSequence = avatar.Seq;
+                    if (SendCheckpointReport(report.Point, avatar.Seq))
+                        report.NextSendAt = now + GuestCheckpointReportRetryInterval;
+                    else report.NextSendAt = now + 0.1f;
+                    i++;
                 }
                 else i++;
             }
@@ -767,10 +824,18 @@ namespace InariOnline.Mod
             _hostSession.GetJoinedPlayerIds(_joinedScratch);
             foreach (byte pid in _joinedScratch)
             {
-                if (!_team.IsPresent(pid)) continue;
                 var state = BuildCatchUpState(new PlayerId(pid), now);
-                if (_lastCatchUpStateSent.TryGetValue(pid, out var last) && SameCatchUpState(last, state)) continue;
-                if (TrySendHostRule(pid, state.Encode())) _lastCatchUpStateSent[pid] = state;
+                bool changed = !_lastCatchUpStateSent.TryGetValue(pid, out var last) || !SameCatchUpState(last, state);
+                bool periodic = !_lastCatchUpStateSentAt.TryGetValue(pid, out var sentAt) ||
+                    now - sentAt >= CatchUpStatePolicy.ResendIntervalSeconds;
+                if (!changed && !periodic) continue;
+                if (TrySendHostRule(pid, state.Encode()))
+                {
+                    _lastCatchUpStateSent[pid] = state;
+                    _lastCatchUpStateSentAt[pid] = now;
+                    if (changed)
+                        InariOnlinePlugin.Log.LogInfo($"[CatchUp] state -> P{pid}: self={state.SelfIndex} active={state.ActiveIndex} gap={state.Gap} remaining={state.RemainingUses} canUse={(state.Flags & 1) != 0} forceMs={state.ForceRemainingMs}");
+                }
             }
         }
     }

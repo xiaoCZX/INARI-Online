@@ -163,6 +163,7 @@ namespace InariOnline.Mod
         private static readonly GatherRuleEngine _gather = new GatherRuleEngine();
         private static readonly Dictionary<byte, byte> _lastGatherStateSent = new Dictionary<byte, byte>();
         private static readonly Dictionary<byte, CatchUpStateMsg> _lastCatchUpStateSent = new Dictionary<byte, CatchUpStateMsg>();
+        private static readonly Dictionary<byte, float> _lastCatchUpStateSentAt = new Dictionary<byte, float>();
         private static ulong _kickedLobbyId;
         private static HostMigratingMsg _hostHandoffNotice;
         private static string _pendingHostGoneReason;
@@ -214,6 +215,7 @@ namespace InariOnline.Mod
         public static float CatchUpForceRemaining { get; private set; }
         public static int CatchUpSelfIndex { get; private set; }
         public static int CatchUpActiveIndex { get; private set; }
+        private static uint _catchUpUiRoundId;
         private static readonly List<PlayerId> _hostBossScratch = new List<PlayerId>(4);
         private static int _lastBossFightCount = -1;
         private static readonly List<byte> _joinedScratch = new List<byte>();
@@ -494,7 +496,12 @@ namespace InariOnline.Mod
         {
             get
             {
-                try { return Role != LobbyRole.None && IsLocalInGameMode() && !IsMainMenuSceneLoaded(); }
+                try
+                {
+                    var gm = Singleton<GameManager>.Instance;
+                    return Role != LobbyRole.None && gm != null && gm.IsGameMode() &&
+                        RespawnCheckpointObjects.TryGetActiveScene(gm, out _);
+                }
                 catch (Exception) { return false; }
             }
         }
@@ -710,6 +717,7 @@ namespace InariOnline.Mod
             _gather.Cancel();
             _lastGatherStateSent.Clear();
             _lastCatchUpStateSent.Clear();
+            _lastCatchUpStateSentAt.Clear();
             _nextBossScan = 0f;
             _hostSelfInBoss = false;
             SelfInBossFight = false;
@@ -740,6 +748,7 @@ namespace InariOnline.Mod
             CatchUpCanUse = false; CatchUpRemainingUses = 0; CatchUpGap = 0;
             CatchUpForceActive = false; CatchUpForceRemaining = 0f;
             CatchUpSelfIndex = 0; CatchUpActiveIndex = 0;
+            _catchUpUiRoundId = 0;
         }
 
         private static CatchUpStateMsg BuildCatchUpState(PlayerId player, float now)
@@ -769,16 +778,24 @@ namespace InariOnline.Mod
         private static void ApplyCatchUpUiState(CatchUpStateMsg st)
         {
             if (st == null) return;
+            bool changed = _catchUpUiRoundId != st.RoundId || CatchUpSelfIndex != st.SelfIndex ||
+                CatchUpActiveIndex != st.ActiveIndex || CatchUpGap != st.Gap ||
+                CatchUpRemainingUses != st.RemainingUses || CatchUpCanUse != ((st.Flags & 1) != 0) ||
+                CatchUpForceActive != ((st.Flags & 2) != 0 || st.ForceRemainingMs > 0) ||
+                Mathf.Abs(CatchUpForceRemaining - st.ForceRemainingMs / 1000f) > 0.01f;
+            _catchUpUiRoundId = st.RoundId;
             CatchUpSelfIndex = st.SelfIndex; CatchUpActiveIndex = st.ActiveIndex; CatchUpGap = st.Gap;
             CatchUpRemainingUses = st.RemainingUses;
             CatchUpCanUse = (st.Flags & 1) != 0;
             CatchUpForceActive = (st.Flags & 2) != 0 || st.ForceRemainingMs > 0;
             CatchUpForceRemaining = st.ForceRemainingMs / 1000f;
+            if (changed)
+                InariOnlinePlugin.Log.LogInfo($"[CatchUp] UI state round={st.RoundId} self={st.SelfIndex} active={st.ActiveIndex} gap={st.Gap} remaining={st.RemainingUses} canUse={CatchUpCanUse} forceMs={st.ForceRemainingMs}");
         }
 
         private static bool SameCatchUpState(CatchUpStateMsg a, CatchUpStateMsg b)
         {
-            return a != null && b != null && a.SelfIndex == b.SelfIndex && a.ActiveIndex == b.ActiveIndex && a.Gap == b.Gap &&
+            return a != null && b != null && a.RoundId == b.RoundId && a.SelfIndex == b.SelfIndex && a.ActiveIndex == b.ActiveIndex && a.Gap == b.Gap &&
                    a.RemainingUses == b.RemainingUses && a.ForceRemainingMs == b.ForceRemainingMs && a.Flags == b.Flags;
         }
 
@@ -2502,7 +2519,7 @@ namespace InariOnline.Mod
             _clientSession.CheckpointConfirmed += GuestReceiveCheckpoint;
             _clientSession.CatchUpStateReceived += st =>
             {
-                if (_guestPresenceInGame == true && _clientGame?.HasActiveTempSave == true) ApplyCatchUpUiState(st);
+                if (_clientGame?.HasActiveTempSave == true) ApplyCatchUpUiState(st);
             };
             CombatSyncRuntime.OnGuestAttack = (scene, msg) =>
             {

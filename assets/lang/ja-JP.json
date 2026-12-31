@@ -115,6 +115,7 @@
     "gate.supported_build": "対応するゲームビルドです（{0}）。",
     "gate.unsupported": "このゲームバージョンはオンラインプレイに対応していません",
     "gate.unsupported_build": "ゲームビルド {0} はオンラインプレイに未対応です。MOD の更新をお待ちください。ソロプレイは可能です。",
+    "hud.catch_up_gap": "リスポーン地点{0}か所分遅れ",
     "hud.catch_up_remaining": "追いつき転送 残り{0}回",
     "hud.catch_up_teleport": "追いつき転送",
     "hud.catch_up_unlimited": "追いつき転送（無制限）",

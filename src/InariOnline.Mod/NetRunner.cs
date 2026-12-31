@@ -944,6 +944,8 @@ namespace InariOnline.Mod
             {
                 string lbl = OnlineRuntime.CatchUpRemainingUses < 0 ? Localization.T("hud.catch_up_unlimited")
                     : Localization.T("hud.catch_up_remaining", OnlineRuntime.CatchUpRemainingUses);
+                if (OnlineRuntime.CatchUpGap > 0)
+                    lbl += " · " + Localization.T("hud.catch_up_gap", OnlineRuntime.CatchUpGap);
                 float cw = Mathf.Min(360f * u, w);
                 var r = new Rect(x, y, cw, ButtonHeight(cw, lbl));
                 _gatherHitRects.Add(r);
