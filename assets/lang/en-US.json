@@ -115,6 +115,7 @@
     "gate.supported_build": "Game build supported ({0}).",
     "gate.unsupported": "This game version does not support online play",
     "gate.unsupported_build": "Game build {0} doesn't support online play yet. You can play solo while waiting for a mod update.",
+    "hud.catch_up_gap": "{0} Respawn Points behind",
     "hud.catch_up_remaining": "Catch-up Teleport ({0} left)",
     "hud.catch_up_teleport": "Catch-up Teleport",
     "hud.catch_up_unlimited": "Catch-up Teleport (unlimited)",

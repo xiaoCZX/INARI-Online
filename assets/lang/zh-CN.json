@@ -115,6 +115,7 @@
     "gate.supported_build": "游戏构建受支持（{0}）。",
     "gate.unsupported": "游戏版本不支持联机",
     "gate.unsupported_build": "游戏构建 {0} 尚不支持联机。请等待模组更新，仍可单机游玩。",
+    "hud.catch_up_gap": "落后 {0} 个重生点",
     "hud.catch_up_remaining": "追赶传送剩余 {0} 次",
     "hud.catch_up_teleport": "追赶传送",
     "hud.catch_up_unlimited": "追赶传送（不限次数）",
