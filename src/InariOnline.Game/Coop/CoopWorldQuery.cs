@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using InariOnline.Core.Protocol;
 using InariOnline.Core.Rules;
 using UnityEngine;
@@ -10,6 +11,9 @@ namespace InariOnline.Game.Coop
     public static class CoopWorldQuery
     {
         private static readonly List<BossBlackboard> _bosses = new List<BossBlackboard>(8);
+        private static readonly FieldInfo SceneSpawnPoint = typeof(SceneRoot).GetField("PlayerSpawnPoint", BindingFlags.Instance | BindingFlags.NonPublic);
+
+        public static bool HasSceneSpawnPoint(SceneRoot root) => SceneSpawnPoint?.GetValue(root) is Transform spawn && spawn != null;
 
         public static bool GetPlayerPosition(PlayerId id, out Vector3 position)
         {
@@ -51,7 +55,7 @@ namespace InariOnline.Game.Coop
             try
             {
                 var gm = Singleton<GameManager>.Instance;
-                if (gm == null || gm.PlayerStateMachine == null) return false;
+                if (gm?.PlayerStateMachine == null || !RespawnCheckpointObjects.TryGetActiveScene(gm, out var root)) return false;
                 gm.GetBossesNonAlloc(_bosses);
                 if (_bosses.Count == 0) return false;
                 Vector3 pp = gm.PlayerStateMachine.transform.position;
@@ -60,7 +64,7 @@ namespace InariOnline.Game.Coop
                 for (int b = 0; b < _bosses.Count; b++)
                 {
                     var boss = _bosses[b];
-                    if (boss == null || !boss.IsBossStarted) continue;
+                    if (boss == null || !boss.IsBossStarted || boss.gameObject.scene != root.gameObject.scene) continue;
                     anyBossStarted = true;
                     BossArena arena;
                     try { arena = boss.Arena; } catch (Exception) { arena = null; }
@@ -143,11 +147,15 @@ namespace InariOnline.Game.Coop
         /// 安全传送本地主角到目标坐标：OnTeleport → 吸附到脚下地面/墙面；若目标位置在本地世界里是虚空
         /// （例如对方所在 BOSS 房/区域在本地尚未加载）找不到任何可站立地面，则回滚到原位置并返回 false，避免掉入虚空。
         /// </summary>
-        public static bool TeleportLocalPlayerSafe(PlayerStateMachine machine, Vector3 targetPosition, out string reason)
+        public static bool TeleportLocalPlayerSafe(PlayerStateMachine machine, Vector3 targetPosition, out string reason, bool requireGround = false)
         {
             reason = null;
             if (machine == null) { reason = "玩家不存在"; return false; }
+            var col = machine.Collision2D;
+            if (requireGround && col == null) { reason = "玩家碰撞组件不存在"; return false; }
             Vector3 prev = machine.transform.position;
+            // 原版 OnTeleport 接收碰撞体中心。回滚时保留原中心，包括角色根节点的偏移。
+            Vector3 rollback = requireGround ? col.GetCenter() : prev;
             if (!ProtocolValidation.IsCheckpointPosition(targetPosition.x, targetPosition.y) || !ProtocolValidation.IsCheckpointPosition(prev.z, 0f))
             {
                 reason = "invalid teleport coordinates";
@@ -156,8 +164,8 @@ namespace InariOnline.Game.Coop
             try
             {
                 targetPosition.z = prev.z;
+                if (requireGround) col.ResetClimb();
                 machine.OnTeleport(targetPosition, false);
-                var col = machine.Collision2D;
                 if (col == null) return true;
                 try
                 {
@@ -170,14 +178,23 @@ namespace InariOnline.Game.Coop
                 {
                     var ci = col.CollisionInfo;
                     safe = ci.below || ci.climbingWall || ci.climbingCeil || col.IsClimb();
+                    if (safe && requireGround)
+                    {
+                        var landed = machine.transform.position;
+                        safe = ProtocolValidation.IsCheckpointPosition(landed.x, landed.y) &&
+                            GatherTransferTracker.IsNearTarget(landed.x, landed.y, targetPosition.x, targetPosition.y);
+                    }
                 }
-                catch (Exception) { safe = true; }
+                catch (Exception) { safe = !requireGround; }
                 if (!safe)
                 {
                     try
                     {
-                        machine.OnTeleport(prev, false);
-                        if (col.IsClimb()) col.StickToGround(10f); else col.PlaceOnFloorBelow(64f);
+                        machine.OnTeleport(rollback, false);
+                        if (!requireGround)
+                        {
+                            if (col.IsClimb()) col.StickToGround(10f); else col.PlaceOnFloorBelow(64f);
+                        }
                     }
                     catch (Exception) { }
                     reason = "目的地没有可站立的地面（对方所在区域可能尚未在本地加载）";
@@ -189,51 +206,11 @@ namespace InariOnline.Game.Coop
             catch (Exception ex)
             {
                 reason = ex.Message;
-                try { machine.OnTeleport(prev, false); } catch (Exception) { }
+                try { machine.OnTeleport(rollback, false); } catch (Exception) { }
                 CoopLog.W("[Gather] 安全传送异常：" + ex.Message);
                 return false;
             }
         }
 
-        /// <summary>把房主世界中的某个玩家（0=房主本人，1..3=客人克隆体/显示代理）传送到指定位置。</summary>
-        public static bool TeleportPlayer(PlayerId id, Vector3 targetPosition)
-        {
-            if (!ProtocolValidation.IsCheckpointPosition(targetPosition.x, targetPosition.y)) return false;
-            try
-            {
-                if (id.Value == 0)
-                {
-                    var gm = Singleton<GameManager>.Instance;
-                    if (gm == null || gm.PlayerStateMachine == null) return false;
-                    if (!TeleportLocalPlayerSafe(gm.PlayerStateMachine, targetPosition, out var why))
-                    {
-                        CoopLog.W("[Gather] 房主角色传送失败：" + why);
-                        return false;
-                    }
-                    CoopLog.I($"[Gather] 房主角色传送到 ({targetPosition.x:0.0},{targetPosition.y:0.0})");
-                    return true;
-                }
-                var h = PlayerCloneService.Find(id.Value);
-                if (h == null || h.Machine == null) return false;
-                if (h.IsProxy)
-                {
-                    targetPosition.z = h.Root.transform.position.z;
-                    if (!ProtocolValidation.IsCheckpointPosition(targetPosition.z, 0f)) return false;
-                    PlayerCloneService.TeleportProxy(id.Value, targetPosition);
-                    CoopLog.I($"[Gather] 客人显示代理 P{id.Value} 传送到 ({targetPosition.x:0.0},{targetPosition.y:0.0})");
-                    return true;
-                }
-                var cloneCur = h.Machine.transform.position;
-                targetPosition.z = cloneCur.z;
-                h.Machine.OnTeleport(targetPosition, false);
-                CoopLog.I($"[Gather] 客人克隆 P{id.Value} 传送到 ({targetPosition.x:0.0},{targetPosition.y:0.0})");
-                return true;
-            }
-            catch (Exception ex)
-            {
-                CoopLog.W($"[Gather] 传送 P{id.Value} 异常：{ex.Message}");
-                return false;
-            }
-        }
     }
 }

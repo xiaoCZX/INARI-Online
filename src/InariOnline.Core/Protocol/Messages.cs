@@ -76,6 +76,9 @@ namespace InariOnline.Core.Protocol
         DeathState = 0x7B,
         StorySyncAck = 0x7C,
         SystemChat = 0x7D,
+        GatherTeleport = 0x7E,
+        GatherArrival = 0x7F,
+        GatherStarted = 0x80,
         RejoinRequest = 0x50,
         RejoinAccepted = 0x51,
         RejoinRejected = 0x52
@@ -673,6 +676,10 @@ namespace InariOnline.Core.Protocol
     /// </summary>
     public sealed class AvatarStateMsg
     {
+        public const byte FlagVisible = 1;
+        public const byte FlagInBossFight = 2;
+        public const byte FlagDead = 4;
+
         public byte PlayerId;
         public ushort Seq;
         public byte Flags;       // bit0 = 在游戏中且可见（存活/在场）；bit1 = 在 BOSS 战中；0 表示在标题/加载中
@@ -691,6 +698,8 @@ namespace InariOnline.Core.Protocol
         public uint RoundId;
 
         public uint CombatRound, CombatConnection, CombatVisit, CombatTimeMs;
+
+        internal bool PositionClamped; // 仅接收端使用。
 
         public const int EncodedBytes = 52 + 2 + ProtocolConstants.MaxStringBytes; // 最大编码长度
 

@@ -1,4 +1,4 @@
-using System.Linq;
+using InariOnline.Core.Net;
 using InariOnline.Core.Protocol;
 using InariOnline.Core.Rules;
 using Xunit;
@@ -20,6 +20,9 @@ namespace InariOnline.Tests
             Assert.True(first.Success);
             Assert.Equal(P1, first.TargetPlayer);
             Assert.Equal(15f, e.ActiveInvite.Remaining(100f));
+            Assert.True(e.RecordDelivery(Host, false, 100f));
+            Assert.True(e.RecordDelivery(P2, false, 100f));
+            Assert.True(e.TryRespond(Host, first.InviteId, accept: false, 101f, playerInBossFight: false).Success);
 
             // 同一时间只能有一个召集
             var second = e.TryStartGather(Host, 101f, eligible: true);
@@ -32,6 +35,10 @@ namespace InariOnline.Tests
             // 满 15 秒过期
             Assert.True(e.Tick(115f, out var expired));
             Assert.Equal(first.InviteId, expired.InviteId);
+            Assert.True(expired.TryGetRecipient(P2, out var pendingState));
+            Assert.Equal(GatherRecipientState.Expired, pendingState);
+            Assert.True(expired.TryGetRecipient(Host, out var answeredState));
+            Assert.Equal(GatherRecipientState.Declined, answeredState);
             Assert.Null(e.ActiveInvite);
 
             // 过期后可以再次召集
@@ -55,11 +62,11 @@ namespace InariOnline.Tests
         {
             var e = new GatherRuleEngine();
             e.TryStartGather(P1, 0f, eligible: true);
-            Assert.False(e.IsInviteRecipient(P1, playerInBossFight: true, 1f));   // 召唤者自己
-            Assert.False(e.IsInviteRecipient(P2, playerInBossFight: true, 1f));   // 已在 BOSS 战
-            Assert.True(e.IsInviteRecipient(Host, playerInBossFight: false, 1f));
-            Assert.True(e.IsInviteRecipient(P3, playerInBossFight: false, 1f));
-            Assert.False(e.IsInviteRecipient(Host, playerInBossFight: false, 15f)); // 已过期
+            Assert.False(e.CanDeliver(P1, playerInBossFight: false, 1f));
+            Assert.False(e.CanDeliver(P2, playerInBossFight: true, 1f));
+            Assert.True(e.CanDeliver(Host, playerInBossFight: false, 1f));
+            Assert.True(e.CanDeliver(P3, playerInBossFight: false, 1f));
+            Assert.False(e.CanDeliver(Host, playerInBossFight: false, 15f));
         }
 
         [Fact]
@@ -67,6 +74,9 @@ namespace InariOnline.Tests
         {
             var e = new GatherRuleEngine();
             var invite = e.TryStartGather(P1, 0f, eligible: true);
+            Assert.True(e.RecordDelivery(Host, false, 0f));
+            Assert.True(e.RecordDelivery(P2, false, 0f));
+            Assert.True(e.RecordDelivery(P3, false, 0f));
             var accept = e.TryRespond(Host, invite.InviteId, accept: true, 2f, playerInBossFight: false);
             Assert.True(accept.Success);
             Assert.Equal(P1, accept.TargetPlayer);
@@ -84,16 +94,123 @@ namespace InariOnline.Tests
         {
             var e = new GatherRuleEngine();
             var invite = e.TryStartGather(P1, 0f, eligible: true);
+            Assert.True(e.RecordDelivery(P2, false, 0f));
+            Assert.True(e.RecordDelivery(Host, false, 0f));
             var rejected = e.TryRespond(P2, invite.InviteId, accept: true, 1f, playerInBossFight: true);
             Assert.False(rejected.Success);
             Assert.Equal(GatherError.InBossFight, rejected.Error);
+            Assert.True(e.ActiveInvite.TryGetRecipient(P2, out var state));
+            Assert.Equal(GatherRecipientState.Unavailable, state);
 
             var expired = e.TryRespond(Host, invite.InviteId, accept: true, 15f, playerInBossFight: false);
             Assert.False(expired.Success);
             Assert.Equal(GatherError.InviteExpired, expired.Error);
 
-            var wrongId = e.TryRespond(Host, (byte)(invite.InviteId + 1), accept: true, 1f, playerInBossFight: false);
+            var wrongId = e.TryRespond(Host, invite.InviteId + 1, accept: true, 1f, playerInBossFight: false);
             Assert.Equal(GatherError.InviteNotFound, wrongId.Error);
+        }
+
+        [Fact]
+        public void ThreePlayerInviteStaysOpenAfterOneDeclineAndClosesAfterBothAnswer()
+        {
+            var engine = new GatherRuleEngine();
+            uint id = engine.TryStartGather(Host, 0f, eligible: true).InviteId;
+            Assert.True(engine.RecordDelivery(P1, false, 0f));
+            Assert.True(engine.RecordDelivery(P2, false, 0f));
+            var invite = engine.ActiveInvite;
+            Assert.Equal(GatherError.NotEligible, engine.TryRespond(P3, id, true, 1f, false).Error);
+
+            Assert.True(engine.TryRespond(P1, id, false, 1f, false).Success);
+            Assert.Equal(GatherError.AlreadyAnswered, engine.TryRespond(P1, id, true, 1.1f, false).Error);
+            Assert.Same(invite, engine.ActiveInvite);
+            Assert.True(invite.TryGetRecipient(P2, out var stillPending));
+            Assert.Equal(GatherRecipientState.Pending, stillPending);
+            var decline = new GatherResolvedMsg { InviteId = id, Responder = P1.Value, Reason = GatherResolveReason.Declined };
+            Assert.True(decline.ClosesPrompt(id, P1.Value));
+            Assert.False(decline.ClosesPrompt(id, P2.Value));
+
+            var accepted = engine.TryRespond(P2, id, true, 2f, false);
+            Assert.True(accepted.Success);
+            Assert.Equal(Host, accepted.TargetPlayer);
+            Assert.Null(engine.ActiveInvite);
+            Assert.True(invite.TryGetRecipient(P1, out var declined));
+            Assert.Equal(GatherRecipientState.Declined, declined);
+            Assert.True(invite.TryGetRecipient(P2, out var answered));
+            Assert.Equal(GatherRecipientState.Accepted, answered);
+            var completed = new GatherResolvedMsg { InviteId = id, Responder = byte.MaxValue, Reason = GatherResolveReason.Completed };
+            Assert.True(completed.ClosesPrompt(id, P2.Value));
+            Assert.False(completed.ClosesPrompt(id + 1, P2.Value));
+            Assert.True(engine.TryStartGather(P1, 3f, eligible: true).Success);
+        }
+
+        [Fact]
+        public void GuestSummonerCountsTheHostAsTheOnlyRecipient()
+        {
+            var engine = new GatherRuleEngine();
+            uint id = engine.TryStartGather(P1, 0f, eligible: true).InviteId;
+            Assert.True(engine.RecordDelivery(Host, false, 0f));
+            Assert.False(engine.RecordDelivery(Host, false, 0f));
+            engine.FinishDelivery();
+            Assert.Equal(1, engine.ActiveInvite.RecipientCount);
+            Assert.Equal(P1, engine.TryRespond(Host, id, true, 1f, false).TargetPlayer);
+            Assert.Null(engine.ActiveInvite);
+
+            engine.TryStartGather(P1, 2f, eligible: true);
+            engine.FinishDelivery();
+            Assert.Null(engine.ActiveInvite);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void SummonerCancellationOrDepartureClosesRemainingPrompts(bool disconnect)
+        {
+            var engine = new GatherRuleEngine();
+            uint id = engine.TryStartGather(P1, 0f, eligible: true).InviteId;
+            Assert.True(engine.RecordDelivery(Host, false, 0f));
+            Assert.True(engine.RecordDelivery(P2, false, 0f));
+            var invite = engine.ActiveInvite;
+            engine.RemovePlayer(P2);
+            Assert.Same(invite, engine.ActiveInvite);
+            Assert.Equal(GatherError.AlreadyAnswered, engine.TryRespond(P2, id, true, 1f, false).Error);
+            Assert.False(engine.TryCancel(P2, id));
+            Assert.False(engine.TryCancel(P1, id + 1));
+            if (disconnect) engine.RemovePlayer(P1);
+            else Assert.True(engine.TryCancel(P1, id));
+            Assert.Null(engine.ActiveInvite);
+            Assert.True(invite.TryGetRecipient(Host, out var state));
+            Assert.Equal(GatherRecipientState.Unavailable, state);
+            Assert.Equal(GatherError.InviteNotFound, engine.TryRespond(Host, id, true, 2f, false).Error);
+        }
+
+        [Fact]
+        public void BossTargetRequiresLatestVisibleLivingInSavePoseAndMatchingScene()
+        {
+            var bossPose = new AvatarStateMsg
+            {
+                Flags = AvatarStateMsg.FlagVisible | AvatarStateMsg.FlagInBossFight,
+                SceneName = "Scene_B", SceneHash = Crc32.ComputeUtf8("Scene_B"), Hp = 5, PosX = 7f, PosY = 8f
+            };
+            Assert.True(GatherRuleEngine.IsEligibleBossPose(true, true, bossPose, GatherRuleEngine.PoseMaxAgeSeconds));
+            Assert.False(GatherRuleEngine.IsEligibleBossPose(false, true, bossPose, 0f));
+            Assert.False(GatherRuleEngine.IsEligibleBossPose(true, false, bossPose, 0f));
+            Assert.False(GatherRuleEngine.IsEligibleBossPose(true, true, bossPose, 1.51f));
+            bossPose.Flags |= AvatarStateMsg.FlagDead;
+            Assert.False(GatherRuleEngine.IsEligibleBossPose(true, true, bossPose, 0f));
+            bossPose.Flags = AvatarStateMsg.FlagInBossFight;
+            Assert.False(GatherRuleEngine.IsEligibleBossPose(true, true, bossPose, 0f));
+            bossPose.Flags = AvatarStateMsg.FlagVisible;
+            Assert.False(GatherRuleEngine.IsEligibleBossPose(true, true, bossPose, 0f));
+            bossPose.Flags |= AvatarStateMsg.FlagInBossFight;
+            bossPose.SceneName = "Scene_Old";
+            Assert.False(GatherRuleEngine.IsEligibleBossPose(true, true, bossPose, 0f));
+            bossPose.SceneName = "Scene_B";
+            bossPose.Hp = 0;
+            Assert.False(GatherRuleEngine.IsEligibleBossPose(true, true, bossPose, 0f));
+            bossPose.Hp = 5;
+            bossPose.PosX = 1e9f;
+            Assert.True(ProtocolValidation.ValidateAndClampAvatar(ref bossPose));
+            Assert.False(GatherRuleEngine.IsEligibleBossPose(true, true, bossPose, 0f));
         }
 
         [Fact]
@@ -138,18 +255,23 @@ namespace InariOnline.Tests
         [Fact]
         public void Gather_And_Cutscene_Messages_RoundTrip()
         {
-            var invite = new GatherInviteMsg { InviteId = 7, Summoner = 1, RemainingMs = 15000 }.Encode();
+            const uint inviteId = 0x01020304;
+            var invite = new GatherInviteMsg { RoundId = 9, InviteId = inviteId, Summoner = 1, RemainingMs = 15000 }.Encode();
+            Assert.Equal(new byte[] { 0x61, 9, 0, 0, 0, 4, 3, 2, 1, 1, 0x98, 0x3A }, invite);
             Assert.True(GatherInviteMsg.TryDecode(new PacketReader(invite, 1, invite.Length - 1), out var gi));
-            Assert.Equal((byte)7, gi.InviteId);
+            Assert.Equal(inviteId, gi.InviteId);
             Assert.Equal((byte)1, gi.Summoner);
             Assert.Equal((ushort)15000, gi.RemainingMs);
 
-            var resp = new GatherResponseMsg { InviteId = 7, Accept = true }.Encode();
+            var resp = new GatherResponseMsg { RoundId = 9, InviteId = inviteId, Accept = true }.Encode();
+            Assert.Equal(new byte[] { 0x62, 9, 0, 0, 0, 4, 3, 2, 1, 1 }, resp);
             Assert.True(GatherResponseMsg.TryDecode(new PacketReader(resp, 1, resp.Length - 1), out var gr));
             Assert.True(gr.Accept);
+            Assert.Equal(inviteId, gr.InviteId);
 
-            var resolved = new GatherResolvedMsg { InviteId = 7, Responder = 0, Accepted = true, Teleported = true, X = 12.5f, Y = -3.25f, Reason = GatherResolveReason.Accepted, SceneName = "Scene_Kanae_Lv002_Dev" }.Encode();
+            var resolved = new GatherResolvedMsg { RoundId = 9, InviteId = inviteId, Responder = 0, Accepted = true, Teleported = true, X = 12.5f, Y = -3.25f, Reason = GatherResolveReason.Accepted, SceneName = "Scene_Kanae_Lv002_Dev" }.Encode();
             Assert.True(GatherResolvedMsg.TryDecode(new PacketReader(resolved, 1, resolved.Length - 1), out var gd));
+            Assert.Equal(inviteId, gd.InviteId);
             Assert.Equal("Scene_Kanae_Lv002_Dev", gd.SceneName);
             Assert.Equal(12.5f, gd.X);
             Assert.Equal(-3.25f, gd.Y);
@@ -157,7 +279,7 @@ namespace InariOnline.Tests
             for (int len = 0; len < resolved.Length - 1; len++)
                 Assert.False(GatherResolvedMsg.TryDecode(new PacketReader(resolved, 1, len), out _));
 
-            var state = new GatherStateMsg { SelfInBossFight = true, BossActive = true, GoTarget = 255 }.Encode();
+            var state = new GatherStateMsg { RoundId = 9, SelfInBossFight = true, BossActive = true, GoTarget = 255 }.Encode();
             Assert.True(GatherStateMsg.TryDecode(new PacketReader(state, 1, state.Length - 1), out var gs));
             Assert.True(gs.SelfInBossFight);
             Assert.Equal((byte)255, gs.GoTarget);

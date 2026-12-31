@@ -988,7 +988,7 @@ namespace InariOnline.Game.Coop
         }
 
         /// <summary>召集/前往 BOSS 战：把客人本地角色传送到房主世界里的同一位置。</summary>
-        public bool TeleportLocalPlayerTo(float x, float y)
+        public bool TeleportLocalPlayerTo(float x, float y, bool requireGround = false)
         {
             if (!ProtocolValidation.IsCheckpointPosition(x, y)) return false;
             try
@@ -996,7 +996,7 @@ namespace InariOnline.Game.Coop
                 var gm = Singleton<GameManager>.Instance;
                 if (!CoopGuestSave.IsActive(gm, _guestSaveGeneration) || gm.PlayerStateMachine == null) return false;
                 var cur = gm.PlayerStateMachine.transform.position;
-                if (!CoopWorldQuery.TeleportLocalPlayerSafe(gm.PlayerStateMachine, new Vector3(x, y, cur.z), out var why))
+                if (!CoopWorldQuery.TeleportLocalPlayerSafe(gm.PlayerStateMachine, new Vector3(x, y, cur.z), out var why, requireGround))
                 {
                     CoopLog.W("[Gather] 客人本地角色传送失败：" + why);
                     return false;

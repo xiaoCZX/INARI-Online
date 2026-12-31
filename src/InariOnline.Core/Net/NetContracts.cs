@@ -127,6 +127,13 @@ namespace InariOnline.Core.Net
     {
         private static readonly uint[] Table = CreateTable();
 
+        public static uint ComputeUtf8(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return 0;
+            var bytes = System.Text.Encoding.UTF8.GetBytes(value);
+            return Compute(bytes, 0, bytes.Length);
+        }
+
         private static uint[] CreateTable()
         {
             var table = new uint[256];

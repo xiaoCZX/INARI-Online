@@ -79,6 +79,153 @@ namespace InariOnline.Tests
             Assert.True(delivery.TryConsume(true));
         }
 
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(false, true)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public void LoadingAbortKeepsHostDeathUntilCallbackAndResume(bool guestLeaves, bool callbackReady)
+        {
+            using var h = new SessionHarness();
+            var guest = h.AddClient(1);
+            guest.Game.LoadState = ClientLoadState.Pending;
+            Assert.True(h.Host.BeginLoad("Scene_A"));
+            h.Network.DeliverAll();
+            var hostScene = new HostRoundSceneState();
+            Assert.False(hostScene.Observe(inGameScene: true, titleReady: false));
+            var delivery = new TeamRespawnDelivery();
+            delivery.Reset(h.Host.RoundId);
+            uint death = delivery.BeginDeath();
+            int epoch = delivery.Epoch;
+            int released = 0;
+            delivery.ReleaseOverride = () => released++;
+            h.Host.StateChanged += state =>
+            {
+                if (state == SessionState.Lobby && hostScene.InRound)
+                    delivery.InterruptHostRound(DeathMode.SpectateUntilNextRespawnPoint);
+            };
+
+            if (guestLeaves) guest.Session.Leave();
+            else guest.Game.LoadState = ClientLoadState.Cancelled;
+            h.TickAll(0.25f, 1);
+
+            Assert.Equal(SessionState.Lobby, h.Host.State);
+            Assert.Equal(RoundEndReason.LoadFailed, h.Host.LastRoundEndReason);
+            Assert.True(hostScene.InRound);
+            Assert.Equal(death, delivery.DeathId);
+            Assert.Equal(epoch, delivery.Epoch);
+            Assert.False(delivery.TryConsume(waitingRespawn: callbackReady, paused: true));
+            if (!callbackReady) Assert.False(delivery.TryConsume(waitingRespawn: false));
+            Assert.Equal(0, released);
+            Assert.True(delivery.TryConsume(waitingRespawn: true));
+            Assert.Equal(1, released);
+            Assert.NotEqual(epoch, delivery.Epoch);
+            Assert.False(delivery.TryConsume(waitingRespawn: true));
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void WipeAndNewCheckpointAtTheSameDeathWakeExactlyOnce(bool checkpointFirst)
+        {
+            var delivery = new TeamRespawnDelivery();
+            delivery.Reset(3);
+            uint death = delivery.BeginDeath();
+            int released = 0;
+            delivery.ReleaseOverride = () => released++;
+            if (checkpointFirst)
+            {
+                delivery.RequestLocalRestart();
+                delivery.Receive(3, 1, death);
+            }
+            else
+            {
+                delivery.Receive(3, 1, death);
+                delivery.RequestLocalRestart();
+            }
+
+            Assert.False(delivery.TryConsume(waitingRespawn: false));
+            Assert.False(delivery.TryConsume(waitingRespawn: true, paused: true));
+            Assert.True(delivery.TryConsume(waitingRespawn: true));
+            delivery.Receive(3, 1, death);
+            delivery.RequestLocalRestart();
+            Assert.False(delivery.TryConsume(waitingRespawn: true));
+            Assert.Equal(1, released);
+            delivery.BeginDeath();
+            delivery.Receive(3, 2, death);
+            Assert.False(delivery.TryConsume(waitingRespawn: true));
+        }
+
+        [Fact]
+        public void ConfirmedTitleDiscardsQueuedHostDeathAndReleasesOverride()
+        {
+            var scene = new HostRoundSceneState();
+            scene.Observe(inGameScene: true, titleReady: false);
+            var delivery = new TeamRespawnDelivery();
+            delivery.Reset(1);
+            uint death = delivery.BeginDeath();
+            int released = 0;
+            int epoch = delivery.Epoch;
+            delivery.ReleaseOverride = () => released++;
+            delivery.InterruptHostRound(DeathMode.SpectateUntilNextRespawnPoint);
+
+            Assert.False(scene.Observe(inGameScene: false, titleReady: false));
+            Assert.True(scene.InRound);
+            Assert.Equal(death, delivery.DeathId);
+            Assert.True(scene.Observe(inGameScene: false, titleReady: true));
+            delivery.Reset(0);
+
+            Assert.False(scene.InRound);
+            Assert.Equal(1, released);
+            Assert.NotEqual(epoch, delivery.Epoch);
+            Assert.Equal(0u, delivery.DeathId);
+            Assert.False(delivery.TryConsume(waitingRespawn: true));
+        }
+
+        [Fact]
+        public void HostRoundInterruptionPreservesModeTwoPenaltyAndDiscardsOldWipe()
+        {
+            var delivery = new TeamRespawnDelivery();
+            delivery.Reset(1);
+            uint death = delivery.BeginDeath();
+            delivery.Receive(1, 1, death);
+            delivery.InterruptHostRound(DeathMode.RespawnAtLastRespawnPoint);
+            delivery.Receive(1, 2, death);
+
+            Assert.Equal(death, delivery.DeathId);
+            Assert.False(delivery.TryConsume(waitingRespawn: true));
+            delivery.RequestLocalRestart();
+            Assert.True(delivery.TryConsume(waitingRespawn: true, allowTeamNotice: false));
+        }
+
+        [Fact]
+        public void LastGuestLeavingAnActiveRoundUnblocksTheWaitingHost()
+        {
+            using var h = new SessionHarness();
+            var guest = h.AddClient(1);
+            h.StartGame("Scene_A");
+            var team = new TeamWipeTracker();
+            team.Add(1);
+            team.SetPresence(1, true);
+            team.ObserveLife(1, 0, TeamPlayerObservation.Alive);
+            team.ObservePose(1, 1f);
+            h.Host.PlayerLeft += (player, _) => team.Remove(player);
+
+            var death = new TeamRespawnDelivery();
+            uint id = death.BeginDeath();
+            var notices = new Dictionary<byte, uint>();
+            Assert.False(team.TryCollectWipe(id, hostWaiting: true, 1f, notices));
+
+            guest.Session.Leave();
+            h.Network.DeliverAll();
+            Assert.Equal(SessionState.InGame, h.Host.State);
+            Assert.True(team.TryCollectWipe(id, hostWaiting: true, 2f, notices));
+            Assert.Empty(notices);
+            death.RequestLocalRestart();
+            Assert.True(death.TryConsume(waitingRespawn: true));
+            Assert.False(team.TryCollectWipe(id, hostWaiting: true, 2f, notices));
+        }
+
         [Fact]
         public void NewCheckpointInvalidatesGuestWaitingReceiptForCurrentDeath()
         {

@@ -49,9 +49,9 @@ namespace InariOnline.Game.Patches
             }
             catch (Exception ex)
             {
-                RespawnRuleRuntime.ClearPending();
                 CoopLog.W("[Rules] 联机死亡规则执行异常：" + ex.Message);
             }
+            RespawnRuleRuntime.ClearPending();
             try { EventBus.Publish(new GameRestartScenarioEvent()); }
             catch (Exception ex) { CoopLog.W("[Rules] 发布重开事件异常：" + ex.Message); }
         }

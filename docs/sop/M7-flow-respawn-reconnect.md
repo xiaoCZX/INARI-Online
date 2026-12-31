@@ -45,7 +45,7 @@
 | `PlayerConnectionChanged` | H→C | `playerId, online(bool), graceSeconds` | 掉线/重连状态，用于 UI 与角色处理 |
 | `RunCompleted` | H→C | `stats`（可选） | 结算/通关（若试玩版有） |
 
-v26 保留 `RejoinRequest(0x50)`、`RejoinAccepted(0x51)`、`RejoinRejected(0x52)` 和 `RejoinToken` 字段。运行时重连走常规 `JoinRequest` 准入。
+v27 保留 `RejoinRequest(0x50)`、`RejoinAccepted(0x51)`、`RejoinRejected(0x52)` 和 `RejoinToken` 字段。运行时重连走常规 `JoinRequest` 准入。
 
 ## 3. 实施顺序
 

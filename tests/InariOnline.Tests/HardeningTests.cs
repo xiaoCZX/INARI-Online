@@ -48,7 +48,7 @@ namespace InariOnline.Tests
         {
             var writer = new PacketWriter();
             new SessionRules().Write(writer);
-            foreach (byte version in new byte[] { 22, 23, 24, 25 })
+            foreach (byte version in new byte[] { 22, 23, 24, 25, 26 })
             {
                 var reader = new PacketReader(writer.ToArray());
                 Assert.False(SessionRules.TryRead(ref reader, out _, version));
@@ -200,8 +200,12 @@ namespace InariOnline.Tests
             AddMsg("EntitySpawn", new EntitySpawnMsg { EntityId = 1, Archetype = 10, PrefabKey = "enemy", InitialState = new byte[] { 1 } }.Encode(), r => (EntitySpawnMsg.TryDecode(r, out var m), m));
             AddMsg("EntityDespawn", new EntityDespawnMsg { EntityId = 1, Reason = 1 }.Encode(), r => (EntityDespawnMsg.TryDecode(r, out var m), m));
             AddMsg("GameEvent", new GameEventMsg { EventId = 1, Type = 2, EntityId = 3, SourcePlayerId = 1, Tick = 4, Payload = new byte[] { 5 } }.Encode(), r => (GameEventMsg.TryDecode(r, out var m), m));
-            AddMsg("GatherInvite", new GatherInviteMsg { InviteId = 1, Summoner = 0, RemainingMs = 15000 }.Encode(), r => (GatherInviteMsg.TryDecode(r, out var m), m));
-            AddMsg("GatherResolved", new GatherResolvedMsg { InviteId = 1, Responder = 1, Accepted = true, Teleported = true, X = 1, Y = 2, Reason = 0, SceneName = "S" }.Encode(), r => (GatherResolvedMsg.TryDecode(r, out var m), m));
+            AddMsg("GatherInvite", new GatherInviteMsg { RoundId = 1, InviteId = 1, Summoner = 0, RemainingMs = 15000 }.Encode(), r => (GatherInviteMsg.TryDecode(r, out var m), m));
+            AddMsg("GatherResponse", new GatherResponseMsg { RoundId = 1, InviteId = 1, Accept = true }.Encode(), r => (GatherResponseMsg.TryDecode(r, out var m), m));
+            AddMsg("GatherResolved", new GatherResolvedMsg { RoundId = 1, InviteId = 1, Responder = 1, Accepted = true, Teleported = true, X = 1, Y = 2, Reason = 0, SceneName = "S" }.Encode(), r => (GatherResolvedMsg.TryDecode(r, out var m), m));
+            AddMsg("GatherStarted", new GatherStartedMsg { RoundId = 1, InviteId = 1, Recipients = 1 }.Encode(), r => (GatherStartedMsg.TryDecode(r, out var m), m));
+            AddMsg("GatherTeleport", new GatherTeleportMsg { RoundId = 1, InviteId = 1, TransferId = 2, SceneName = "S", X = 1, Y = 2 }.Encode(), r => (GatherTeleportMsg.TryDecode(r, out var m), m));
+            AddMsg("GatherArrival", new GatherArrivalMsg { RoundId = 1, TransferId = 2, Landing = GatherLanding.ArrivedTarget, SceneName = "S", X = 1, Y = 2 }.Encode(), r => (GatherArrivalMsg.TryDecode(r, out var m), m));
             AddMsg("RespawnActivated", new RespawnActivatedMsg { PlayerId = 1, Index = 2, X = 5, Y = 6, SceneName = "S", RoundId = 1, PoseSequence = 9, CheckpointId = "500:600" }.Encode(), r => (RespawnActivatedMsg.TryDecode(r, out var m), m));
             AddMsg("CatchUpState", new CatchUpStateMsg { SelfIndex = 1, ActiveIndex = 3, Gap = 2, RemainingUses = 3, ForceRemainingMs = 1000, Flags = 1, RoundId = 1 }.Encode(), r => (CatchUpStateMsg.TryDecode(r, out var m), m));
             AddMsg("CatchUpTeleport", new CatchUpTeleportMsg { X = 1, Y = 2, Forced = 0, SceneName = "S", RoundId = 1, ReservationId = 3, CheckpointId = "100:200" }.Encode(), r => (CatchUpTeleportMsg.TryDecode(r, out var m), m));

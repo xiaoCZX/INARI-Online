@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using InariOnline.Core.Net;
+using InariOnline.Core.Protocol;
 
 namespace InariOnline.Core.Rules
 {
@@ -12,17 +14,48 @@ namespace InariOnline.Core.Rules
         InviteExpired = 4,
         InviteNotFound = 5,
         NoBossFight = 6,       // 当前没有进行中的 BOSS 战
-        NoTarget = 7           // BOSS 战中没有人可作为传送目标
+        NoTarget = 7,          // BOSS 战中没有人可作为传送目标
+        AlreadyAnswered = 8
+    }
+
+    public enum GatherRecipientState
+    {
+        Pending, Accepted, Declined, Expired, Unavailable
     }
 
     public sealed class GatherInvite
     {
-        public byte InviteId;
-        public PlayerId Summoner;
-        public float StartedAtSeconds;
-        public float ExpiresAtSeconds;
+        private readonly Dictionary<PlayerId, GatherRecipientState> _recipients = new Dictionary<PlayerId, GatherRecipientState>();
+
+        internal GatherInvite(uint inviteId, PlayerId summoner, float expiresAt)
+        {
+            InviteId = inviteId;
+            Summoner = summoner;
+            ExpiresAtSeconds = expiresAt;
+        }
+
+        public uint InviteId { get; }
+        public PlayerId Summoner { get; }
+        public float ExpiresAtSeconds { get; }
+        public int RecipientCount => _recipients.Count;
         public bool IsActiveAt(float now) => now < ExpiresAtSeconds;
         public float Remaining(float now) => Math.Max(0f, ExpiresAtSeconds - now);
+        public bool TryGetRecipient(PlayerId player, out GatherRecipientState state) => _recipients.TryGetValue(player, out state);
+
+        internal bool RecordDelivery(PlayerId player) => _recipients.TryAdd(player, GatherRecipientState.Pending);
+
+        internal void Resolve(PlayerId player, GatherRecipientState state)
+        {
+            if (TryGetRecipient(player, out var current) && current == GatherRecipientState.Pending)
+                _recipients[player] = state;
+        }
+
+        internal void ResolvePending(GatherRecipientState state)
+        {
+            foreach (var player in new List<PlayerId>(_recipients.Keys)) Resolve(player, state);
+        }
+
+        internal bool HasPending => _recipients.ContainsValue(GatherRecipientState.Pending);
     }
 
     public readonly struct GatherActionResult
@@ -30,8 +63,8 @@ namespace InariOnline.Core.Rules
         public bool Success { get; }
         public GatherError Error { get; }
         public PlayerId TargetPlayer { get; }      // 接受/前往时：要传送到的玩家（召唤者或房主顺序选出的 BOSS 战内玩家）
-        public byte InviteId { get; }
-        public GatherActionResult(bool success, GatherError error, PlayerId target = default, byte inviteId = 0)
+        public uint InviteId { get; }
+        public GatherActionResult(bool success, GatherError error, PlayerId target = default, uint inviteId = 0)
         {
             Success = success; Error = error; TargetPlayer = target; InviteId = inviteId;
         }
@@ -46,48 +79,74 @@ namespace InariOnline.Core.Rules
     public sealed class GatherRuleEngine
     {
         public const float GatherDurationSeconds = 15f;
-        private byte _nextInviteId = 1;
+        public const float PoseMaxAgeSeconds = 1.5f;
+        private uint _nextInviteId;
 
         public GatherInvite ActiveInvite { get; private set; }
 
         /// <summary>召唤者发起召集（eligible 由调用方按 BOSS 战状态判定）。</summary>
         public GatherActionResult TryStartGather(PlayerId summoner, float nowSeconds, bool eligible)
         {
-            if (!eligible) return new GatherActionResult(false, GatherError.NotEligible);
-            if (ActiveInvite != null && ActiveInvite.IsActiveAt(nowSeconds))
+            if (!eligible || !ProtocolValidation.IsPlayerId(summoner.Value)) return new GatherActionResult(false, GatherError.NotEligible);
+            Tick(nowSeconds, out _);
+            if (ActiveInvite != null)
                 return new GatherActionResult(false, GatherError.AlreadyActive, default, ActiveInvite.InviteId);
-            byte id = _nextInviteId++;
-            if (_nextInviteId == 0) _nextInviteId = 1;
-            ActiveInvite = new GatherInvite
-            {
-                InviteId = id,
-                Summoner = summoner,
-                StartedAtSeconds = nowSeconds,
-                ExpiresAtSeconds = nowSeconds + GatherDurationSeconds
-            };
+            if (++_nextInviteId == 0) ++_nextInviteId;
+            uint id = _nextInviteId;
+            ActiveInvite = new GatherInvite(id, summoner, nowSeconds + GatherDurationSeconds);
             return new GatherActionResult(true, GatherError.None, summoner, id);
         }
 
-        /// <summary>该玩家是否会收到当前召集（不是召唤者本人，且不处于 BOSS 战中）。</summary>
-        public bool IsInviteRecipient(PlayerId player, bool playerInBossFight, float nowSeconds)
+        public bool CanDeliver(PlayerId player, bool playerInBossFight, float nowSeconds)
         {
-            return ActiveInvite != null && ActiveInvite.IsActiveAt(nowSeconds) && player != ActiveInvite.Summoner && !playerInBossFight;
+            return ActiveInvite != null && ActiveInvite.IsActiveAt(nowSeconds) && player != ActiveInvite.Summoner &&
+                ProtocolValidation.IsPlayerId(player.Value) && !playerInBossFight && !ActiveInvite.TryGetRecipient(player, out _);
         }
+
+        public bool RecordDelivery(PlayerId player, bool playerInBossFight, float nowSeconds) =>
+            CanDeliver(player, playerInBossFight, nowSeconds) && ActiveInvite.RecordDelivery(player);
+
+        public void FinishDelivery() => CloseIfAnswered();
 
         /// <summary>响应召集：同意时返回要传送到的召唤者；已处于 BOSS 战中的玩家不能接受。</summary>
-        public GatherActionResult TryRespond(PlayerId player, byte inviteId, bool accept, float nowSeconds, bool playerInBossFight)
+        public GatherActionResult TryRespond(PlayerId player, uint inviteId, bool accept, float nowSeconds, bool playerInBossFight)
         {
-            if (ActiveInvite == null || ActiveInvite.InviteId != inviteId) return new GatherActionResult(false, GatherError.InviteNotFound);
-            if (!ActiveInvite.IsActiveAt(nowSeconds)) return new GatherActionResult(false, GatherError.InviteExpired, default, inviteId);
-            if (player == ActiveInvite.Summoner) return new GatherActionResult(false, GatherError.NotEligible, default, inviteId);
-            if (playerInBossFight) return new GatherActionResult(false, GatherError.InBossFight, default, inviteId);
-            if (!accept) return new GatherActionResult(true, GatherError.None, default, inviteId);
-            return new GatherActionResult(true, GatherError.None, ActiveInvite.Summoner, inviteId);
+            var invite = ActiveInvite;
+            if (invite == null || invite.InviteId != inviteId) return new GatherActionResult(false, GatherError.InviteNotFound);
+            if (!invite.IsActiveAt(nowSeconds)) return new GatherActionResult(false, GatherError.InviteExpired, default, inviteId);
+            if (!invite.TryGetRecipient(player, out var state)) return new GatherActionResult(false, GatherError.NotEligible, default, inviteId);
+            if (state != GatherRecipientState.Pending) return new GatherActionResult(false, GatherError.AlreadyAnswered, default, inviteId);
+
+            bool alreadyInFight = accept && playerInBossFight;
+            var finalState = alreadyInFight ? GatherRecipientState.Unavailable : accept ? GatherRecipientState.Accepted : GatherRecipientState.Declined;
+            invite.Resolve(player, finalState);
+            CloseIfAnswered();
+            return new GatherActionResult(!alreadyInFight, alreadyInFight ? GatherError.InBossFight : GatherError.None,
+                finalState == GatherRecipientState.Accepted ? invite.Summoner : default, inviteId);
         }
 
-        public bool TryDecline(PlayerId player, byte inviteId, float nowSeconds)
+        public void RemovePlayer(PlayerId player)
         {
-            return ActiveInvite != null && ActiveInvite.InviteId == inviteId && ActiveInvite.IsActiveAt(nowSeconds) && player != ActiveInvite.Summoner;
+            if (ActiveInvite == null) return;
+            if (ActiveInvite.Summoner == player) Cancel();
+            else
+            {
+                ActiveInvite.Resolve(player, GatherRecipientState.Unavailable);
+                CloseIfAnswered();
+            }
+        }
+
+        public bool TryCancel(PlayerId summoner, uint inviteId)
+        {
+            var invite = ActiveInvite;
+            if (invite == null || invite.InviteId != inviteId || invite.Summoner != summoner) return false;
+            Cancel();
+            return true;
+        }
+
+        private void CloseIfAnswered()
+        {
+            if (ActiveInvite?.HasPending == false) ActiveInvite = null;
         }
 
         /// <summary>推进时间：召集到期时清除并返回 true（调用方据此通知客户端关闭提示）。</summary>
@@ -97,11 +156,25 @@ namespace InariOnline.Core.Rules
             if (ActiveInvite == null) return false;
             if (ActiveInvite.IsActiveAt(nowSeconds)) return false;
             expired = ActiveInvite;
+            expired.ResolvePending(GatherRecipientState.Expired);
             ActiveInvite = null;
             return true;
         }
 
-        public void Cancel() => ActiveInvite = null;
+        public void Cancel()
+        {
+            ActiveInvite?.ResolvePending(GatherRecipientState.Unavailable);
+            ActiveInvite = null;
+        }
+
+        public static bool IsEligibleBossPose(bool inSave, bool visible, AvatarStateMsg pose, float age) =>
+            inSave && visible && IsUsablePose(pose, age) && (pose.Flags & AvatarStateMsg.FlagInBossFight) != 0;
+
+        public static bool IsUsablePose(AvatarStateMsg pose, float age) =>
+            age >= 0f && age <= PoseMaxAgeSeconds && pose != null && pose.Hp != 0 && !pose.PositionClamped &&
+            (pose.Flags & (AvatarStateMsg.FlagVisible | AvatarStateMsg.FlagDead)) == AvatarStateMsg.FlagVisible &&
+            ProtocolValidation.IsCheckpointPosition(pose.PosX, pose.PosY) && ProtocolValidation.IsSceneName(pose.SceneName) &&
+            pose.SceneHash != 0 && pose.SceneHash == Crc32.ComputeUtf8(pose.SceneName);
 
         /// <summary>按房间序号顺延：房主(0) → 1 号客人 → 2 号客人 → 3 号客人，取第一个处于 BOSS 战中的玩家。</summary>
         public static PlayerId? PickBossTarget(IEnumerable<PlayerId> playersInBossFight)

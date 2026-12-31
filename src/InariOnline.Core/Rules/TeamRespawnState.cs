@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 
 namespace InariOnline.Core.Rules
@@ -96,15 +97,18 @@ namespace InariOnline.Core.Rules
         }
     }
 
-    /// <summary>本地死亡编号与房主全灭通知的对应关系。</summary>
+    /// <summary>本地死亡回调的生命周期，以及检查点和全灭通知对当前死亡的唤醒。</summary>
     public sealed class TeamRespawnDelivery
     {
         private uint _round;
         private uint _deathSequence;
         private uint _lastGeneration;
         private uint _pendingGeneration;
+        private bool _localRestartRequested;
         public uint DeathId { get; private set; }
         public uint LastDeathId => _deathSequence;
+        public int Epoch { get; private set; }
+        public Action ReleaseOverride { private get; set; }
 
         public void Reset(uint round)
         {
@@ -114,28 +118,45 @@ namespace InariOnline.Core.Rules
             EndDeath();
         }
 
+        public void InterruptHostRound(DeathMode mode)
+        {
+            _round = 0;
+            _pendingGeneration = 0;
+            if (mode == DeathMode.SpectateUntilNextRespawnPoint) RequestLocalRestart();
+        }
+
         public uint BeginDeath()
         {
-            _pendingGeneration = 0;
+            EndDeath();
             return DeathId = ++_deathSequence;
         }
 
         public void EndDeath()
         {
+            var release = ReleaseOverride;
+            ReleaseOverride = null;
             DeathId = 0;
             _pendingGeneration = 0;
+            _localRestartRequested = false;
+            Epoch++;
+            release?.Invoke();
+        }
+
+        public void RequestLocalRestart()
+        {
+            if (DeathId != 0) _localRestartRequested = true;
         }
 
         public void Receive(uint round, uint generation, uint deathId)
         {
-            if (round == _round && deathId != 0 && deathId == DeathId && generation > _lastGeneration && generation > _pendingGeneration)
+            if (round != 0 && round == _round && deathId != 0 && deathId == DeathId && generation > _lastGeneration && generation > _pendingGeneration)
                 _pendingGeneration = generation;
         }
 
-        public bool TryConsume(bool waitingRespawn)
+        public bool TryConsume(bool waitingRespawn, bool allowTeamNotice = true, bool paused = false)
         {
-            if (!waitingRespawn || _pendingGeneration == 0) return false;
-            _lastGeneration = _pendingGeneration;
+            if (!waitingRespawn || paused || (!_localRestartRequested && (!allowTeamNotice || _pendingGeneration == 0))) return false;
+            if (_pendingGeneration != 0) _lastGeneration = _pendingGeneration;
             EndDeath();
             return true;
         }

@@ -24,7 +24,7 @@
 
 - [ ] `PumpHello` 核验 SNS 对端 SteamID 成员身份、`lobbyId/nonce/gameBuild`、人数上限和当前准入状态。
 - [ ] LNL key 校验：`OnConnectionRequest` 只接受已登记端点 + 正确 `pumpToken`；token 不进公开日志。
-- [ ] `JoinRequest` 核验协议、构建、模组版本、密码和审批。同进程重连沿用该入口，`RejoinToken` 在 v26 预留。
+- [ ] `JoinRequest` 核验协议、构建、模组版本、密码和审批。同进程重连沿用该入口，`RejoinToken` 在 v27 预留。
 - [ ] 只允许同一 Steam 账号占据一个槽位；同一账号重复连接时以新连接替换旧连接或拒绝，行为明确并测试。
 - [ ] 被踢/过期玩家的 SNS 连接与 LNL 连接必须关闭；回环 socket 必须释放（句柄泄漏检查见 §2）。
 

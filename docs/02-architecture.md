@@ -283,7 +283,7 @@ public interface ISteamGateway {
 
 ### 5.4 隧道握手
 
-应用协议 v26 使用 Pump v3。`PumpHello` 布局为 `magic("IOP1") | type=0x01 | pumpVersion(u16) | lobbyId(u64) | sessionNonce(u64) | clientNonce(u64) | gameFingerprintTag(8 bytes) | modVersionLen(u8)+utf8 | proofLen(u8)+proof`。密码校验值长度为 0 或 8 字节。
+应用协议 v27 使用 Pump v3。`PumpHello` 布局为 `magic("IOP1") | type=0x01 | pumpVersion(u16) | lobbyId(u64) | sessionNonce(u64) | clientNonce(u64) | gameFingerprintTag(8 bytes) | modVersionLen(u8)+utf8 | proofLen(u8)+proof`。密码校验值长度为 0 或 8 字节。
 
 `PumpWelcome`：`magic | type=0x02 | playerId(u8) | pumpToken(16 bytes) | hostTick(u32)`。
 `PumpReject`：`magic | type=0x03 | reasonCode(u8) | messageLen(u16)+utf8`。
@@ -422,7 +422,7 @@ netManager.Connect("127.0.0.1", listenPort, pumpTokenHex); // key 用于房主 L
 
 `ShurikenFx` 的 `Kind` 取值为 `0 Throw`、`1 Dash`、`2 Stick`、`3 Remove`。`VisualId` 为 `uint64`，Kind=0/2/3 必须非零，Kind=1（Dash）固定为 0。`EntityId` 为 `uint32` 的房主快照实体 ID，Kind=2 可携带实体锚点；`Z`、`AnchorX`、`AnchorY` 和 `AnchorAngle` 均为 `float32`。世界锚点使用 `EntityId=0`，实体锚点只用于 Stick。
 
-协议 v26 的 `SystemChat` 在可靠有序的 Control 通道上发给已加入的客人。键长为 1–128 字节，字符限 `[A-Za-z0-9_.-]`。每条最多 4 个 UTF-8 参数，每项最多 128 字节。客人限收每秒 10 条，最多突发 10 条。收到的键和参数数量与系统模板表匹配时，留言板按当前语言渲染。缺少本地译文时回退到可用词表，未知模板显示通用提示。客人不能发送系统留言，`ChatBroadcast` 拒绝 v23 的系统发送者 255。
+协议 v27 的 `SystemChat` 在可靠有序的 Control 通道上发给已加入的客人。键长为 1–128 字节，字符限 `[A-Za-z0-9_.-]`。每条最多 4 个 UTF-8 参数，每项最多 128 字节。客人限收每秒 10 条，最多突发 10 条。收到的键和参数数量与系统模板表匹配时，留言板按当前语言渲染。缺少本地译文时回退到可用词表，未知模板显示通用提示。客人不能发送系统留言，`ChatBroadcast` 拒绝 v23 的系统发送者 255。
 
 **LiteNetLib 通道 1 · Events（可靠有序）**
 
@@ -461,9 +461,9 @@ netManager.Connect("127.0.0.1", listenPort, pumpTokenHex); // key 用于房主 L
 |---|---|---|---|
 | 0x40 | Ping | Control | `clientSendTimeMs` |
 | 0x41 | Pong | Control | 回显 + 房主时间（仅诊断，不替代 SNS 统计） |
-| 0x50 | RejoinRequest | Control | v26 预留 |
-| 0x51 | RejoinAccepted | Control | v26 预留 |
-| 0x52 | RejoinRejected | Control | v26 预留 |
+| 0x50 | RejoinRequest | Control | v27 预留 |
+| 0x51 | RejoinAccepted | Control | v27 预留 |
+| 0x52 | RejoinRejected | Control | v27 预留 |
 
 ### 6.3 Snapshot 结构
 
@@ -604,7 +604,7 @@ if |e| > 2.0 单位（严重偏差/瞬移）: 硬纠正到权威位置并清空�
 ### 7.6 断线检测与重连（概要，细节见 M7 SOP）
 
 - SNS 关闭或 LNL 超时都会触发清理。传输断开后客人在同一 Steam 大厅中重新握手和加入，房主重新分配连接代次。
-- v26 的 `RejoinToken` 为预留字段。进程重启后按普通加入流程处理，重新核验入口、密码和审批。
+- v27 的 `RejoinToken` 为预留字段。进程重启后按普通加入流程处理，重新核验入口、密码和审批。
 - 房主按 SteamID 保存同场景的断线位置。输入、姿态、标记和语音流按断开的连接清理，客人重新加入后接收当前基线。
 - 房主离开由 Steam 状态确认，移交流程见 §4.6。
 
@@ -723,9 +723,9 @@ internal static class Patch_GetMove {
 - 房主从伤害对象解析攻击者。攻击者拥有至少一层记号时可以引爆全部层数；消费在原生成功重置后提交。超时和阶段切换的原生重置同样清理归属。
 - 投掷特效读取原生苦无预制件的精灵，在独立的显示对象池播放。闪现只上报本次成功调用的起止点。
 
-#### 战斗与回合消息（v26）
+#### 战斗与回合消息（v27）
 
-- `GameBuildCatalog.ProtocolVersion` 统一驱动大厅公告、加入握手和规则解码门禁。较早协议的客户端会被 v26 会话的版本门禁拒绝。布尔字段只接受 0 和 1，控制与事件消息必须完整消费对应负载。
+- `GameBuildCatalog.ProtocolVersion` 统一驱动大厅公告、加入握手和规则解码门禁。较早协议的客户端会被 v27 会话的版本门禁拒绝。布尔字段只接受 0 和 1，控制与事件消息必须完整消费对应负载。
 - `GatherRequest`、`BossGoRequest`、`CatchUpRequest`、`StateSyncRequest` 和 `StorySyncAck` 的负载为一个 `u32` 回合号。召集响应、邀请、结果、状态也带回合号。
 - 网络时钟使用 Unity 的非缩放时间。房主按固定网络步长推进，每帧最多补 8 步并合并快照发送；客人每帧最多采一个新输入，保留发送间隔的小数余量。
 
@@ -779,7 +779,7 @@ UI 只调用 `SessionController` 与 `LobbyService` 的接口，不直接操作 
 1. 联机会话处于 `Loading` 或 `InGame` 时开启语音，按住说话键（默认 `V`）启动 `StartVoiceRecording()`。
 2. 每帧调用 `GetVoice` 取压缩数据。松开说话键后调用 `StopVoiceRecording()`，继续读到录音结束。关闭开关或结束本轮时丢弃尾音。
 3. 大于 900 字节的压缩块按 900 字节切分。完整帧使用 LNL 通道 6 的 `Sequenced` 队列，分片使用同一通道的 `ReliableUnordered` 队列，重传与完整帧的发送独立。可靠发送窗口外每连接最多保留 32 个待发分片。
-4. 联机协议 v26 使用语音包版本 2。客户端须使用联机协议 v26 才能加入。小端布局为 `version:u8 kind:u8 flags:u8 sender:u8 frameId:u64 seq:u16 fragIndex:u16 fragCount:u16 payloadLen:u16 streamId:u32 payload`。
+4. 联机协议 v27 使用语音包版本 2。客户端须使用联机协议 v27 才能加入。小端布局为 `version:u8 kind:u8 flags:u8 sender:u8 frameId:u64 seq:u16 fragIndex:u16 fragCount:u16 payloadLen:u16 streamId:u32 payload`。
 
 ### 11.2 转发拓扑
 
