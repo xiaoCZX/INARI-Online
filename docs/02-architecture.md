@@ -280,7 +280,7 @@ public interface ISteamGateway {
 
 ### 5.4 隧道握手
 
-应用协议 v24 使用 Pump v3。`PumpHello` 布局为 `magic("IOP1") | type=0x01 | pumpVersion(u16) | lobbyId(u64) | sessionNonce(u64) | clientNonce(u64) | gameFingerprintTag(8 bytes) | modVersionLen(u8)+utf8 | proofLen(u8)+proof`。密码校验值长度为 0 或 8 字节。
+应用协议 v25 使用 Pump v3。`PumpHello` 布局为 `magic("IOP1") | type=0x01 | pumpVersion(u16) | lobbyId(u64) | sessionNonce(u64) | clientNonce(u64) | gameFingerprintTag(8 bytes) | modVersionLen(u8)+utf8 | proofLen(u8)+proof`。密码校验值长度为 0 或 8 字节。
 
 `PumpWelcome`：`magic | type=0x02 | playerId(u8) | pumpToken(16 bytes) | hostTick(u32)`。
 `PumpReject`：`magic | type=0x03 | reasonCode(u8) | messageLen(u16)+utf8`。
@@ -351,6 +351,7 @@ netManager.Connect("127.0.0.1", listenPort, pumpTokenHex); // key 用于房主 L
 - 丢包：SNS 不可靠消息可能丢失，LNL 重传可靠数据；快照丢失由下一帧覆盖。
 - 抖动：SNS 的 `UnreliableNoDelay` 在积压约 200 ms 时丢包，防止延迟膨胀；LNL 输入帧自带冗余。
 - Relay 模式：SNS 自动经 SDR 中继，上层无感知；`relayed=true` 时 UI 显示“中继”。
+- 日志级别：Tunnel 逐包收发（包括 `channel=Control bytes=9`）只记 `Debug`，不在 `Info` 级别逐包刷屏。连接、握手、场景、关键战斗事件和错误继续使用 `Info`，便于定位会话状态。
 
 ### 5.9 G3 备选：直接使用 SNS 消息
 
@@ -401,6 +402,7 @@ netManager.Connect("127.0.0.1", listenPort, pumpTokenHex); // key 用于房主 L
 | 0x68 | ChatBroadcast | H→C | `sender, text`，玩家号须在 0–3 内 |
 | 0x75 | HostMigrating | H→C | `nextHostSteamId, reason`（移交准备记录摘要） |
 | 0x76 | TeamRespawn | H→C | `roundId, generation, deathId` |
+| 0x77 | ShurikenFx | 双向 | `owner:u8, kind:u8, combatStamp(6×u32), x/y/angle/speed/range/endX/endY:float32, visualId:u64, entityId:u32, z/anchorX/anchorY/anchorAngle:float32` |
 | 0x79 | CombatScene | 双向 | 声明战斗场景与在场代次 |
 | 0x7A | CatchUpArrival | C→H | `roundId, reservationId, landed, avatarSequence` |
 | 0x7B | DeathState | C→H | `roundId, deathId, state` |
@@ -410,7 +412,9 @@ netManager.Connect("127.0.0.1", listenPort, pumpTokenHex); // key 用于房主 L
 | 0x7C | StorySyncAck | C→H | `roundId` |
 | 0x7D | SystemChat | H→C | `keyLen:u16 key:utf8 argCount:u8 [argLen:u16 arg:utf8] × argCount` |
 
-协议 v24 的 `SystemChat` 在可靠有序的 Control 通道上发给已加入的客人。键长为 1–128 字节，字符限 `[A-Za-z0-9_.-]`。每条最多 4 个 UTF-8 参数，每项最多 128 字节。客人限收每秒 10 条，最多突发 10 条。收到的键和参数数量与系统模板表匹配时，留言板按当前语言渲染。缺少本地译文时回退到可用词表，未知模板显示通用提示。客人不能发送系统留言，`ChatBroadcast` 拒绝 v23 的系统发送者 255。
+`ShurikenFx` 的 `Kind` 取值为 `0 Throw`、`1 Dash`、`2 Stick`、`3 Remove`。`VisualId` 为 `uint64`，Kind=0/2/3 必须非零，Kind=1（Dash）固定为 0。`EntityId` 为 `uint32` 的房主快照实体 ID，Kind=2 可携带实体锚点；`Z`、`AnchorX`、`AnchorY` 和 `AnchorAngle` 均为 `float32`。世界锚点使用 `EntityId=0`，实体锚点只用于 Stick。
+
+协议 v25 的 `SystemChat` 在可靠有序的 Control 通道上发给已加入的客人。键长为 1–128 字节，字符限 `[A-Za-z0-9_.-]`。每条最多 4 个 UTF-8 参数，每项最多 128 字节。客人限收每秒 10 条，最多突发 10 条。收到的键和参数数量与系统模板表匹配时，留言板按当前语言渲染。缺少本地译文时回退到可用词表，未知模板显示通用提示。客人不能发送系统留言，`ChatBroadcast` 拒绝 v23 的系统发送者 255。
 
 **LiteNetLib 通道 1 · Events（可靠有序）**
 
@@ -709,9 +713,9 @@ internal static class Patch_GetMove {
 - 房主从伤害对象解析攻击者。攻击者拥有至少一层记号时可以引爆全部层数；消费在原生成功重置后提交。超时和阶段切换的原生重置同样清理归属。
 - 投掷特效读取原生苦无预制件的精灵，在独立的显示对象池播放。闪现只上报本次成功调用的起止点。
 
-#### 战斗与回合消息（v24）
+#### 战斗与回合消息（v25）
 
-- `GameBuildCatalog.ProtocolVersion` 统一驱动大厅公告、加入握手和规则解码门禁。v23 及其他协议版本会被 v24 会话的版本门禁拒绝。布尔字段只接受 0 和 1，控制与事件消息必须完整消费对应负载。
+- `GameBuildCatalog.ProtocolVersion` 统一驱动大厅公告、加入握手和规则解码门禁。v23 及其他协议版本会被 v25 会话的版本门禁拒绝。布尔字段只接受 0 和 1，控制与事件消息必须完整消费对应负载。
 - `GatherRequest`、`BossGoRequest`、`CatchUpRequest`、`StateSyncRequest` 和 `StorySyncAck` 的负载为一个 `u32` 回合号。召集响应、邀请、结果、状态也带回合号。
 - 网络时钟使用 Unity 的非缩放时间。房主按固定网络步长推进，每帧最多补 8 步并合并快照发送；客人每帧最多采一个新输入，保留发送间隔的小数余量。
 
@@ -763,7 +767,7 @@ UI 只调用 `SessionController` 与 `LobbyService` 的接口，不直接操作 
 1. 联机会话处于 `Loading` 或 `InGame` 时开启语音，按住说话键（默认 `V`）启动 `StartVoiceRecording()`。
 2. 每帧调用 `GetVoice` 取压缩数据。松开说话键后调用 `StopVoiceRecording()`，继续读到录音结束。关闭开关或结束本轮时丢弃尾音。
 3. 大于 900 字节的压缩块按 900 字节切分。完整帧使用 LNL 通道 6 的 `Sequenced` 队列，分片使用同一通道的 `ReliableUnordered` 队列，重传与完整帧的发送独立。可靠发送窗口外每连接最多保留 32 个待发分片。
-4. 联机协议 v24 使用语音包版本 2。客户端须使用联机协议 v24 才能加入。小端布局为 `version:u8 kind:u8 flags:u8 sender:u8 frameId:u64 seq:u16 fragIndex:u16 fragCount:u16 payloadLen:u16 streamId:u32 payload`。
+4. 联机协议 v25 使用语音包版本 2。客户端须使用联机协议 v25 才能加入。小端布局为 `version:u8 kind:u8 flags:u8 sender:u8 frameId:u64 seq:u16 fragIndex:u16 fragCount:u16 payloadLen:u16 streamId:u32 payload`。
 
 ### 11.2 转发拓扑
 

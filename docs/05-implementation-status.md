@@ -454,7 +454,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/build.ps1 -DotnetPath 
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/pack-test.ps1 -BepInExDir $bepinex -OutputDir dist/release-audit
 ```
 
-`build.ps1` 检查游戏及加载器引用，运行单元测试并构建插件。暂存五个插件 DLL、`LiteNetLib.dll`、两份 Zpix 图集文件、`zpix-LICENSE-NOTICE.md` 和从 `assets/lang/` 发现的语言表。`InariOnline/BepInEx/plugins/InariOnline/manifest.json` 记录这些文件的字节数与 SHA-256。`pack-test.ps1` 用同一目录作为输入，校验清单、白名单、加载器和说明文件，校验 ZIP 后输出大小与 SHA-256。默认输出目录是 `dist/`。Windows 测试包使用协议 v24 / Pump v3，附带 BepInEx 5.4.23.5 x64 和 Doorstop 4.5.0，分发时请同时提供对应 Doorstop 源码并遵循 Zpix 图集授权条款。[第三方组件与许可](../THIRD-PARTY-NOTICES.md)
+`build.ps1` 检查游戏及加载器引用，运行单元测试并构建插件。暂存五个插件 DLL、`LiteNetLib.dll`、两份 Zpix 图集文件、`zpix-LICENSE-NOTICE.md` 和从 `assets/lang/` 发现的语言表。`InariOnline/BepInEx/plugins/InariOnline/manifest.json` 记录这些文件的字节数与 SHA-256。`pack-test.ps1` 用同一目录作为输入，校验清单、白名单、加载器和说明文件，校验 ZIP 后输出大小与 SHA-256。默认输出目录是 `dist/`。Windows 测试包使用协议 v25 / Pump v3，附带 BepInEx 5.4.23.5 x64 和 Doorstop 4.5.0，分发时请同时提供对应 Doorstop 源码并遵循 Zpix 图集授权条款。[第三方组件与许可](../THIRD-PARTY-NOTICES.md)
 
 需要部署时，向 `build.ps1` 传入 `-DeployTestCopy`，选择当前工作区的 `.tools/game-run`。部署到其他已经存在的游戏目录时，使用 `-DeployGameDir <游戏根目录> -ConfirmGameDeploy`。脚本校验暂存文件后只替换 `BepInEx/plugins/InariOnline/`。先退出目标游戏，以免模组文件被占用。
 
@@ -679,21 +679,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/run-test-game.ps1
 
 - 房主按回合、连接代次、双方在场代次、姿态和时效授权客人攻击，限制伤害和形状，并按序号和帧限频。受击包绑定目标、场景及在场代次，客人丢弃重复和过期命中。
 - 使用原生命中激活通知支持首个激活帧。房主用客人身份结算攻击；记号归属绑定连接，原生重置确认后消费共享层数。
-- 远端投掷使用独立精灵池。投掷和闪现成功后上报，房主只向同场玩家转发。房主和客人均须使用当前的 v24 测试包。
+- 远端投掷使用独立精灵池。投掷和闪现成功后上报，房主只向同场玩家转发。房主和客人均须使用当前的 v25 测试包。
 
-## 3.56 大厅准入与玩法规则整合（协议 v24 / Pump v3）
+## 3.56 大厅准入与玩法规则整合（协议 v25 / Pump v3）
 
 - 大厅、Pump 及会话使用同一 2–4 人上限。移交经 Steam owner 和新代次确认，继承容量、房间规则、密码盐和踢出名单，失败时由原房主恢复准入。
-- Pump v3 与游戏会话绑定 SteamID、槽位、连接代次和加入请求编号。协议 v24 继续校验战斗标记及规则回合号，并处理共同剧情确认、全灭通知、检查点和追赶落地。
+- Pump v3 与游戏会话绑定 SteamID、槽位、连接代次和加入请求编号。协议 v25 继续校验战斗标记及规则回合号，并处理共同剧情确认、全灭通知、检查点和追赶落地。
 - 四语词表覆盖审批终态、移交状态、准入与密码错误。F9 同时显示会话与隧道版本。
 - 手柄审批使用 HUD 显示的请求编号。手柄输入门控、语音按键和 F9 设备诊断随版本交付。
 
-## 3.57 回合、加载与恢复（协议 v24 / Pump v3）
+## 3.57 回合、加载与恢复（协议 v25 / Pump v3）
 
 - 房主在客人进 #99 前发送剧情，收到本轮的数据确认及加载成功回执后开局。标题场景就绪时结算回合并通知客人回房间，快照、事件、基线和规则携带回合号。
 - 基线请求与重组分别超时，按退避计划重试。协议解码校验负载、坐标、场景、枚举和数据预算。网络时钟使用非缩放时间。
 
-## 3.58 手柄适配（协议 v24 / Pump v3）
+## 3.58 手柄适配（协议 v25 / Pump v3）
 
 - **GP-1 输入模型**　Core 的 `Input` 模块实现逻辑键、组合键和长按解析、按场景的冲突检测、活动设备、焦点与页签、摇杆死区和方向重复，以及文本编辑器与虚拟键盘。
 - **GP-2 输入门禁与热键**　`GamepadInputService` 接入 Unity Input System，按手柄和键鼠的有效活动切换设备。模组面板和文字输入期间通过 `GamepadInputGate` 保留原生输入锁并屏蔽误触，恢复时等待已捕获的控件释放。`[Input]` 配置非法值回退到默认，冲突计入 F9 诊断。默认 `Select` 切面板，`Start+Select` 开关诊断，`North` 同意召集或审批，`West` 拒绝审批，`LB` 按住说话，`DpadDown` 切换自己静音。原版角色动作继续走既有联机路径。
@@ -702,24 +702,32 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/run-test-game.ps1
 - **四语与自动化验证**　GP-3/GP-4 及手柄界面补充词条后，简体中文、日本語、한국어与 English 均为 **392 个键**，键名与格式占位符一致。Release 单元及集成测试 **321 通过 / 0 失败**。现有 GP-2～GP-4 手工用例已纳入验收清单。
 - **实机待验**　复验各类手柄的焦点与设备切换、Steam 键盘及回退、原版按键冲突，以及双机语音、审批与客人手柄战斗。步骤见 [8.37 手柄操作](06-待测试清单.md#837-手柄操作)。
 
-## 3.59 网络系统提示本地化（I18N-4，协议 v24 / Pump v3）
+## 3.59 网络系统提示本地化（I18N-4，协议 v25 / Pump v3）
 
 - 已加入的客人通过 Control 接收房主的 `SystemChat`。留言按各端当前语言渲染，切换语言会重绘保留的系统留言。玩家聊天继续走 `ChatSend` 和 `ChatBroadcast`。
-- 版本门禁、构建探测和客人进临时档的提示使用本地词表。F9 与日志保留构建、文件和异常详情。四语各新增 14 个词条，每种语言共 524 个。
+- 版本门禁、构建探测和客人进临时档的提示使用本地词表。F9 与日志保留构建、文件和异常详情。四语各新增 14 个词条，每种语言共 525 个。
 - Release 测试通过 337 项，Mod Release 构建成功。Steam 双端验收见 [运行期语言与字体手工验收](../tests/InariOnline.Tests/LocalizationRuntime.manual.md#网络系统留言与版本门禁)。
 
-## 3.60 四语校对与发布验证（I18N-5，协议 v24 / Pump v3）
+## 3.60 四语校对与发布验证（I18N-5，协议 v25 / Pump v3）
 
-- 逐项核对四语各 524 个键，校正 168 个键下的 273 处文案（简中 5、日语 88、韩语 102、英语 78）。统一了房主移交、加入码、追赶传送、语音等术语，更新了全员共同剧情的等待条件及手柄输入提示。
+- 逐项核对四语各 525 个键，校正 168 个键下的 273 处文案（简中 5、日语 88、韩语 102、英语 78）。统一了房主移交、加入码、追赶传送、语音等术语，更新了全员共同剧情的等待条件及手柄输入提示。
 - 源码扫描覆盖 Mod、Steam、Game、Core。扫描发现的大厅兼容原因、系统留言标题和字体状态在界面渲染时已使用本地词表。中文日志和生成配置的注释继续供排查使用，F9 的探测详情与补丁异常保留原始技术信息。
-- `python -X utf8 tests/check_language_tables.py --expected-count 524` 核对键集合、顺序、重复键、空值、异常字符、占位符和疑似中文残留。日文汉字结合逐条校对。源词表和临时发布目录中的词表均通过检查。
+- `python -X utf8 tests/check_language_tables.py --expected-count 525` 核对键集合、顺序、重复键、空值、异常字符、占位符和疑似中文残留。日文汉字结合逐条校对。源词表和临时发布目录中的词表均通过检查。
 - Release 测试 337 通过、0 失败，Mod 构建 0 错误。临时目录中的插件共 14 个文件，清单的 13 项哈希一致。测试 ZIP 的 35 个路径及内容均已核验，含四语词表、Zpix 图集、安装说明和许可文档。
-- 四语即时切换、实机排版与字体、双端系统提示和扩展词表回退待 Unity 实机复验。[8.40 国际化最终 QA](06-待测试清单.md#840-国际化最终-qai18n-5协议-v24--pump-v3)
+- 四语即时切换、实机排版与字体、双端系统提示和扩展词表回退待 Unity 实机复验。[8.40 国际化最终 QA](06-待测试清单.md#840-国际化最终-qai18n-5协议-v25--pump-v3)
 
-## 3.61 PlayStation 手柄支持（协议 v24 / Pump v3）
+## 3.61 PlayStation 手柄支持（协议 v25 / Pump v3）
 
 - 按 Unity Input System 的布局、设备类型和描述识别 DualShock 4、DualSense、DualSense Edge、Xbox、Switch 与通用手柄。Steam 输入暴露的 XInput 设备使用 Xbox 提示。F9 显示手柄型号与设备族，四语各 525 个键。
 - 游戏随附的 Input System 1.14 在事件回调前处理 PS4 和 PS5 的 USB、蓝牙输入报告，面键、肩键、扳机、摇杆、十字键、Options 和 Share / Create 使用通用 `Gamepad` 控件。模组采样跳过缺失控件，切换手柄时重新初始化手势状态。
 - 面板、设置、文字输入、审批和召集按当前手柄与绑定渲染提示。PS4 / PS5 显示 × / ○ / □ / △，分别用 Share / Create 标记 `Select`。四个符号均在 Zpix 图集中。
 - Release 测试 385 项通过，其中新增 48 项，Mod Release 构建成功。四语词表通过键数、顺序与占位符校验。
 - 直连、Steam 输入包装、热插拔、文字输入和双端操作待实机验收。[PlayStation 手工验收](../tests/InariOnline.Tests/GamepadPlayStation.manual.md)
+
+## 3.62 输入法、苦无钉附与日志稳定性（协议 v25 / Pump v3）
+
+- 文本输入支持中文、日文和韩文 IME 组合候选与上屏，覆盖留言、房间密码、加入密码和加入码弹窗；`Backspace`/`Delete` 长按约 400 ms 后每 50 ms 连续删除，Steam 手柄键盘与内置虚拟键盘继续可用。
+- `ShurikenFx` 扩展为 Throw、Dash、Stick、Remove，远端可显示飞行苦无和钉在墙、地面、敌人或 BOSS 上的苦无；实体锚点随房主快照实体移动，苦无在消耗、瞬移、清场、切场景或离房时移除。远端角色的错误白色瞄准箭头已隐藏，本地玩家箭头保留。
+- Tunnel 逐包日志降为 Debug，关键事件保留 Info；修复 `TriggerWeakPointExplosion` Finalizer，避免退出或重载时产生 HarmonyX `__runOriginal` 错误。
+- 协议统一为 v25，Pump 保持 v3。Release 测试 **409 通过 / 0 失败**。
+- 待 Unity 实机验证：中文输入法组合与上屏、苦无钉附跟随、远端箭头隐藏，以及联机日志不再逐包刷屏。手工步骤见 [ShurikenStuck.manual.md](../tests/InariOnline.Tests/ShurikenStuck.manual.md)。
