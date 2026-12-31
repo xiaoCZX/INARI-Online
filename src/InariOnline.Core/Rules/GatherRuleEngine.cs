@@ -180,10 +180,10 @@ namespace InariOnline.Core.Rules
         public static PlayerId? PickBossTarget(IEnumerable<PlayerId> playersInBossFight)
         {
             if (playersInBossFight == null) return null;
-            bool[] present = new bool[4];
+            bool[] present = new bool[ProtocolConstants.MaxPlayers];
             foreach (var p in playersInBossFight)
-                if (p.Value < 4) present[p.Value] = true;
-            for (byte i = 0; i < 4; i++)
+                if (p.Value < ProtocolConstants.MaxPlayers) present[p.Value] = true;
+            for (byte i = 0; i < ProtocolConstants.MaxPlayers; i++)
                 if (present[i]) return new PlayerId(i);
             return null;
         }

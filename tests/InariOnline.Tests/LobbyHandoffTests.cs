@@ -73,6 +73,7 @@ namespace InariOnline.Tests
         [Theory]
         [InlineData(0, 2)]
         [InlineData(3, 3)]
+        [InlineData(4, 4)]
         [InlineData(9, 4)]
         public void RequestCapacityAndRoomPolicySurviveAnOwnerConfirmedHandoff(int requested, int expected)
         {
@@ -109,6 +110,45 @@ namespace InariOnline.Tests
             Assert.False(admission.PasswordMatches(System.Array.Empty<byte>()));
             Assert.Equal(JoinApprovalState.Pending, admission.GetApproval(77, 100));
             Assert.True(admission.PasswordMatches(RoomPassword.ComputeProof("room", adopted.PasswordSalt)));
+        }
+
+        [Theory]
+        [InlineData("4", 4, 4)]
+        [InlineData("4", 0, 4)]
+        [InlineData("", 4, 4)]
+        [InlineData("", 2, 2)]
+        [InlineData("", 0, 0)]
+        [InlineData("4", 2, 0)]
+        [InlineData("5", 4, 0)]
+        [InlineData("invalid", 4, 0)]
+        public void CapacityUsesSteamLimitWhenMetadataIsMissingAndRejectsConflictingMetadata(string advertised, int memberLimit, int expected)
+        {
+            var lobby = new LobbyStore { MemberLimit = memberLimit };
+            lobby.Write(LobbyPublication.MaxKey, advertised);
+
+            bool valid = LobbyPublication.TryReadCapacity(lobby, out int capacity);
+            Assert.Equal(expected != 0, valid);
+            if (valid) Assert.Equal(expected, capacity);
+        }
+
+        [Fact]
+        public void FourPlayerHandoffKeepsBothFollowersAndRepublishesFourSlots()
+        {
+            var lobby = OpenRoom(4);
+            lobby.Members.UnionWith(new ulong[] { 33, 44 });
+            var plan = Plan(lobby);
+            Assert.True(plan.TryPrepare(lobby, GameTag) && plan.TryTransfer(lobby));
+            Assert.False(plan.CanFollow(lobby, GameTag, 33, plan.OldHost, plan.OldNonce));
+            lobby.Write(LobbyPublication.MaxKey, "2");
+            Assert.True(plan.TryCommit(lobby, GameTag));
+            Assert.True(plan.CanFollow(lobby, GameTag, 33, plan.OldHost, plan.OldNonce));
+            Assert.True(plan.CanFollow(lobby, GameTag, 44, plan.OldHost, plan.OldNonce));
+
+            lobby.Members.Remove(plan.OldHost);
+            Assert.True(plan.CanOpenAfterHandoff(lobby, departureGraceElapsed: false));
+            Assert.True(LobbyPublication.SetEntry(lobby, true));
+            Assert.Equal(4, lobby.MemberLimit);
+            Assert.Equal("4", lobby.Read(LobbyPublication.MaxKey));
         }
 
         [Fact]

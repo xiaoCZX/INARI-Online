@@ -88,6 +88,15 @@ namespace InariOnline.Tests
         }
 
         [Fact]
+        public void NoLocalMainSaveLeavesTheTemporarySlotAvailableForFreshEntry()
+        {
+            WriteFile("GameSaveData2_Zone_Test", "orphaned snapshot");
+
+            Assert.Null(GuestSaveFiles.FindLatestSlot(_folder, _ => true));
+            Assert.False(File.Exists(PathFor("GameSaveData99")));
+        }
+
+        [Fact]
         public void PublishesMainAndZoneFilesTogetherAndSkipsRecoveryLeftovers()
         {
             WriteFile("GameSaveData2", "main");

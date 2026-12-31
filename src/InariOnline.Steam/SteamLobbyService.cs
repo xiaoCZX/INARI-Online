@@ -114,7 +114,7 @@ namespace InariOnline.Steam
         public ulong HostSteamId { get; private set; }
         public ulong SessionNonce { get; private set; }
         public ulong PasswordSalt { get; private set; }
-        public int MaxPlayers { get; private set; } = 2;
+        public int MaxPlayers { get; private set; } = ProtocolConstants.MaxPlayers;
         public bool IsJoinable { get; private set; }
         public bool AllowLateJoin { get; private set; } = true;
         public string LobbyState { get; private set; } = "lobby";
@@ -345,8 +345,7 @@ namespace InariOnline.Steam
             string protoStr = SteamMatchmaking.GetLobbyData(lobby, KeyProto);
             string mode = SteamMatchmaking.GetLobbyData(lobby, KeyMode);
             string state = SteamMatchmaking.GetLobbyData(lobby, KeyState);
-            int.TryParse(SteamMatchmaking.GetLobbyData(lobby, KeyMax), out var max);
-            if (!LobbyPublication.IsCapacity(max)) max = SteamMatchmaking.GetLobbyMemberLimit(lobby);
+            bool validCapacity = LobbyPublication.TryReadCapacity(new SteamLobbyStore(lobby), out int max);
             var summary = new LobbySummary
             {
                 LobbyId = id,
@@ -357,20 +356,26 @@ namespace InariOnline.Steam
                 State = state,
                 Mode = mode,
                 Members = SteamMatchmaking.GetNumLobbyMembers(lobby),
-                MaxPlayers = max,
+                MaxPlayers = validCapacity ? max : ProtocolConstants.MaxPlayers,
                 Compatible = true,
                 Incompatibility = string.Empty,
                 HasPassword = !string.IsNullOrEmpty(SteamMatchmaking.GetLobbyData(lobby, KeyPw)),
                 IsPublic = string.Equals(SteamMatchmaking.GetLobbyData(lobby, KeyVis), "public", StringComparison.OrdinalIgnoreCase)
             };
-            if (owner == 0 || owner != host || !LobbyPublication.IsCapacity(max))
+            if (owner == 0 || owner != host)
             {
                 summary.Compatible = false;
                 summary.Incompatibility = "房主已离开（僵尸大厅）";
                 LogIncompatible(summary, protoStr, mode, tag, owner, host, "房主已离开（owner≠io_host）");
                 return summary; // 在 UI 层过滤
             }
-            if (!int.TryParse(protoStr, out var proto) || proto != GameBuildCatalog.ProtocolVersion)
+            if (!validCapacity)
+            {
+                summary.Compatible = false;
+                summary.Incompatibility = _localize("lobby.invalid_capacity");
+                LogIncompatible(summary, protoStr, mode, tag, owner, host, summary.Incompatibility);
+            }
+            else if (!int.TryParse(protoStr, out var proto) || proto != GameBuildCatalog.ProtocolVersion)
             {
                 summary.Compatible = false;
                 summary.Incompatibility = $"协议版本不一致（{protoStr}）";
@@ -514,12 +519,12 @@ namespace InariOnline.Steam
             string nonceStr = SteamMatchmaking.GetLobbyData(lobby, KeyNonce);
             var store = new SteamLobbyStore(lobby);
             ulong owner = store.Owner;
-            int.TryParse(store.Read(KeyMax), out int max);
 
             LocalizedText reason = null;
             bool? incorrectPassword = null;
             ulong nonce = 0;
             ulong salt = 0;
+            int max = 0;
             if (!int.TryParse(protoStr, out var proto) || proto != GameBuildCatalog.ProtocolVersion)
                 reason = new LocalizedText("lobby.protocol_mismatch_detail", protoStr, GameBuildCatalog.ProtocolVersion);
             else if (!string.Equals(mode, "coop", StringComparison.Ordinal)) reason = new LocalizedText("ui.lobby.mode_mismatch");
@@ -528,7 +533,7 @@ namespace InariOnline.Steam
             else if (owner == 0 || hostStr != LobbyPublication.Id(owner)) reason = new LocalizedText("lobby.host_not_ready");
             else if (!ulong.TryParse(nonceStr, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out nonce) || nonce == 0 ||
                 store.Read(LobbyPublication.EpochKey) != LobbyPublication.Epoch(owner, nonce) || !LobbyPublication.IsEntryOpen(store)) reason = new LocalizedText("lobby.entry_not_ready");
-            else if (!LobbyPublication.IsCapacity(max) || (store.MemberLimit != 0 && max != store.MemberLimit)) reason = new LocalizedText("lobby.invalid_capacity");
+            else if (!LobbyPublication.TryReadCapacity(store, out max)) reason = new LocalizedText("lobby.invalid_capacity");
             else if (!ulong.TryParse(store.Read(LobbyPublication.PasswordSaltKey), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out salt) || salt == 0) reason = new LocalizedText("lobby.password_not_ready");
 
             if (reason == null)
@@ -919,7 +924,7 @@ namespace InariOnline.Steam
             HostSteamId = 0;
             SessionNonce = 0;
             PasswordSalt = 0;
-            MaxPlayers = 2;
+            MaxPlayers = ProtocolConstants.MaxPlayers;
             IsJoinable = false;
             AllowLateJoin = true;
             _entryPublished = false;

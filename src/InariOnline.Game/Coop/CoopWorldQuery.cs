@@ -91,7 +91,7 @@ namespace InariOnline.Game.Coop
                 gm.GetBossesNonAlloc(_bosses);
                 if (_bosses.Count == 0) return false;
 
-                bool[] inside = new bool[4];
+                bool[] inside = new bool[ProtocolConstants.MaxPlayers];
                 for (int b = 0; b < _bosses.Count; b++)
                 {
                     var boss = _bosses[b];
@@ -100,7 +100,7 @@ namespace InariOnline.Game.Coop
                     BossArena arena;
                     try { arena = boss.Arena; } catch (Exception) { arena = null; }
                     if (arena == null) continue;
-                    for (byte id = 0; id < 4; id++)
+                    for (byte id = 0; id < ProtocolConstants.MaxPlayers; id++)
                     {
                         Vector3 p;
                         if (!GetPlayerPosition(new PlayerId(id), out p)) continue;
@@ -108,7 +108,7 @@ namespace InariOnline.Game.Coop
                     }
                 }
                 if (!anyBossStarted) return false;
-                for (byte id = 0; id < 4; id++)
+                for (byte id = 0; id < ProtocolConstants.MaxPlayers; id++)
                     if (inside[id]) playersInBossFight.Add(new PlayerId(id));
                 return true;
             }

@@ -49,7 +49,7 @@ namespace InariOnline.Transport
         {
             _listener = listener ?? throw new ArgumentNullException(nameof(listener));
             _validator = validator ?? throw new ArgumentNullException(nameof(validator));
-            if (maxPlayers < 2 || maxPlayers > 4) throw new ArgumentOutOfRangeException(nameof(maxPlayers));
+            if (!LobbyPublication.IsCapacity(maxPlayers)) throw new ArgumentOutOfRangeException(nameof(maxPlayers));
             _slots = new LinkState[maxPlayers];
             _now = now ?? (() => (double)Stopwatch.GetTimestamp() / Stopwatch.Frequency);
         }

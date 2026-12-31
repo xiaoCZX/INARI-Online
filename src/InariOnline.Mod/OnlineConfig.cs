@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Threading;
 using BepInEx.Configuration;
 using InariOnline.Core.Input;
+using InariOnline.Core.Protocol;
 using InariOnline.Core.Rules;
 
 namespace InariOnline.Mod
@@ -67,11 +68,14 @@ namespace InariOnline.Mod
         {
             _file = cfg;
             Enabled = cfg.Bind("General", "Enabled", true, "模组总开关；关闭后等同原版单机。");
-            MaxPlayers = cfg.Bind(new ConfigDefinition("Network", "MaxPlayers"), 2, new ConfigDescription("房间人数上限（含房主）。v1 先验收 2 人合作，允许 2–4。", new AcceptableValueRange<int>(2, 4)));
+            MaxPlayers = cfg.Bind(new ConfigDefinition("Network", "MaxPlayers"), ProtocolConstants.MaxPlayers,
+                new ConfigDescription("房间支持 2–4 人（含房主），默认 4 人，房主可调低新房间的人数上限。",
+                    new AcceptableValueRange<int>(ProtocolConstants.MinPlayers, ProtocolConstants.MaxPlayers)));
             Language = cfg.Bind("Ui", "Language", LanguageChoice.Auto, "界面语言：Auto 跟随游戏，也可填入 lang 目录中的 locale（例如 ko-KR）。");
             PanelFontScale = cfg.Bind(new ConfigDefinition("Ui", "PanelFontScale"), 2, new ConfigDescription("联机面板（房间/设置/诊断）字号倍率：1=小(12px) 2=标准(24px) 3=大(36px)。", new AcceptableValueRange<int>(1, 3)));
             ChatFontScale = cfg.Bind(new ConfigDefinition("Ui", "ChatFontScale"), 2, new ConfigDescription("留言板字号倍率：1=小(12px) 2=标准(24px) 3=大(36px)。", new AcceptableValueRange<int>(1, 3)));
-            SyncStoryWithHost = cfg.Bind("Story", "SyncStoryWithHost", true, "剧情与房主同步（仅在客人加入房间时执行一次）：跳过房主已经过的剧情，并把客人传送到房主位置。");
+            SyncStoryWithHost = cfg.Bind("Story", "SyncStoryWithHost", false,
+                "默认关闭；开启后在客人加入房间时同步房主剧情和能力，并传送到房主位置；关闭时客人复制自己最新的本地存档到临时档 #99，保留自身进度。没有兼容存档时使用全新临时档。");
             CoopCutsceneAllPlayers = cfg.Bind("Story", "CoopCutsceneAllPlayers", false, "全员共同剧情（只取房主设置，默认关闭）：开启后任意一名玩家触发新剧情时，所有玩家同时播放同一段剧情（除非各自手动跳过）。");
             BalanceEnabled = cfg.Bind("Rules.CoopBalance", "Enabled", false, "联机平衡（可选，默认关闭）：开启后对怪物血量与韧性条应用下面的增幅。");
             BalanceMode = cfg.Bind("Rules.CoopBalance", "Mode", CoopBalanceMode.PerAdditionalPlayer, "增幅方式：Fixed（固定值，与人数无关）/ PerAdditionalPlayer（每多加入 1 名客人增加一份）。");
@@ -85,7 +89,7 @@ namespace InariOnline.Mod
             ShowOverlay = cfg.Bind("Diagnostics", "ShowOverlay", false, "启动时显示联机诊断覆盖层（F9 切换）。");
             ShowLobbyPanel = cfg.Bind("Diagnostics", "ShowLobbyPanel", false, "（已停用）界面默认隐藏，F8 或左上角按钮打开。");
             ForceRelay = cfg.Bind("Debug", "ForceRelay", false, "仅测试用：关闭 ICE 直连，强制走 Steam Datagram Relay 中继。");
-            AutoHostLobby = cfg.Bind("Debug", "AutoHostLobby", false, "仅测试用：Steam 就绪后自动创建 2 人大厅并启动隧道监听。");
+            AutoHostLobby = cfg.Bind("Debug", "AutoHostLobby", false, "仅测试用：Steam 就绪后按配置人数自动创建大厅并启动隧道监听。");
             EnableCloneExperiment = cfg.Bind("Debug", "EnableCloneExperiment", true, "调试：允许在游戏场景中按 F7 生成由脚本输入驱动的客人角色克隆（验证 E1/E2），F6 清除。仅在进入游戏关卡后有效。");
             AutoExperimentClone = cfg.Bind("Debug", "AutoExperimentClone", false, "仅测试用：检测到房主玩家实体后自动生成实验克隆并驱动脚本输入。");
 

@@ -8,7 +8,7 @@ namespace InariOnline.Core.Net
 {
     public sealed class HostOptions
     {
-        public byte MaxPlayers = 2;
+        public byte MaxPlayers = ProtocolConstants.MaxPlayers;
         public ushort TickRate = 60;
         public byte SnapshotHz = 20;
         public float InputStaleSeconds = 0.25f;
@@ -164,7 +164,7 @@ namespace InariOnline.Core.Net
             _hostTransport = transport as IHostPacketTransport;
             _game = game ?? throw new ArgumentNullException(nameof(game));
             _options = options ?? new HostOptions();
-            if (_options.MaxPlayers < 2 || _options.MaxPlayers > ProtocolConstants.MaxPlayers) _options.MaxPlayers = 2;
+            if (!LobbyPublication.IsCapacity(_options.MaxPlayers)) _options.MaxPlayers = ProtocolConstants.MaxPlayers;
             if (!SetRules(_options.Rules)) _options.Rules = new SessionRules { MaxPlayers = _options.MaxPlayers };
             if (_options.TickRate < 10 || _options.TickRate > 120) _options.TickRate = 60;
             if (_options.SnapshotHz < 1 || _options.SnapshotHz > _options.TickRate) _options.SnapshotHz = 20;

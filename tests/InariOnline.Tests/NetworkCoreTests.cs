@@ -237,7 +237,7 @@ namespace InariOnline.Tests
             public ClientOptions Options;
         }
 
-        public SessionHarness(byte maxPlayers = 2, float loadTimeout = 60f)
+        public SessionHarness(byte maxPlayers = ProtocolConstants.MaxPlayers, float loadTimeout = 60f)
         {
             var rules = SessionRules.FromOptions(maxPlayers, CoopRuleDefaults.DefaultDeathMode, CoopRuleDefaults.CreatePenalty(), CoopRuleDefaults.CreateCatchUp(), new CoopBalanceOptions());
             Host = new HostSession(Network.Host, HostGame, new HostOptions
@@ -331,16 +331,20 @@ namespace InariOnline.Tests
             AssertTruncationsFail(new RejoinRequestMsg { RejoinToken = Enumerable.Repeat((byte)3, 16).ToArray(), LastSnapshotSeq = 123 }.Encode(), r => (RejoinRequestMsg.TryDecode(r, out var m), m));
         }
 
-        [Fact]
-        public void JoinAccepted_Carries_Rules_Verbatim()
+        [Theory]
+        [InlineData(3, (byte)2)]
+        [InlineData(4, (byte)3)]
+        public void JoinAccepted_Carries_Rules_Verbatim(int capacity, byte slot)
         {
             var rules = SessionRules.FromOptions(
-                3, DeathMode.SpectateUntilNextRespawnPoint,
+                capacity, DeathMode.SpectateUntilNextRespawnPoint,
                 new DeathPenaltyOptions { Enabled = false, BaseDelaySeconds = 4f, IncrementPerDeathSeconds = 1.5f, MaxDelaySeconds = 20f },
                 new CatchUpTeleportOptions { Enabled = false, GapThreshold = 4, LimitMode = CatchUpLimitMode.PerSave, PerHourLimit = 7, PerSaveLimit = 2, ForceTeleportEnabled = true, ForceGapThreshold = 5, ForceCountdownSeconds = 8f },
                 new CoopBalanceOptions { Enabled = true, Mode = CoopBalanceMode.Fixed, HealthUnit = CoopBonusUnit.Flat, PoiseUnit = CoopBonusUnit.Percent, FixedHealthBonus = 120f, FixedPoiseBonus = 35f });
-            var bytes = new JoinAcceptedMsg { PlayerId = 2, Slot = 2, Rules = rules }.Encode();
+            Assert.Equal(capacity, rules.MaxPlayers);
+            var bytes = new JoinAcceptedMsg { PlayerId = slot, Slot = slot, Rules = rules }.Encode();
             Assert.True(JoinAcceptedMsg.TryDecode(new PacketReader(bytes, 1, bytes.Length - 1), out var decoded));
+            Assert.Equal(slot, decoded.PlayerId);
             Assert.Equal(DeathMode.SpectateUntilNextRespawnPoint, decoded.Rules.DeathMode);
             Assert.False(decoded.Rules.DeathPenaltyEnabled);
             Assert.Equal(CatchUpLimitMode.PerSave, decoded.Rules.CatchUpLimitMode);
@@ -348,7 +352,7 @@ namespace InariOnline.Tests
             Assert.Equal(5, decoded.Rules.ForceTeleportGapThreshold);
             Assert.Equal(CoopBonusUnit.Flat, decoded.Rules.BalanceHealthUnit);
             Assert.Equal(120f, decoded.Rules.BalanceFixedHealth);
-            Assert.Equal(3, decoded.Rules.MaxPlayers);
+            Assert.Equal(capacity, decoded.Rules.MaxPlayers);
             // 与本地选项互转一致
             Assert.Equal(220f, decoded.Rules.ToBalance().ApplyHealth(100f, 1), 3); // 100 + 固定 120
             Assert.Equal(35f, decoded.Rules.ToBalance().ComputeBonus(4).PoiseBonus, 3);

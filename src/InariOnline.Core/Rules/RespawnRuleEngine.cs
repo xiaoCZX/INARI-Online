@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using InariOnline.Core.Protocol;
 
 namespace InariOnline.Core.Rules
 {
@@ -63,7 +64,7 @@ namespace InariOnline.Core.Rules
     /// <summary>项目默认规则：模式 2 + 死亡惩罚；追赶传送默认开启、每小时 3 次、不强制传送。</summary>
     public static class CoopRuleDefaults
     {
-        public const int MaxPlayers = 2;
+        public const int MaxPlayers = ProtocolConstants.MaxPlayers;
         public const DeathMode DefaultDeathMode = DeathMode.RespawnAtLastRespawnPoint;
 
         public static DeathPenaltyOptions CreatePenalty() => new DeathPenaltyOptions

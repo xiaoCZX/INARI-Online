@@ -6,39 +6,70 @@ using UnityEngine;
 namespace InariOnline.Game.Coop
 {
     /// <summary>
-    /// 客人端显示房主角色的显示镜像：克隆本地主角对象后关闭所有逻辑/物理/输入/相机组件，只保留渲染；
-    /// 位置/朝向/动画由房主快照（PlayerId=0，权威姿态）驱动：位置经 RemoteAvatarSmoother 插值平滑，
-    /// 位移突变（苦无瞬移/传送）直接吸附。名牌/信号/气泡也挂在这个角色上。
+    /// 客人端用房主快照驱动同场队友的显示镜像。每个槽位独立插值，镜像只保留渲染和动画。
     /// </summary>
-    public static class CoopRemotePlayerView
+    public sealed class CoopRemotePlayerView
     {
-        public static Transform HostTransform { get; private set; }
-        public static bool Exists => HostTransform != null;
-        public static bool Visible => _root != null && _root.activeInHierarchy;
-        private static GameObject _root;
-        private static SpriteRenderer _sprite;
-        private static CustomAnimator _customAnimator;
-        private static int _lastState = -1;
-        private static int _lastClimbMode = -1;
-        private static int _lastActionSeq = -1;
-        private static uint _sceneHash;
-        private static PlayerSnapshot _latest;
-        private static readonly RemoteAvatarSmoother _smoother = new RemoteAvatarSmoother();
+        private static readonly CoopRemotePlayerView[] Views = new CoopRemotePlayerView[ProtocolConstants.MaxPlayers];
+        private readonly byte _playerId;
+        private readonly RemoteAvatarSmoother _smoother = new RemoteAvatarSmoother();
+        private GameObject _root;
+        private SpriteRenderer _sprite;
+        private CustomAnimator _customAnimator;
+        private int _lastState = -1;
+        private int _lastClimbMode = -1;
+        private int _lastActionSeq = -1;
+        private uint _sceneHash;
+        private PlayerSnapshot _latest;
 
-        public static void UpdateFromSnapshot(uint sceneHash, in PlayerSnapshot host)
+        private CoopRemotePlayerView(byte playerId) => _playerId = playerId;
+
+        private bool Visible => _root != null && _root.activeInHierarchy;
+
+        public static Transform GetVisibleTransform(byte playerId)
         {
-            if (sceneHash == 0 || (host.Flags & AvatarStateUtil.FlagVisible) == 0)
+            if (!ProtocolValidation.IsPlayerId(playerId)) return null;
+            var view = Views[playerId];
+            return view?.Visible == true ? view._root.transform : null;
+        }
+
+        internal static void UpdateFromSnapshot(Snapshot snapshot, byte localPlayerId)
+        {
+            if (snapshot == null)
             {
                 ClearPose();
                 return;
             }
+            int visiblePlayers = 0;
+            if (snapshot.SceneHash != 0)
+            {
+                foreach (var player in snapshot.Players ?? Array.Empty<PlayerSnapshot>())
+                {
+                    byte id = player.PlayerId;
+                    if (id == localPlayerId || !ProtocolValidation.IsPlayerId(id) || (player.Flags & AvatarStateUtil.FlagVisible) == 0) continue;
+                    var view = Views[id] ??= new CoopRemotePlayerView(id);
+                    view.UpdatePose(snapshot.SceneHash, player);
+                    visiblePlayers |= 1 << id;
+                }
+            }
+            for (int id = 0; id < Views.Length; id++)
+                if ((visiblePlayers & (1 << id)) == 0) Views[id]?.Clear();
+        }
+
+        private void UpdatePose(uint sceneHash, in PlayerSnapshot player)
+        {
             if (_sceneHash != sceneHash) Hide();
             _sceneHash = sceneHash;
-            _latest = host;
-            if (Visible) _smoother.Push(Time.unscaledTime, new Vector2(host.PosX, host.PosY), 2f);
+            _latest = player;
+            if (Visible) _smoother.Push(Time.unscaledTime, new Vector2(player.PosX, player.PosY), 2f);
         }
 
         internal static void ClearPose()
+        {
+            foreach (var view in Views) view?.Clear();
+        }
+
+        private void Clear()
         {
             _sceneHash = 0;
             _latest = default;
@@ -46,7 +77,7 @@ namespace InariOnline.Game.Coop
             Hide();
         }
 
-        private static void Hide()
+        private void Hide()
         {
             if (_root != null && _root.activeSelf) _root.SetActive(false);
         }
@@ -54,11 +85,21 @@ namespace InariOnline.Game.Coop
         /// <summary>每帧检查关卡与镜像可见性，并更新插值位置。</summary>
         public static void Tick()
         {
+            if (CoopRuntime.Role != CoopNetRole.Guest) return;
             try
             {
                 var gm = Singleton<GameManager>.Instance;
-                if (_sceneHash == 0 || CoopRuntime.Role != CoopNetRole.Guest || !CoopRuntime.InSession ||
-                    !CoopEntityBalancePolicy.SameScene(AvatarStateUtil.GetVisibleSceneHash(gm), _sceneHash))
+                uint sceneHash = CoopRuntime.InSession ? AvatarStateUtil.GetVisibleSceneHash(gm) : 0u;
+                foreach (var view in Views) view?.Tick(gm, sceneHash);
+            }
+            catch (Exception) { ClearPose(); }
+        }
+
+        private void Tick(GameManager gm, uint localSceneHash)
+        {
+            try
+            {
+                if (!CoopEntityBalancePolicy.SameScene(localSceneHash, _sceneHash))
                 {
                     Hide();
                     return;
@@ -83,22 +124,22 @@ namespace InariOnline.Game.Coop
             catch (Exception) { Hide(); }
         }
 
-        private static void Create(GameManager gm, in PlayerSnapshot host)
+        private void Create(GameManager gm, in PlayerSnapshot player)
         {
+            string logTag = _playerId == 0 ? "[HostView]" : "[PlayerView]";
             GameObject root = null;
             try
             {
                 var src = gm.PlayerStateMachine;
                 if (src == null || src.gameObject == null) return;
-                var pos = new Vector3(host.PosX, host.PosY, src.transform.position.z);
+                var pos = new Vector3(player.PosX, player.PosY, src.transform.position.z);
                 root = UnityEngine.Object.Instantiate(src.gameObject, pos, src.transform.rotation);
-                root.name = "InariOnline_HostView";
+                root.name = $"InariOnline_View_P{_playerId}";
 
                 _customAnimator = AvatarProxyUtil.Prepare(root, out _sprite);
                 root.SetActive(false);
                 _root = root;
-                HostTransform = root.transform;
-                CoopLog.I("[HostView] 客人端已创建房主角色的显示镜像（快照权威姿态 + 平滑插值，不参与本地逻辑）");
+                CoopLog.I($"{logTag} 客人端已创建 P{_playerId} 的显示镜像");
             }
             catch (Exception ex)
             {
@@ -107,21 +148,17 @@ namespace InariOnline.Game.Coop
                     root.SetActive(false);
                     UnityEngine.Object.Destroy(root);
                 }
-                CoopLog.W("[HostView] 创建房主角色镜像失败：" + ex.GetType().Name + ": " + ex.Message);
+                CoopLog.W($"{logTag} 创建 P{_playerId} 的显示镜像失败：{ex.GetType().Name}: {ex.Message}");
                 _root = null;
-                HostTransform = null;
             }
         }
 
         public static void Destroy()
         {
             ClearPose();
-            try { if (_root != null) UnityEngine.Object.Destroy(_root); } catch (Exception) { }
-            _root = null;
-            HostTransform = null;
-            _sprite = null;
-            _customAnimator = null;
-            PlayerAvatarAnimator.Reset(ref _lastState, ref _lastClimbMode, ref _lastActionSeq);
+            foreach (var view in Views)
+                try { if (view?._root != null) UnityEngine.Object.Destroy(view._root); } catch (Exception) { }
+            Array.Clear(Views, 0, Views.Length);
         }
     }
 }

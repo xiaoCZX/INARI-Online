@@ -9,6 +9,34 @@ namespace InariOnline.Tests
 {
     public class SessionFlowTests
     {
+        [Theory]
+        [InlineData(null)]
+        [InlineData((byte)0)]
+        [InlineData((byte)1)]
+        [InlineData((byte)5)]
+        public void DefaultOrInvalidHostOptionsUseFourSlots(byte? configuredCapacity)
+        {
+            var network = new InMemoryPacketNetwork();
+            var options = configuredCapacity.HasValue ? new HostOptions { MaxPlayers = configuredCapacity.Value } : null;
+            var host = new HostSession(network.Host, new StubHostGame(), options);
+            Assert.Equal(4, new SessionRules().MaxPlayers);
+            Assert.Equal(4, host.Options.MaxPlayers);
+            Assert.Equal(4, host.Rules.MaxPlayers);
+            Assert.True(ProtocolValidation.IsValidRules(host.Rules));
+            host.Dispose();
+        }
+
+        [Theory]
+        [InlineData((byte)1, false)]
+        [InlineData((byte)2, true)]
+        [InlineData((byte)3, true)]
+        [InlineData((byte)4, true)]
+        [InlineData((byte)5, false)]
+        public void RulesValidateRoomCapacity(byte capacity, bool valid)
+        {
+            Assert.Equal(valid, ProtocolValidation.IsValidRules(new SessionRules { MaxPlayers = capacity }));
+        }
+
         [Fact]
         public void Join_With_Valid_Request_Enters_Lobby_And_Carries_Rules_And_Token()
         {
