@@ -48,7 +48,7 @@ namespace InariOnline.Tests
         {
             var writer = new PacketWriter();
             new SessionRules().Write(writer);
-            foreach (byte version in new byte[] { 22, 23, 25 })
+            foreach (byte version in new byte[] { 22, 23, 24, 26 })
             {
                 var reader = new PacketReader(writer.ToArray());
                 Assert.False(SessionRules.TryRead(ref reader, out _, version));

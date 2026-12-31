@@ -26,6 +26,7 @@ namespace InariOnline.Game.Coop
         public static Action<uint, byte> OnGuestEntityDespawned;
 
         private static readonly Dictionary<uint, EntitySnapshot> _hostEntities = new Dictionary<uint, EntitySnapshot>();
+        private static readonly Dictionary<uint, WeaktableCharacterInGameEntity> _hostKunaiAnchors = new Dictionary<uint, WeaktableCharacterInGameEntity>();
         private static readonly HashSet<uint> _hostSeenThisTick = new HashSet<uint>();
         private static int _lastLoggedHost = -1;
         private static int _lastLoggedGuest = -1;
@@ -38,6 +39,33 @@ namespace InariOnline.Game.Coop
         private static uint _guestSceneHash;
 
         public static int GuestPuppetCount => _puppets.Count;
+
+        internal static uint GetKunaiAnchorId(InGameEntity target, uint scene)
+        {
+            if (!(target is WeaktableCharacterInGameEntity entity) ||
+                !(entity is EnemyInGameEntity || entity is BossInGameEntity) || !IsCandidateInScene(entity, scene)) return 0;
+            if (CoopRuntime.Role == CoopNetRole.Host) return CoopRuntime.EntityIds.GetId(entity);
+            if (CoopRuntime.Role != CoopNetRole.Guest || _guestSceneHash != scene) return 0;
+
+            foreach (var kv in _puppets)
+                if (kv.Value.Puppet == entity && kv.Value.SceneHash == scene) return kv.Key;
+            return 0;
+        }
+
+        internal static WeaktableCharacterInGameEntity ResolveKunaiAnchor(uint id, uint scene, out bool gone)
+        {
+            WeaktableCharacterInGameEntity entity = null;
+            gone = false;
+            if (CoopRuntime.Role == CoopNetRole.Host) _hostKunaiAnchors.TryGetValue(id, out entity);
+            else if (CoopRuntime.Role == CoopNetRole.Guest && _guestSceneHash == scene)
+            {
+                gone = (_guestDead.TryGetValue(id, out bool dead) && dead) || _releasedPuppets.ContainsKey(id);
+                if (_puppets.TryGetValue(id, out var binding)) entity = binding.Puppet;
+            }
+            if (entity == null) return null;
+            gone |= entity.IsDead || !entity.gameObject.activeInHierarchy || !IsCandidateInScene(entity, scene);
+            return gone ? null : entity;
+        }
 
         private sealed class PuppetBinding
         {
@@ -70,6 +98,7 @@ namespace InariOnline.Game.Coop
             {
                 int before = dst.Count;
                 _hostSeenThisTick.Clear();
+                _hostKunaiAnchors.Clear();
                 var candidates = new List<EntitySnapshot>(128);
                 var candidateIds = new HashSet<uint>();
 
@@ -82,6 +111,7 @@ namespace InariOnline.Game.Coop
                     if (!candidateIds.Add(snap.EntityId)) continue;
                     candidates.Add(snap);
                     _hostSeenThisTick.Add(snap.EntityId);
+                    _hostKunaiAnchors[snap.EntityId] = enemy;
                 }
 
                 var bosses = UnityEngine.Object.FindObjectsByType<BossInGameEntity>(FindObjectsSortMode.None);
@@ -93,6 +123,7 @@ namespace InariOnline.Game.Coop
                     if (!candidateIds.Add(snap.EntityId)) continue;
                     candidates.Add(snap);
                     _hostSeenThisTick.Add(snap.EntityId);
+                    _hostKunaiAnchors[snap.EntityId] = boss;
                 }
 
                 var policyCandidates = new List<EntitySelectionCandidate>(candidates.Count);
@@ -131,6 +162,7 @@ namespace InariOnline.Game.Coop
                         {
                             uint id = gone[i];
                             _hostEntities.Remove(id);
+                            ShurikenFxRuntime.RemoveRemoteEntity(id);
                             try { OnHostEntityDespawned?.Invoke(id, 1); } catch (Exception) { }
                         }
                     }
@@ -186,6 +218,7 @@ namespace InariOnline.Game.Coop
             _guestEntities.Remove(msg.EntityId);
             _guestInfo.Remove(msg.EntityId);
             _guestDead.Remove(msg.EntityId);
+            ShurikenFxRuntime.RemoveRemoteEntity(msg.EntityId);
             DespawnPuppet(msg.EntityId);
             CoopLog.I($"[EntitySync] 客人收到实体销毁：#{msg.EntityId} 原因={msg.Reason}");
             try { OnGuestEntityDespawned?.Invoke(msg.EntityId, msg.Reason); } catch (Exception) { }
@@ -535,6 +568,7 @@ namespace InariOnline.Game.Coop
             ClearGuestState();
             _puppetBound.Clear();
             _hostEntities.Clear();
+            _hostKunaiAnchors.Clear();
             _hostSeenThisTick.Clear();
             HostEnemyCount = 0;
             HostBossCount = 0;

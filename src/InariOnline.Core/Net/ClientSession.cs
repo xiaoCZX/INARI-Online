@@ -223,25 +223,26 @@ namespace InariOnline.Core.Net
 
         public void SendShurikenFx(uint scene, ShurikenFxMsg fx)
         {
-            if (!ProtocolValidation.ValidateShurikenFx(fx) || !TryMakeCombatStamp(scene, out var stamp)) return;
+            if (!ProtocolValidation.ValidateShurikenFx(fx) ||
+                !TryMakeCombatStamp(scene, out var stamp, cleanup: fx.Kind == ShurikenFxMsg.Remove)) return;
             fx.Stamp = stamp;
             fx.Owner = LocalPlayerId;
             SendControl(fx.Encode());
         }
 
-        private bool TryMakeCombatStamp(uint scene, out CombatStamp stamp)
+        private bool TryMakeCombatStamp(uint scene, out CombatStamp stamp, bool cleanup = false)
         {
             stamp = default;
             if (State != SessionState.InGame || _combatRound == 0 || scene == 0 || scene != _combatScene ||
-                !TryGetHostTime(out var now)) return false;
+                (!TryGetHostTime(out var now) && !cleanup)) return false;
             stamp = new CombatStamp(_combatRound, _combatConnection, scene, _combatVisit, CombatPolicy.Next(ref _combatSequence), now);
             return true;
         }
 
-        private bool TryReceiveCombat(CombatStamp stamp, int lifetimeMs, ref uint lastSequence)
+        private bool TryReceiveCombat(CombatStamp stamp, int lifetimeMs, ref uint lastSequence, bool cleanup = false)
         {
             if (State != SessionState.InGame || !stamp.IsFor(_combatRound, _combatConnection, _combatScene, _combatVisit) ||
-                !TryGetHostTime(out var now) || !CombatPolicy.IsFresh(now, stamp.TimeMs, lifetimeMs) ||
+                (!cleanup && (!TryGetHostTime(out var now) || !CombatPolicy.IsFresh(now, stamp.TimeMs, lifetimeMs))) ||
                 (lastSequence != 0 && !CombatPolicy.IsNewer(stamp.Sequence, lastSequence))) return false;
             lastSequence = stamp.Sequence;
             return true;
@@ -401,8 +402,10 @@ namespace InariOnline.Core.Net
                 case MsgId.ShurikenFx:
                     if (ShurikenFxMsg.TryDecode(r, out var sfx))
                     {
-                        if (!ProtocolValidation.ValidateShurikenFx(sfx) || sfx.Owner > 3) { InvalidPackets++; break; }
-                        if (sfx.Owner != LocalPlayerId && TryReceiveCombat(sfx.Stamp, CombatPolicy.FxLifetimeMs, ref _lastFx))
+                        if (!ProtocolValidation.ValidateShurikenFx(sfx)) { InvalidPackets++; break; }
+                        // Ordered removals should still clear their ID after a clock stall or a stale pose.
+                        if (sfx.Owner != LocalPlayerId && TryReceiveCombat(sfx.Stamp, CombatPolicy.FxLifetimeMs, ref _lastFx,
+                            cleanup: sfx.Kind == ShurikenFxMsg.Remove))
                             ShurikenFxReceived?.Invoke(sfx);
                     }
                     else InvalidPackets++;

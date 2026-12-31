@@ -130,12 +130,27 @@ namespace InariOnline.Core.Protocol
 
         public static bool ValidateShurikenFx(ShurikenFxMsg msg)
         {
-            if (msg == null || msg.Kind > 1 || !AllFinite(msg.X, msg.Y, msg.Angle, msg.Speed, msg.Range, msg.EndX, msg.EndY) ||
-                !InWorld(msg.X, msg.Y)) return false;
-            if (msg.Kind == 0)
-                return Math.Abs(msg.Angle) <= 360f && msg.Speed >= 1f && msg.Speed <= CombatPolicy.FxMaxSpeed &&
-                    msg.Range > 0f && msg.Range <= CombatPolicy.FxMaxRange;
-            return InWorld(msg.EndX, msg.EndY) && CombatPolicy.Within(msg.X, msg.Y, msg.EndX, msg.EndY, CombatPolicy.FxMaxRange);
+            if (msg == null || msg.Kind > ShurikenFxMsg.Remove ||
+                !AllFinite(msg.X, msg.Y, msg.Z, msg.Angle, msg.Speed, msg.Range, msg.EndX, msg.EndY, msg.AnchorX, msg.AnchorY, msg.AnchorAngle) ||
+                !InWorld(msg.X, msg.Y) || Math.Abs(msg.Z) > MaxCoord || Math.Abs(msg.Angle) > 360f) return false;
+            if (msg.EntityId == 0)
+            {
+                if (msg.AnchorX != 0f || msg.AnchorY != 0f || msg.AnchorAngle != 0f) return false;
+            }
+            else if (msg.Kind != ShurikenFxMsg.Stick || Math.Abs(msg.AnchorAngle) > 360f ||
+                !CombatPolicy.Within(msg.AnchorX, msg.AnchorY, 0f, 0f, CombatPolicy.FxMaxAnchorOffset)) return false;
+
+            switch (msg.Kind)
+            {
+                case ShurikenFxMsg.Throw:
+                    return msg.VisualId != 0 && msg.Speed >= 1f && msg.Speed <= CombatPolicy.FxMaxSpeed &&
+                        msg.Range > 0f && msg.Range <= CombatPolicy.FxMaxRange;
+                case ShurikenFxMsg.Dash:
+                    return msg.VisualId == 0 && InWorld(msg.EndX, msg.EndY) &&
+                        CombatPolicy.Within(msg.X, msg.Y, msg.EndX, msg.EndY, CombatPolicy.FxMaxRange);
+                default:
+                    return msg.VisualId != 0;
+            }
         }
 
         public static bool ValidateAndClampRespawn(ref RespawnActivatedMsg msg)

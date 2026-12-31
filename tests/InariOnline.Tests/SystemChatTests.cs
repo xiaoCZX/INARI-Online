@@ -86,7 +86,7 @@ namespace InariOnline.Tests
         }
 
         [Fact]
-        public void V24_Client_Ignores_Notices_Before_Admission_And_Rejects_V23_Acceptance()
+        public void V25_Client_Ignores_Notices_Before_Admission_And_Rejects_V24_Acceptance()
         {
             var network = new InMemoryPacketNetwork();
             var endpoint = network.AddClient(1);
@@ -98,7 +98,7 @@ namespace InariOnline.Tests
             client.SystemChatReceived += _ => received++;
             var notice = new SystemChatMsg { Key = "chat.system.host_started" }.Encode();
             endpoint.InjectFromHost(PacketChannel.Control, notice);
-            var oldAccept = new JoinAcceptedMsg { ProtoVersion = 23, PlayerId = 1, Slot = 1 };
+            var oldAccept = new JoinAcceptedMsg { ProtoVersion = 24, PlayerId = 1, Slot = 1 };
             endpoint.InjectFromHost(PacketChannel.Control, oldAccept.Encode());
             endpoint.InjectFromHost(PacketChannel.Control, notice);
 

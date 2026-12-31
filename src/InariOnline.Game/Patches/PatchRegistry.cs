@@ -68,6 +68,9 @@ namespace InariOnline.Game.Patches
             new Descriptor { Name = "UIManager.CanOpenPauseMenu coop spectate pause (optional)", PatchType = typeof(Patch_UIManager_CanOpenPauseMenu_CoopSpectate), Required = false },
             new Descriptor { Name = "PlayerShurikenModule.CreateShuriken coop fx (optional)", PatchType = typeof(Patch_PlayerShurikenModule_CreateShuriken_CoopFx), Required = false },
             new Descriptor { Name = "ShurikenObject.Shoot coop fx (optional)", PatchType = typeof(Patch_ShurikenObject_Shoot_CoopFx), Required = false },
+            new Descriptor { Name = "ShurikenObject.OnHit coop fx (optional)", PatchType = typeof(Patch_ShurikenObject_OnHit_CoopFx), Required = false },
+            new Descriptor { Name = "ShurikenObject.DetachFromWorld coop fx (optional)", PatchType = typeof(Patch_ShurikenObject_DetachFromWorld_CoopFx), Required = false },
+            new Descriptor { Name = "ShurikenObject.OnDisable coop fx (optional)", PatchType = typeof(Patch_ShurikenObject_OnDisable_CoopFx), Required = false },
             new Descriptor { Name = "PlayerShurikenModule.ShurikenTeleport coop fx (optional)", PatchType = typeof(Patch_PlayerShurikenModule_ShurikenTeleport_CoopFx), Required = false },
         };
 

@@ -317,32 +317,45 @@ namespace InariOnline.Core.Protocol
         }
     }
 
-    /// <summary>
-    /// 苦无/苦无闪现视觉特效同步（供其他玩家看到）：Kind=0 投掷苦无（X/Y 起点, Angle 角度, Speed 速度, Range 射程），
-    /// Kind=1 苦无闪现（X/Y 起点, EndX/EndY 终点）。Owner 由房主按连接身份重写。
-    /// </summary>
+    /// <summary>苦无纯视觉事件。VisualId 按投掷者区分，EntityId 使用房主快照编号。</summary>
     public sealed class ShurikenFxMsg
     {
+        public const byte Throw = 0, Dash = 1, Stick = 2, Remove = 3;
+
         public CombatStamp Stamp;
         public byte Owner, Kind;
         public float X, Y, Angle, Speed, Range, EndX, EndY;
+        public ulong VisualId;
+        public uint EntityId;
+        public float Z, AnchorX, AnchorY, AnchorAngle;
+
         public byte[] Encode()
         {
-            var w = new PacketWriter(56);
+            var w = new PacketWriter(83);
             w.WriteByte((byte)MsgId.ShurikenFx); w.WriteByte(Owner); w.WriteByte(Kind);
             Stamp.Write(w);
             w.WriteFloat(X); w.WriteFloat(Y); w.WriteFloat(Angle); w.WriteFloat(Speed); w.WriteFloat(Range); w.WriteFloat(EndX); w.WriteFloat(EndY);
+            w.WriteULong(VisualId); w.WriteUInt(EntityId);
+            w.WriteFloat(Z); w.WriteFloat(AnchorX); w.WriteFloat(AnchorY); w.WriteFloat(AnchorAngle);
             return w.ToArray();
         }
+
         public static bool TryDecode(PacketReader r, out ShurikenFxMsg m)
         {
             m = null;
-            if (!r.TryReadByte(out var owner) || !ProtocolValidation.IsPlayerId(owner) || !r.TryReadByte(out var kind) || kind > 1 ||
+            if (!r.TryReadByte(out var owner) || !ProtocolValidation.IsPlayerId(owner) || !r.TryReadByte(out var kind) || kind > Remove ||
                 !CombatStamp.TryRead(ref r, out var stamp) ||
                 !r.TryReadFloat(out var x) || !r.TryReadFloat(out var y) ||
                 !r.TryReadFloat(out var angle) || !r.TryReadFloat(out var speed) || !r.TryReadFloat(out var range) ||
-                !r.TryReadFloat(out var ex) || !r.TryReadFloat(out var ey) || !r.IsAtEnd) return false;
-            m = new ShurikenFxMsg { Stamp = stamp, Owner = owner, Kind = kind, X = x, Y = y, Angle = angle, Speed = speed, Range = range, EndX = ex, EndY = ey };
+                !r.TryReadFloat(out var ex) || !r.TryReadFloat(out var ey) ||
+                !r.TryReadULong(out var id) || !r.TryReadUInt(out var entityId) ||
+                !r.TryReadFloat(out var z) || !r.TryReadFloat(out var ax) || !r.TryReadFloat(out var ay) ||
+                !r.TryReadFloat(out var aa) || !r.IsAtEnd) return false;
+            m = new ShurikenFxMsg
+            {
+                Stamp = stamp, Owner = owner, Kind = kind, X = x, Y = y, Angle = angle, Speed = speed, Range = range,
+                EndX = ex, EndY = ey, VisualId = id, EntityId = entityId, Z = z, AnchorX = ax, AnchorY = ay, AnchorAngle = aa
+            };
             return true;
         }
     }

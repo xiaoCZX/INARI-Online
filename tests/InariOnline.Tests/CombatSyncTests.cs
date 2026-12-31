@@ -384,10 +384,11 @@ namespace InariOnline.Tests
             };
 
             Assert.True(c.Session.SendCombatAttack(Scene, Teleport(12f, 2f)));
-            c.Session.SendShurikenFx(Scene, new ShurikenFxMsg { X = 1f, Y = 2f, Speed = 95f, Range = 15f });
+            c.Session.SendShurikenFx(Scene, new ShurikenFxMsg { VisualId = 1, X = 1f, Y = 2f, Speed = 95f, Range = 15f });
             Assert.True(c.Session.SendCombatAttack(Scene, Teleport(12f, 12f)));
             h.Network.DeliverAll();
             Assert.Empty(received);
+            c.Session.SendShurikenFx(Scene, new ShurikenFxMsg { Kind = ShurikenFxMsg.Remove, VisualId = 1 });
             Assert.True(c.Session.SendCombatAttack(Scene, Teleport(12f, 2f)));
             Assert.True(c.Session.SendCombatAttack(Scene, Teleport(12f, 2f)));
             h.Network.DeliverAll();
