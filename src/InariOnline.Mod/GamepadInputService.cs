@@ -27,6 +27,7 @@ namespace InariOnline.Mod
         private readonly GamepadRepeatState _repeat = new GamepadRepeatState();
         private readonly Dictionary<Gamepad, PadState> _pads = new Dictionary<Gamepad, PadState>();
         private readonly PropertyInfo _nativeDeviceProperty;
+        private readonly PropertyInfo _nativeGamepadProperty;
 
         private ActiveInputDeviceModel _device = new ActiveInputDeviceModel();
         private Gamepad _lastUsedPad;
@@ -45,15 +46,9 @@ namespace InariOnline.Mod
         public InputDeviceKind CurrentDevice => _device.CurrentDevice;
         public bool IsGamepadActive => _device.IsGamepadActive;
         public bool IsGamepadUiActive => _enabled && _focused && !_faulted && IsGamepadActive && HasGamepad;
-        public bool HasGamepad
-        {
-            get
-            {
-                foreach (var pad in Gamepad.all)
-                    if (pad.enabled) return true;
-                return false;
-            }
-        }
+        public bool HasGamepad => ActivePad != null;
+        public GamepadDeviceFamily GamepadFamily => ActivePadState?.Family ?? GamepadDeviceFamily.Generic;
+        public string GamepadName => ActivePadState?.Name;
         public int ConflictCount { get; private set; }
         public GamepadBindings Bindings { get; private set; }
         public GamepadDirection? Direction { get; private set; }
@@ -68,7 +63,11 @@ namespace InariOnline.Mod
             _gamepadTextInputOpen = gamepadTextInputOpen;
             _canUseAction = canUseAction;
             _focused = Application.isFocused;
-            try { _nativeDeviceProperty = typeof(InputManager).GetProperty("CurrentUsedDeviceType"); }
+            try
+            {
+                _nativeDeviceProperty = typeof(InputManager).GetProperty("CurrentUsedDeviceType");
+                _nativeGamepadProperty = typeof(InputManager).GetProperty("LastUsedGamepad");
+            }
             catch (Exception) { _nativeDeviceUnavailable = true; }
             RefreshBindings();
 
@@ -90,16 +89,24 @@ namespace InariOnline.Mod
         public bool IsDown(GamepadBinding binding) =>
             _enabled && _focused && !_faulted && binding != null && ActivePadState is PadState pad && binding.IsDown(pad.IsButtonDown);
 
-        public string ButtonLabel(GamepadButton button) => ActivePadState?.ButtonLabel(button) ?? button.ToString();
+        public string ButtonLabel(GamepadButton button) => GamepadButtonLabels.GetLabel(GamepadFamily, button);
 
-        private PadState ActivePadState
+        private PadState ActivePadState => ActivePad is Gamepad pad ? GetPadState(pad) : null;
+
+        private Gamepad ActivePad
         {
             get
             {
-                var pad = _lastUsedPad ?? Gamepad.current;
-                return pad != null && pad.added && pad.enabled ? GetPadState(pad) : null;
+                if (IsAvailable(_lastUsedPad)) return _lastUsedPad;
+                var current = Gamepad.current;
+                if (IsAvailable(current)) return current;
+                foreach (var pad in Gamepad.all)
+                    if (IsAvailable(pad)) return pad;
+                return null;
             }
         }
+
+        private static bool IsAvailable(Gamepad pad) => pad != null && pad.added && pad.enabled;
 
         public void Poll(bool virtualKeyboardOpen)
         {
@@ -195,6 +202,8 @@ namespace InariOnline.Mod
                     "MouseKeyboard" or "KeyboardMouse" => InputDeviceKind.KeyboardMouse,
                     _ => InputDeviceKind.Unknown
                 });
+                if (nativeDevice == "Gamepad" && _nativeGamepadProperty?.GetValue(game.InputManager) is Gamepad pad && IsAvailable(pad))
+                    _lastUsedPad = pad;
             }
             catch (Exception) { _nativeDeviceUnavailable = true; }
         }
@@ -213,7 +222,7 @@ namespace InariOnline.Mod
             try
             {
                 bool stateEvent = eventPtr.IsA<StateEvent>() || eventPtr.IsA<DeltaStateEvent>();
-                if (device is Gamepad gamepad && stateEvent)
+                if (device is Gamepad gamepad && stateEvent && IsAvailable(gamepad))
                 {
                     RefreshBindings();
                     var pad = GetPadState(gamepad);
@@ -222,6 +231,8 @@ namespace InariOnline.Mod
                     {
                         if (_lastUsedPad != gamepad)
                         {
+                            // A new press can switch pads. Holds from before the switch must rearm.
+                            pad.ResetGestures(Bindings, newlyPressed);
                             _repeat.Reset();
                             _pendingTextButtons = 0;
                         }
@@ -229,7 +240,7 @@ namespace InariOnline.Mod
                         RecordActivity(InputActivity.GamepadActivity);
                     }
 
-                    if (_enabled && _focused && ReferenceEquals(pad, ActivePadState))
+                    if (_enabled && _focused && ReferenceEquals(gamepad, ActivePad))
                     {
                         SampleGestures(pad, newlyPressed, ToMilliseconds(eventPtr.time));
                         if (_gamepadTextInputOpen()) _pendingTextButtons |= newlyPressed;
@@ -374,6 +385,8 @@ namespace InariOnline.Mod
             private Vector2 _lastActiveLeftStick;
             private Vector2 _lastActiveRightStick;
 
+            public GamepadDeviceFamily Family { get; }
+            public string Name { get; }
             public GamepadGestureState[] Gestures { get; } = new GamepadGestureState[Actions.Length];
             public Func<GamepadButton, bool> IsButtonDown { get; }
             public Vector2 LeftStick { get; private set; }
@@ -386,29 +399,33 @@ namespace InariOnline.Mod
             public PadState(Gamepad gamepad, GamepadBindings bindings)
             {
                 _gamepad = gamepad;
+                var description = gamepad.description;
+                Family = GamepadDeviceFamilyDetector.Detect(gamepad.layout, description.manufacturer, description.product,
+                    gamepad.displayName, gamepad.name, gamepad.GetType().Name, description.interfaceName);
+                Name = string.IsNullOrWhiteSpace(description.product) ? gamepad.displayName : description.product;
+                if (string.IsNullOrWhiteSpace(Name)) Name = gamepad.name;
                 IsButtonDown = button => (_pressedButtons & Bit(button)) != 0;
                 foreach (var button in Buttons)
                 {
                     var control = GetControl(gamepad, button);
                     _buttons[(int)button] = control;
-                    SetButton(button, control, control.ReadValue());
+                    if (control != null) SetButton(button, control, control.ReadValue());
                 }
-                _lastActiveLeftStick = LeftStick = gamepad.leftStick.ReadValue();
-                _lastActiveRightStick = _rightStick = gamepad.rightStick.ReadValue();
+                _lastActiveLeftStick = LeftStick = gamepad.leftStick?.ReadValue() ?? Vector2.zero;
+                _lastActiveRightStick = _rightStick = gamepad.rightStick?.ReadValue() ?? Vector2.zero;
                 foreach (var action in Actions) Gestures[(int)action] = new GamepadGestureState();
                 ResetGestures(bindings);
             }
 
-            public void ResetGestures(GamepadBindings bindings)
+            public void ResetGestures(GamepadBindings bindings, uint newlyPressed = 0)
             {
+                uint heldButtons = _pressedButtons & ~newlyPressed;
                 foreach (var action in Actions)
-                    Gestures[(int)action].Reset(bindings.GetBinding(action)?.IsDown(IsButtonDown) == true);
-            }
-
-            public string ButtonLabel(GamepadButton button)
-            {
-                var control = _buttons[(int)button];
-                return string.IsNullOrEmpty(control.shortDisplayName) ? control.displayName : control.shortDisplayName;
+                {
+                    var binding = bindings.GetBinding(action);
+                    uint mask = binding == null ? 0 : Mask(binding);
+                    Gestures[(int)action].Reset(mask != 0 && (heldButtons & mask) == mask);
+                }
             }
 
             public bool Observe(InputEventPtr eventPtr, out uint newlyPressed)
@@ -417,7 +434,7 @@ namespace InariOnline.Mod
                 foreach (var button in Buttons)
                 {
                     var control = _buttons[(int)button];
-                    if (control.ReadValueFromEvent(eventPtr, out float value)) SetButton(button, control, value);
+                    if (control != null && control.ReadValueFromEvent(eventPtr, out float value)) SetButton(button, control, value);
                 }
                 newlyPressed = _pressedButtons & ~previous;
                 LeftStick = ReadStick(_gamepad.leftStick, eventPtr, LeftStick);
@@ -442,7 +459,7 @@ namespace InariOnline.Mod
                 if (_capturedButtons != 0)
                 {
                     foreach (var button in Buttons)
-                        if ((_capturedButtons & Bit(button)) != 0) _buttons[(int)button].ResetToDefaultStateInEvent(eventPtr);
+                        if ((_capturedButtons & Bit(button)) != 0) _buttons[(int)button]?.ResetToDefaultStateInEvent(eventPtr);
                     _capturedButtons &= _engagedButtons;
                 }
                 if (_capturedLeftStick) ResetStick(_gamepad.leftStick, eventPtr);
@@ -463,9 +480,10 @@ namespace InariOnline.Mod
 
             private static Vector2 ReadStick(StickControl stick, InputEventPtr eventPtr, Vector2 previous)
             {
+                if (stick == null) return Vector2.zero;
                 if (stick.ReadValueFromEvent(eventPtr, out Vector2 value)) return value;
-                if (stick.x.ReadValueFromEvent(eventPtr, out float x)) previous.x = x;
-                if (stick.y.ReadValueFromEvent(eventPtr, out float y)) previous.y = y;
+                if (stick.x != null && stick.x.ReadValueFromEvent(eventPtr, out float x)) previous.x = x;
+                if (stick.y != null && stick.y.ReadValueFromEvent(eventPtr, out float y)) previous.y = y;
                 return previous;
             }
 
@@ -485,9 +503,9 @@ namespace InariOnline.Mod
 
             private static void ResetStick(StickControl stick, InputEventPtr eventPtr)
             {
-                if (stick.ResetToDefaultStateInEvent(eventPtr)) return;
-                stick.x.ResetToDefaultStateInEvent(eventPtr);
-                stick.y.ResetToDefaultStateInEvent(eventPtr);
+                if (stick == null || stick.ResetToDefaultStateInEvent(eventPtr)) return;
+                stick.x?.ResetToDefaultStateInEvent(eventPtr);
+                stick.y?.ResetToDefaultStateInEvent(eventPtr);
             }
 
             private static ButtonControl GetControl(Gamepad pad, GamepadButton button) => button switch
@@ -500,10 +518,10 @@ namespace InariOnline.Mod
                 GamepadButton.RightShoulder => pad.rightShoulder,
                 GamepadButton.LeftStickClick => pad.leftStickButton,
                 GamepadButton.RightStickClick => pad.rightStickButton,
-                GamepadButton.DpadUp => pad.dpad.up,
-                GamepadButton.DpadDown => pad.dpad.down,
-                GamepadButton.DpadLeft => pad.dpad.left,
-                GamepadButton.DpadRight => pad.dpad.right,
+                GamepadButton.DpadUp => pad.dpad?.up,
+                GamepadButton.DpadDown => pad.dpad?.down,
+                GamepadButton.DpadLeft => pad.dpad?.left,
+                GamepadButton.DpadRight => pad.dpad?.right,
                 GamepadButton.Start => pad.startButton,
                 GamepadButton.Select => pad.selectButton,
                 GamepadButton.LeftTrigger => pad.leftTrigger,
