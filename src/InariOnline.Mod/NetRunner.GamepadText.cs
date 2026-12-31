@@ -17,8 +17,6 @@ namespace InariOnline.Mod
         private readonly SteamGamepadTextInput _steamTextInput = new SteamGamepadTextInput();
         private GamepadTextEditor _textEditor;
         private GamepadVirtualKeyboard _virtualKeyboard;
-        private Keyboard _textInputKeyboard;
-        private char _pendingHighSurrogate;
         private GUIStyle _textPreviewStyle;
 
         private bool GamepadTextInputOpen => _steamTextInput.IsPending || _virtualKeyboard != null;
@@ -27,11 +25,12 @@ namespace InariOnline.Mod
 
         private void OpenTextInput(string text = null)
         {
-            // Both physical and on-screen keyboards edit this draft. The prompt commits it only on submit.
-            _textEditor = new GamepadTextEditor(PasswordTextInput ? PasswordTextLimit : UnmaskedTextLimit, text);
-            SyncTextInputKeyboard();
+            int max = PasswordTextInput ? PasswordTextLimit : UnmaskedTextLimit;
+            _textEditor = new GamepadTextEditor(max, GamepadTextEditor.NormalizeSingleLine(text, max, NumericTextInput));
+            _ignoreTextKeysFrame = Time.frameCount;
             if (GamepadInput?.IsGamepadUiActive == true) BeginGamepadTextInput();
             else ResetTextInputNavigation();
+            SyncTextInputKeyboard();
         }
 
         private void CloseTextInput()
@@ -39,8 +38,7 @@ namespace InariOnline.Mod
             _steamTextInput.Cancel();
             _virtualKeyboard = null;
             _textEditor = null;
-            _pendingHighSurrogate = '\0';
-            SyncTextInputKeyboard();
+            ReleaseKeyboardTextFocus();
             ResetTextInputNavigation();
         }
 
@@ -51,59 +49,45 @@ namespace InariOnline.Mod
             GamepadInput?.SyncGate();
         }
 
-        private void SyncTextInputKeyboard()
+        private void HandleGamepadTextKeyboard(Keyboard keyboard)
         {
-            Keyboard keyboard = TextInputOpen ? Keyboard.current : null;
-            if (ReferenceEquals(_textInputKeyboard, keyboard)) return;
-            if (_textInputKeyboard != null) _textInputKeyboard.onTextInput -= OnTextInput;
-            _pendingHighSurrogate = '\0';
-            _textInputKeyboard = keyboard;
-            if (keyboard != null) keyboard.onTextInput += OnTextInput;
-        }
-
-        private void OnTextInput(char character)
-        {
-            if (!TextInputOpen || _steamTextInput.IsPending ||
-                !GamepadTextEditor.AcceptsSingleLineCharacter(character, NumericTextInput)) return;
-
-            if (char.IsHighSurrogate(character))
-            {
-                _pendingHighSurrogate = character;
-                return;
-            }
-            if (char.IsLowSurrogate(character))
-            {
-                if (_pendingHighSurrogate != '\0') _textEditor.Insert(new string(new[] { _pendingHighSurrogate, character }));
-            }
-            else _textEditor.Insert(character.ToString());
-            _pendingHighSurrogate = '\0';
-        }
-
-        private void HandleTextInputUpdate(Keyboard keyboard)
-        {
+            if (Time.frameCount == _ignoreTextKeysFrame) return;
             if (keyboard.escapeKey.wasPressedThisFrame)
             {
                 CancelTextInput();
                 return;
             }
-            if (_steamTextInput.IsPending) return;
+            if (_virtualKeyboard == null) return;
 
-            if (NumericTextInput && keyboard.ctrlKey.isPressed && keyboard.vKey.wasPressedThisFrame)
-                ReplaceTextInput(GUIUtility.systemCopyBuffer);
-            if (keyboard.backspaceKey.wasPressedThisFrame) _textEditor.Backspace();
-            if (_virtualKeyboard != null)
-            {
-                if (keyboard.leftArrowKey.wasPressedThisFrame) _textEditor.MoveCaret(-1);
-                if (keyboard.rightArrowKey.wasPressedThisFrame) _textEditor.MoveCaret(1);
-                if (keyboard.deleteKey.wasPressedThisFrame) _textEditor.Delete();
-            }
+            if (PastePressed(keyboard))
+                _textEditor.Insert(GamepadTextEditor.NormalizeSingleLine(GUIUtility.systemCopyBuffer,
+                    _textEditor.MaxLength - _textEditor.Text.Length, NumericTextInput));
+            if (RepeatBackspace(_backspaceRepeat, keyboard)) _textEditor.Backspace();
+            if (keyboard.leftArrowKey.wasPressedThisFrame) _textEditor.MoveCaret(-1);
+            if (keyboard.rightArrowKey.wasPressedThisFrame) _textEditor.MoveCaret(1);
+            if (keyboard.deleteKey.wasPressedThisFrame) _textEditor.Delete();
             if (keyboard.enterKey.wasPressedThisFrame || keyboard.numpadEnterKey.wasPressedThisFrame)
                 SubmitTextInput();
         }
 
+        private void OnVirtualKeyboardText(char character)
+        {
+            // The built-in keyboard has no IMGUI field. Preserve physical typing while it is open.
+            if (_virtualKeyboard == null || !TextWindowActive || Time.frameCount == _ignoreTextKeysFrame ||
+                !GamepadTextEditor.AcceptsSingleLineCharacter(character, NumericTextInput)) return;
+            if (char.IsHighSurrogate(character))
+            {
+                _virtualHighSurrogate = character;
+                return;
+            }
+            if (!char.IsLowSurrogate(character)) _textEditor.Insert(character.ToString());
+            else if (_virtualHighSurrogate != '\0') _textEditor.Insert(new string(new[] { _virtualHighSurrogate, character }));
+            _virtualHighSurrogate = '\0';
+        }
+
         private void BeginGamepadTextInput()
         {
-            _pendingHighSurrogate = '\0';
+            ReleaseKeyboardTextFocus();
             if (_steamTextInput.TryOpen(SteamTextDescription(), _textEditor.Text, _textEditor.MaxLength, PasswordTextInput))
                 ResetTextInputNavigation();
             else OpenVirtualKeyboard();
@@ -136,6 +120,7 @@ namespace InariOnline.Mod
         {
             _steamTextInput.Cancel();
             _virtualKeyboard = new GamepadVirtualKeyboard(numericOnly: NumericTextInput, wrap: true);
+            SyncTextInputKeyboard();
             ResetTextInputNavigation();
         }
 
@@ -176,11 +161,12 @@ namespace InariOnline.Mod
         {
             int max = _textEditor.MaxLength;
             _textEditor = new GamepadTextEditor(max, GamepadTextEditor.NormalizeSingleLine(text, max, NumericTextInput));
-            _pendingHighSurrogate = '\0';
+            _virtualHighSurrogate = '\0';
         }
 
         private void SubmitTextInput()
         {
+            if (!TextWindowActive) return;
             if (_promptActive) SubmitPrompt();
             else if (_chatInputActive) SendChatInput();
         }
@@ -219,12 +205,22 @@ namespace InariOnline.Mod
             GUI.color = color;
             GUI.ModalWindow(GamepadTextWindowId, window, _ =>
             {
-                // Physical keys already reach the editor through Input System.
+                // The virtual keyboard's physical key shortcuts go through Input System.
                 if (Event.current.isKey) Event.current.Use();
                 float y = padding;
                 font.DrawWrapped(padding, y, title, scale, width, PixelTheme.ColGold);
                 y += titleHeight + gap;
-                DrawTextPreview(new Rect(padding, y, width, inputHeight), scale);
+                var inputRect = new Rect(padding, y, width, inputHeight);
+                DrawTextPreview(inputRect, scale);
+                if (keyboard != null && Event.current.type == EventType.MouseDown && Event.current.button == 0 &&
+                    inputRect.Contains(Event.current.mousePosition))
+                {
+                    Event.current.Use();
+                    _virtualKeyboard = null;
+                    SyncTextInputKeyboard();
+                    ResetTextInputNavigation();
+                    return;
+                }
                 y += inputHeight + gap;
                 if (keyboard == null)
                 {
@@ -248,7 +244,7 @@ namespace InariOnline.Mod
             };
             var style = _textPreviewStyle;
             style.normal.textColor = PixelTheme.ColText;
-            style.font = _theme.TextField.font;
+            style.font = _theme.Text.SystemFont;
             style.fontSize = 12 * scale;
             string shown = _textEditor.GetDisplayText(PasswordTextInput);
             float leftPadding = Mathf.Min(8f * U, rect.width / 4f);

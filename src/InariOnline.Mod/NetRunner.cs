@@ -86,11 +86,23 @@ namespace InariOnline.Mod
 
         private void OnEnable()
         {
+            _textWindowFocused = Application.isFocused;
             GamepadInput = new GamepadInputService(InariOnlinePlugin.Cfg, InariOnlinePlugin.Log,
                 () => GamepadPanelOpen, () => TextInputOpen, () => GamepadTextInputOpen, CanUseGamepadAction);
         }
 
-        private void OnApplicationFocus(bool focused) => GamepadInput?.SetFocused(focused);
+        private void OnApplicationFocus(bool focused)
+        {
+            _textWindowFocused = focused;
+            SyncTextWindowFocus();
+        }
+
+        private void OnApplicationPause(bool paused)
+        {
+            if (_textWindowPaused == paused) return;
+            _textWindowPaused = paused;
+            SyncTextWindowFocus();
+        }
 
         private void Start()
         {
@@ -262,7 +274,7 @@ namespace InariOnline.Mod
             if (_showOverlay && _diagRect.Contains(p)) return true;
             for (int i = 0; i < _gatherHitRects.Count; i++)
                 if (_gatherHitRects[i].Contains(p)) return true;
-            if (_f8Mode == 2) return false; // 留言板穿透：无边框/背景，不拦截鼠标
+            if (_f8Mode == 2) return _chatEntryRect.Contains(p); // 留言历史区域保持鼠标穿透
             if (_f8Mode == 1 && _lobbyRect.Contains(p)) return true;
             if (_f8Mode == 3 && _settingsRect.Contains(p)) return true;
             return false;
@@ -334,15 +346,18 @@ namespace InariOnline.Mod
             bool textWasOpen = TextInputOpen;
             if (_showFriendList && !ShowingFriends) CloseFriendList();
             GamepadInput?.Poll(_virtualKeyboard != null);
-            bool steamTextFinished = UpdateSteamTextInput();
+            bool steamTextFinished = TextWindowActive && UpdateSteamTextInput();
             var kb = Keyboard.current;
             SyncTextInputKeyboard();
-            if (kb != null && !steamTextFinished)
+            if (kb != null && TextWindowActive && !steamTextFinished)
             {
-                if (!GamepadTextInputOpen && kb.f9Key.wasPressedThisFrame) ToggleDiagnostics();
-                if (TextInputOpen) HandleTextInputUpdate(kb);
+                if (TextInputOpen)
+                {
+                    if (GamepadTextInputOpen) HandleGamepadTextKeyboard(kb);
+                }
                 else
                 {
+                    if (kb.f9Key.wasPressedThisFrame) ToggleDiagnostics();
                     if (kb.f8Key.wasPressedThisFrame) CycleF8();
                     if (kb.tKey.wasPressedThisFrame) OpenChatInput();
                     // Q 快捷键：收到召集时 Q = 同意前往；自己在 BOSS 战中时 Q = 发起召集（F8 面板/设置页/聊天输入时无效）
@@ -356,7 +371,7 @@ namespace InariOnline.Mod
                 }
             }
 
-            if (!steamTextFinished && TextInputOpen == textWasOpen) HandleGamepadHotkeys();
+            if (TextWindowActive && !steamTextFinished && TextInputOpen == textWasOpen) HandleGamepadHotkeys();
             GamepadInput?.SyncGate();
             OnlineRuntime.Poll();
             if (InariOnlinePlugin.State.OnlineEntryAvailable) UpdateCloneExperiment(kb);
@@ -510,6 +525,7 @@ namespace InariOnline.Mod
 
         private void SetF8Mode(int mode)
         {
+            if (mode != 2) CloseChatInput();
             _f8Mode = mode;
             _diagnosticsInFront = false;
             _visibleFocus = default;
@@ -633,15 +649,12 @@ namespace InariOnline.Mod
                 t.Text.DrawWrapped(innerX, cy, title, PanelScale, innerW, PixelTheme.ColGold);
                 cy += titleH + 8f * u;
                 var inputRect = new Rect(innerX, cy, innerW, lineH + 14f * u);
-                GUI.Box(inputRect, GUIContent.none, t.Box);
+                if (!DrawKeyboardTextInput(inputRect, PanelScale, new Vector2(x, y))) return;
                 if (GamepadInput?.IsGamepadUiActive == true) DrawFocusOutline(inputRect);
-                string shown = _textEditor.GetDisplayText(PasswordTextInput);
-                bool caret = ((int)(Time.unscaledTime * 2f) & 1) == 0;
-                t.Text.DrawSingle(innerX + 10f * u, cy + 7f * u, shown + (caret ? "_" : ""), PanelScale, PixelTheme.ColText, innerW - 20f * u);
                 cy += lineH + 22f * u;
                 t.Text.DrawWrapped(innerX, cy, hint, PanelScale, innerW, PixelTheme.ColMuted);
                 cy += hintH + 8f * u;
-                if (Button(new Rect(innerX, cy, buttonW, buttonH), confirm)) SubmitPrompt();
+                if (Button(new Rect(innerX, cy, buttonW, buttonH), confirm)) SubmitTextInput();
                 if (Button(new Rect(innerX + buttonW + 8f * u, cy, buttonW, buttonH), cancel)) ClosePrompt();
             }, GUIContent.none, t.Window);
         }
@@ -662,8 +675,11 @@ namespace InariOnline.Mod
 
         // ------------------------------------------------------------------ 留言板（无边框/无背景；T 输入）
 
+        private Rect _chatEntryRect;
+
         private void DrawChatBoard()
         {
+            _chatEntryRect = default;
             if (_f8Mode != 2 && !_chatInputActive) return;
             var t = _theme;
             float cu = ChatScale / 2f; // 留言板整体随字号等比缩放
@@ -674,11 +690,12 @@ namespace InariOnline.Mod
             float inputBoxH = chatLine + 24f * cu;
             float inputW = width - 28f * cu;
             bool editing = _chatInputActive && !GamepadTextInputOpen;
+            bool canOpen = _f8Mode == 2 && !TextInputOpen;
             string hint = editing ? GamepadPromptHint(Localization.T("chat.input_keys"))
                 : ActiveGamepadPanel == GamepadPanel.Chat && GamepadInput?.IsGamepadUiActive == true
                     ? Localization.T("input.gamepad_text_chat", BindingHint(GamepadAction.Confirm)) : string.Empty;
             float hintH = hint.Length > 0 ? t.Text.MeasureHeight(hint, ChatScale, inputW) : 0f;
-            float bottom = Screen.height - hintH - (editing ? inputBoxH + 70f * cu : 46f * cu);
+            float bottom = Screen.height - hintH - (editing || canOpen ? inputBoxH + 70f * cu : 46f * cu);
             float availH = Mathf.Max(60f, bottom - top);
             var entries = OnlineRuntime.GetChatEntries(); // 60 秒留存、最多 20 条，旧→新
 
@@ -711,11 +728,19 @@ namespace InariOnline.Mod
             if (editing)
             {
                 float iy = bottom + 8f;
-                GUI.Box(new Rect(x, iy, width, inputBoxH), GUIContent.none, t.Box);
-                string caret = ((int)(Time.unscaledTime * 2f) % 2 == 0) ? "|" : " ";
-                float textY = iy + Mathf.Max(4f, (inputBoxH - chatLine) * 0.5f);
-                t.Text.DrawSingle(x + 14f * cu, textY, Localization.T("chat.input", _textEditor.Text + caret), ChatScale, PixelTheme.ColText, inputW);
+                if (!DrawKeyboardTextInput(new Rect(x, iy, width, inputBoxH), ChatScale)) return;
                 t.Text.DrawWrapped(x + 14f * cu, iy + inputBoxH + 8f * cu, hint, ChatScale, inputW, PixelTheme.ColMuted);
+            }
+            else if (canOpen)
+            {
+                string label = Localization.T("chat.input", "T");
+                float buttonW = Mathf.Min(width, t.Text.MeasureWidth(label, ChatScale) + 36f * cu);
+                _chatEntryRect = new Rect(x, bottom + 8f, buttonW, inputBoxH);
+                bool clicked = GUI.Button(_chatEntryRect, GUIContent.none, t.Button);
+                DrawCentered(_chatEntryRect, label, ChatScale, PixelTheme.ColText, 8f * cu);
+                if (clicked && TextWindowActive) OpenChatInput();
+                if (hintH > 0f)
+                    t.Text.DrawWrapped(x + 14f * cu, _chatEntryRect.yMax + 8f * cu, hint, ChatScale, inputW, PixelTheme.ColMuted);
             }
             else if (hintH > 0f)
                 t.Text.DrawWrapped(x + 14f * cu, bottom + 8f * cu, hint, ChatScale, inputW, PixelTheme.ColMuted);

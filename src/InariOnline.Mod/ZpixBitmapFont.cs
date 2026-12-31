@@ -281,6 +281,8 @@ namespace InariOnline.Mod
             finally { GUI.color = saved; }
         }
 
+        internal Font SystemFont => GetSystemStyle(1, wrap: false).font;
+
         private GUIStyle GetSystemStyle(int scale, bool wrap)
         {
             if (_systemStyle == null)
