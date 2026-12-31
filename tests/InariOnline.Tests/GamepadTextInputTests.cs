@@ -46,6 +46,21 @@ namespace InariOnline.Tests
             Assert.Equal(expected, GamepadTextEditor.NormalizeSingleLine(input, maxLength));
         }
 
+        [Theory]
+        [InlineData("甲乙語丙")]
+        [InlineData("甲乙丙\U0001F642丁")]
+        public void Over_Limit_Field_Edits_Keep_The_Previous_Draft(string text)
+        {
+            var editor = new GamepadTextEditor(3, "甲乙丙");
+            editor.SetCaret(2);
+
+            Assert.False(editor.TryReplaceSingleLine(text));
+            Assert.Equal("甲乙丙", editor.Text);
+            Assert.Equal(2, editor.CaretIndex);
+            Assert.True(editor.TryReplaceSingleLine("甲\r\n한丙"));
+            Assert.Equal("甲한丙", editor.Text);
+        }
+
         private static GamepadKeyboardResult Press(GamepadVirtualKeyboard keyboard, GamepadTextEditor editor,
             GamepadVirtualKeyKind kind, char character = '\0')
         {

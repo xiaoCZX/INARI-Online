@@ -21,22 +21,38 @@ namespace InariOnline.Core.Input
             ? character is >= '0' and <= '9'
             : !char.IsControl(character) && character != '\u2028' && character != '\u2029';
 
-        public static string NormalizeSingleLine(string text, int maxLength, bool numericOnly = false)
+        public static string NormalizeSingleLine(string text, int maxLength, bool numericOnly = false) =>
+            NormalizeSingleLine(text, maxLength, numericOnly, out _);
+
+        public bool TryReplaceSingleLine(string text, bool numericOnly = false)
+        {
+            string normalized = NormalizeSingleLine(text, MaxLength, numericOnly, out bool overflow);
+            if (overflow) return false;
+            Text = normalized;
+            SetCaret(Text.Length);
+            return true;
+        }
+
+        private static string NormalizeSingleLine(string text, int maxLength, bool numericOnly, out bool overflow)
         {
             if (maxLength < 0) throw new ArgumentOutOfRangeException(nameof(maxLength));
-            if (string.IsNullOrEmpty(text) || maxLength == 0) return string.Empty;
+            overflow = false;
+            if (string.IsNullOrEmpty(text)) return string.Empty;
 
             var result = new StringBuilder(Math.Min(text.Length, maxLength));
-            for (int i = 0; i < text.Length && result.Length < maxLength; i++)
+            for (int i = 0; i < text.Length; i++)
             {
                 char character = text[i];
                 if (!AcceptsSingleLineCharacter(character, numericOnly)) continue;
-                if (!char.IsSurrogate(character)) result.Append(character);
-                else if (char.IsSurrogatePair(text, i))
+                int length = char.IsSurrogatePair(text, i) ? 2 : 1;
+                if (length == 1 && char.IsSurrogate(character)) continue;
+                if (length > maxLength - result.Length)
                 {
-                    if (result.Length + 2 > maxLength) break;
-                    result.Append(character).Append(text[++i]);
+                    overflow = true;
+                    break;
                 }
+                result.Append(character);
+                if (length == 2) result.Append(text[++i]);
             }
             return result.ToString();
         }
