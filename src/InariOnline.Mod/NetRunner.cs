@@ -351,6 +351,12 @@ namespace InariOnline.Mod
             }
         }
 
+        private void LateUpdate()
+        {
+            CoopRemotePlayerView.Tick();
+            PlayerCloneService.TickProxies();
+        }
+
         private void UpdateFrame()
         {
             SyncTextInputLock();

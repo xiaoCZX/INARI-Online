@@ -16,11 +16,14 @@ namespace InariOnline.Game.Coop
 
         private static readonly FieldInfo KunaiRenderer = typeof(ShurikenObject).GetField("spriteRenderer", BindingFlags.Instance | BindingFlags.NonPublic);
         private static readonly FieldInfo StickSprite = typeof(ShurikenObject).GetField("stickShurikenSprite", BindingFlags.Instance | BindingFlags.NonPublic);
+        private const float AnchorWaitSeconds = 1f;
 
         private sealed class LocalKunai
         {
             public ulong Id;
-            public bool Stuck, StuckToEntity;
+            public bool Stuck, StuckToEntity, StickSent;
+            public float AnchorDeadline;
+            public Vector2 FlightPosition;
             public InGameEntity Entity;
             public Transform Parent;
         }
@@ -31,7 +34,8 @@ namespace InariOnline.Game.Coop
             public Vector2 Direction;
             public float Speed, Remaining;
             public ShurikenFxMsg Stick;
-            public bool FollowedEntity;
+            public float AnchorDeadline;
+            public WeaktableCharacterInGameEntity AnchorEntity;
         }
 
         private static uint _scene;
@@ -55,7 +59,7 @@ namespace InariOnline.Game.Coop
             if (OnLocalFx != null && scene == CombatSyncRuntime.GetLocalScene() && ProtocolValidation.ValidateShurikenFx(msg))
             {
                 SetScene(scene);
-                Local[shuriken] = new LocalKunai { Id = id };
+                Local[shuriken] = new LocalKunai { Id = id, FlightPosition = position };
                 OnLocalFx(scene, msg);
                 LocalThrowsSent++;
             }
@@ -83,6 +87,36 @@ namespace InariOnline.Game.Coop
             }
             else if (hit == null || parent != hit.transform || shuriken.Collider2D == null || shuriken.Collider2D.enabled) return;
 
+            local.Stuck = true;
+            local.StuckToEntity = entity != null;
+            local.Entity = entity;
+            local.Parent = parent;
+            local.AnchorDeadline = Time.unscaledTime + AnchorWaitSeconds;
+            TrySendLocalStick(shuriken, local);
+        }
+
+        internal static bool TryHitLocalPuppet(ShurikenObject shuriken, out GameObject target)
+        {
+            target = null;
+            if (!Local.TryGetValue(shuriken, out var local) || local.Stuck || shuriken.IsHit ||
+                !shuriken.isActiveAndEnabled || shuriken.rigid == null || _scene != CombatSyncRuntime.GetLocalScene()) return false;
+
+            Vector2 from = local.FlightPosition;
+            Vector2 to = shuriken.rigid.position;
+            local.FlightPosition = to;
+            if (!EntitySyncRuntime.TryHitKunaiPuppet(Singleton<GameManager>.Instance, _scene, from, to, out var puppet, out var impact))
+                return false;
+
+            target = puppet.gameObject;
+            shuriken.rigid.position = impact;
+            shuriken.transform.position = new Vector3(impact.x, impact.y, shuriken.transform.position.z);
+            return true;
+        }
+
+        private static void TrySendLocalStick(ShurikenObject shuriken, LocalKunai local)
+        {
+            if (OnLocalFx == null) return;
+            var entity = local.Entity;
             var sprite = KunaiRenderer?.GetValue(shuriken) as SpriteRenderer;
             var pose = sprite != null ? sprite.transform : shuriken.transform;
             Vector3 position = pose.position;
@@ -92,25 +126,19 @@ namespace InariOnline.Game.Coop
                 Kind = ShurikenFxMsg.Stick, VisualId = local.Id,
                 X = position.x, Y = position.y, Z = position.z, Angle = Angle(direction)
             };
-            uint id = EntitySyncRuntime.GetKunaiAnchorId(entity, _scene);
-            if (id != 0 && entity is WeaktableCharacterInGameEntity target)
+            if (entity is WeaktableCharacterInGameEntity target && (target is EnemyInGameEntity || target is BossInGameEntity))
             {
+                uint id = EntitySyncRuntime.GetKunaiAnchorId(target, _scene);
+                if (id == 0) return;
                 var anchor = AnchorTransform(target);
                 Vector3 offset = anchor.InverseTransformPoint(position);
-                if (ProtocolValidation.AllFinite(offset.x, offset.y) &&
-                    ((Vector2)offset).sqrMagnitude <= CombatPolicy.FxMaxAnchorOffset * CombatPolicy.FxMaxAnchorOffset)
-                {
-                    msg.EntityId = id;
-                    msg.AnchorX = offset.x;
-                    msg.AnchorY = offset.y;
-                    msg.AnchorAngle = Angle(anchor.InverseTransformVector(direction));
-                }
+                msg.EntityId = id;
+                msg.AnchorX = offset.x;
+                msg.AnchorY = offset.y;
+                msg.AnchorAngle = Angle(anchor.InverseTransformVector(direction));
             }
             if (!ProtocolValidation.ValidateShurikenFx(msg)) return;
-            local.Stuck = true;
-            local.StuckToEntity = entity != null;
-            local.Entity = entity;
-            local.Parent = parent;
+            local.StickSent = true;
             OnLocalFx(_scene, msg);
         }
 
@@ -168,7 +196,12 @@ namespace InariOnline.Game.Coop
 
             SpriteRenderer renderer = null;
             while (renderer == null && Available.Count > 0) renderer = Available.Pop();
-            if (renderer == null) renderer = new GameObject("InariOnline Remote Kunai").AddComponent<SpriteRenderer>();
+            if (renderer == null)
+            {
+                var root = new GameObject("InariOnline Remote Kunai");
+                root.SetActive(false);
+                renderer = root.AddComponent<SpriteRenderer>();
+            }
             try
             {
                 var stickSprite = stuck ? StickSprite?.GetValue(prefab) as Sprite : null;
@@ -185,20 +218,23 @@ namespace InariOnline.Game.Coop
                 var visual = new RemoteKunai
                 {
                     Renderer = renderer, Direction = Direction(msg.Angle), Speed = msg.Speed,
-                    Remaining = Mathf.Min(msg.Range, msg.Speed * 3f), Stick = stuck ? msg : null
+                    Remaining = Mathf.Min(msg.Range, msg.Speed * 3f), Stick = stuck ? msg : null,
+                    AnchorDeadline = stuck ? Time.unscaledTime + AnchorWaitSeconds : 0f
                 };
-                if (stuck && !UpdateAnchor(visual))
+                var state = stuck ? UpdateAnchor(visual, Time.unscaledTime) : KunaiAnchorState.Attached;
+                if (state == KunaiAnchorState.Remove)
                 {
-                    Available.Push(renderer);
+                    Recycle(renderer);
                     return false;
                 }
-                renderer.gameObject.SetActive(true);
                 Remote.Add(key, visual);
+                if (state == KunaiAnchorState.Attached) renderer.gameObject.SetActive(true);
                 return true;
             }
             catch
             {
-                if (renderer != null) UnityEngine.Object.Destroy(renderer.gameObject);
+                Remote.Remove(key);
+                DestroyRenderer(renderer);
                 throw;
             }
         }
@@ -217,34 +253,49 @@ namespace InariOnline.Game.Coop
             return new Vector2(Mathf.Cos(radians), Mathf.Sin(radians));
         }
 
-        private static bool UpdateAnchor(RemoteKunai visual)
+        private static KunaiAnchorState UpdateAnchor(RemoteKunai visual, float now)
         {
             var msg = visual.Stick;
-            if (msg.EntityId == 0) return true;
+            if (msg.EntityId == 0) return KunaiAnchorState.Attached;
             var entity = EntitySyncRuntime.ResolveKunaiAnchor(msg.EntityId, _scene, out bool gone);
-            if (entity == null) return !gone && !visual.FollowedEntity;
+            bool attached = !ReferenceEquals(visual.AnchorEntity, null);
+            bool expired = now >= visual.AnchorDeadline;
+            if (entity == null || (attached && entity != visual.AnchorEntity))
+                return CombatPolicy.GetKunaiAnchorState(false, gone, attached, expired, 0f);
 
             var anchor = AnchorTransform(entity);
             Vector3 position = anchor.TransformPoint(new Vector3(msg.AnchorX, msg.AnchorY));
-            // Before binding, check that the resolved entity is near the reported world-space hit.
-            if (!visual.FollowedEntity && ((Vector2)position - new Vector2(msg.X, msg.Y)).sqrMagnitude > 64f) return true;
-            visual.FollowedEntity = true;
+            float error = ((Vector2)position - new Vector2(msg.X, msg.Y)).sqrMagnitude;
+            var state = CombatPolicy.GetKunaiAnchorState(true, gone, attached, expired, error);
+            if (state != KunaiAnchorState.Attached) return state;
             position.z = msg.Z;
             float angle = Angle(anchor.TransformVector(Direction(msg.AnchorAngle)));
+            if (!ProtocolValidation.IsFinite(angle)) return KunaiAnchorState.Remove;
             visual.Renderer.transform.SetPositionAndRotation(position, Quaternion.Euler(0f, 0f, angle));
-            return true;
+            visual.AnchorEntity = entity;
+            return state;
         }
 
         private static bool RemoveRemote((byte, ulong) key)
         {
             if (!Remote.TryGetValue(key, out var visual)) return false;
             Remote.Remove(key);
-            if (visual.Renderer != null)
-            {
-                visual.Renderer.gameObject.SetActive(false);
-                Available.Push(visual.Renderer);
-            }
+            Recycle(visual.Renderer);
             return true;
+        }
+
+        private static void Recycle(SpriteRenderer renderer)
+        {
+            if (renderer == null) return;
+            renderer.gameObject.SetActive(false);
+            Available.Push(renderer);
+        }
+
+        private static void DestroyRenderer(SpriteRenderer renderer)
+        {
+            if (renderer == null) return;
+            renderer.gameObject.SetActive(false);
+            UnityEngine.Object.Destroy(renderer.gameObject);
         }
 
         internal static void RemoveRemoteEntity(uint entityId)
@@ -265,6 +316,7 @@ namespace InariOnline.Game.Coop
         public static void Tick(uint scene)
         {
             SetScene(scene);
+            float now = Time.unscaledTime;
             foreach (var kv in Local)
             {
                 var shuriken = kv.Key;
@@ -272,7 +324,16 @@ namespace InariOnline.Game.Coop
                 if (shuriken == null || !shuriken.isActiveAndEnabled ||
                     (local.Stuck && (!shuriken.IsHit || shuriken.transform.parent != local.Parent)) ||
                     (local.StuckToEntity && (local.Entity == null || local.Entity.IsDead ||
-                        local.Entity.GetEntityComponent<ShurikenComponent>()?.ShurikenObject != shuriken))) RemovedLocal.Add(shuriken);
+                        local.Entity.GetEntityComponent<ShurikenComponent>()?.ShurikenObject != shuriken)))
+                {
+                    RemovedLocal.Add(shuriken);
+                    continue;
+                }
+                if (local.Stuck && !local.StickSent)
+                {
+                    if (now >= local.AnchorDeadline) RemovedLocal.Add(shuriken);
+                    else TrySendLocalStick(shuriken, local);
+                }
             }
             foreach (var shuriken in RemovedLocal) OnLocalRemove(shuriken);
             RemovedLocal.Clear();
@@ -287,7 +348,10 @@ namespace InariOnline.Game.Coop
                 }
                 if (visual.Stick != null)
                 {
-                    if (!UpdateAnchor(visual)) RemovedRemote.Add(kv.Key);
+                    var state = UpdateAnchor(visual, now);
+                    if (state == KunaiAnchorState.Remove) RemovedRemote.Add(kv.Key);
+                    else if (visual.Renderer.gameObject.activeSelf != (state == KunaiAnchorState.Attached))
+                        visual.Renderer.gameObject.SetActive(state == KunaiAnchorState.Attached);
                     continue;
                 }
                 float step = Mathf.Min(visual.Speed * Time.unscaledDeltaTime, visual.Remaining);
@@ -300,14 +364,8 @@ namespace InariOnline.Game.Coop
 
         public static void Clear()
         {
-            foreach (var visual in Remote.Values)
-            {
-                if (visual.Renderer == null) continue;
-                visual.Renderer.gameObject.SetActive(false);
-                UnityEngine.Object.Destroy(visual.Renderer.gameObject);
-            }
-            foreach (var renderer in Available)
-                if (renderer != null) UnityEngine.Object.Destroy(renderer.gameObject);
+            foreach (var visual in Remote.Values) DestroyRenderer(visual.Renderer);
+            foreach (var renderer in Available) DestroyRenderer(renderer);
             Remote.Clear();
             Available.Clear();
             Local.Clear();

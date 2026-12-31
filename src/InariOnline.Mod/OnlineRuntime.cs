@@ -1481,7 +1481,6 @@ namespace InariOnline.Mod
             if (!OnlineEntryReady) return;
 
             SteamGateway.Pump();
-            CoopRemotePlayerView.Tick(); // 客人端房主镜像位置插值（每帧平滑）
             if (Role != LobbyRole.Guest || _clientGame?.HasActiveTempSave == true)
                 RespawnRuleRuntime.Tick(Time.unscaledTime); // 死亡惩罚倒计时
             try { VoiceEngine.Tick(); } catch (Exception) { } // M8 语音采集/转发/解码播放
@@ -2238,7 +2237,11 @@ namespace InariOnline.Mod
             _hostSession.BossGoRequested += pid => HostHandleBossGo(pid);
             _hostSession.ChatSendRequested += (pid, msg) => HostAcceptChat(pid, msg != null ? msg.Text : string.Empty);
             _hostSession.CutsceneTriggerReceived += HostReceiveCutscene;
-            _hostSession.SavePresenceReceived += HostObservePresence;
+            _hostSession.SavePresenceReceived += (pid, inSave) =>
+            {
+                _hostGame?.SetPlayerInSave(pid, inSave);
+                HostObservePresence(pid, inSave);
+            };
             _hostSession.PlayerPresenceReceived += (pid, inGame) =>
             {
                 InariOnlinePlugin.Log.LogInfo($"[Presence] 客人 P{pid} {(inGame ? "进入游戏" : "退出存档回到标题")}");

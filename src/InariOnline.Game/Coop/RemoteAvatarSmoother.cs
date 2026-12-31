@@ -19,6 +19,7 @@ namespace InariOnline.Game.Coop
         private bool _hasA;
         private bool _hasB;
         public Vector2 Current { get; private set; }
+        public Vector2 Latest => _b.Pos;
 
         public void Reset(float time, Vector2 pos)
         {
