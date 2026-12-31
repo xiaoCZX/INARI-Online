@@ -895,7 +895,8 @@ namespace InariOnline.Mod
             _gatherHitRects.Clear();
             if (OnlineRuntime.Role == LobbyRole.None) return;
             if (!OnlineRuntime.LocalInGameplay) return; // 标题/主菜单/加载中不显示游戏内按键
-            if (!OnlineRuntime.SelfInBossFight && !OnlineRuntime.CanGoToBoss && OnlineRuntime.PendingInvite == null &&
+            bool canCancelGather = OnlineRuntime.CanCancelGather;
+            if (!canCancelGather && !OnlineRuntime.SelfInBossFight && !OnlineRuntime.CanGoToBoss && OnlineRuntime.PendingInvite == null &&
                 !OnlineRuntime.CatchUpCanUse && !OnlineRuntime.CatchUpForceActive &&
                 string.IsNullOrEmpty(OnlineRuntime.GatherNotice)) return;
             var t = _theme;
@@ -915,14 +916,15 @@ namespace InariOnline.Mod
                 y += DrawHudPrompt(x, y, w, prompt, accept, Localization.T("ui.lobby.deny"), OnlineRuntime.RespondInviteFromUi) + 8f * u;
             }
 
-            bool canSummon = OnlineRuntime.SelfInBossFight;
+            bool canSummon = OnlineRuntime.SelfInBossFight || canCancelGather;
             bool canGoToBoss = OnlineRuntime.CanGoToBoss;
             if (canSummon || canGoToBoss)
             {
                 float gap = 12f * u;
                 float bw = Mathf.Min(250f * u, canSummon && canGoToBoss ? (w - gap) * 0.5f : w);
                 float activeRem = OnlineRuntime.ActiveGatherRemaining;
-                string summon = activeRem > 0f ? Localization.T("hud.gather_active", Number(activeRem))
+                string summon = canCancelGather ? Localization.T("hud.gather_cancel", Number(activeRem))
+                    : activeRem > 0f ? Localization.T("hud.gather_active", Number(activeRem))
                     : Localization.T("ui.with_shortcut", Localization.T("hud.summon_teammates"), "Q");
                 string boss = Localization.T("hud.go_to_boss");
                 float height = Mathf.Max(canSummon ? ButtonHeight(bw, summon) : 0f, canGoToBoss ? ButtonHeight(bw, boss) : 0f);
@@ -930,7 +932,11 @@ namespace InariOnline.Mod
                 {
                     var rect = new Rect(x, y, bw, height);
                     _gatherHitRects.Add(rect);
-                    if (Button(rect, summon, activeRem <= 0f)) OnlineRuntime.RequestGatherFromUi();
+                    if (Button(rect, summon, canCancelGather || activeRem <= 0f))
+                    {
+                        if (canCancelGather) OnlineRuntime.CancelGatherFromUi();
+                        else OnlineRuntime.RequestGatherFromUi();
+                    }
                 }
                 if (canGoToBoss)
                 {

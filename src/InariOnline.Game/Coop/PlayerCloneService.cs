@@ -329,15 +329,18 @@ namespace InariOnline.Game.Coop
             catch (Exception) { }
         }
 
-        /// <summary>房主侧把客人代理传送到指定位置（召集 / 前往 BOSS 战）；客人本地由 GatherResolved 自行传送并上报新位置。</summary>
-        public static bool TeleportProxy(byte playerId, Vector3 worldPos)
+        /// <summary>按回执设置实际落点。新的姿态将决定代理在哪个场景显示。</summary>
+        public static void ApplyGatherLanding(byte playerId, Vector2 position)
         {
+            ForgetAvatarState(playerId);
             var h = Find(playerId);
-            if (h == null || !h.IsProxy || h.Root == null) return false;
-            h.Smoother.Reset(Time.unscaledTime, new Vector2(worldPos.x, worldPos.y));
+            if (h == null || !h.IsProxy || h.Root == null) return;
+            h.LastAvatar = null;
+            h.HasAvatarState = false;
+            SetProxyVisible(h, false);
+            h.Smoother.Reset(Time.unscaledTime, position);
             var t = h.Root.transform;
-            t.position = new Vector3(worldPos.x, worldPos.y, t.position.z);
-            return true;
+            t.position = new Vector3(position.x, position.y, t.position.z);
         }
 
         public static void ForgetAvatarState(byte playerId)

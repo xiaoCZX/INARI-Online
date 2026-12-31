@@ -182,8 +182,14 @@ namespace InariOnline.Mod
         private static byte[] _localRuleSettings;
         private static ulong _joinedHostNonce, _joinAttemptId;
         private static float _nextLobbyMetaMaintain;
-        private static readonly Dictionary<byte, bool> _guestBossFight = new Dictionary<byte, bool>(); // 客人本机上报的“在 BOSS 战中”状态
-        private static readonly Dictionary<byte, string> _guestSceneNames = new Dictionary<byte, string>(); // 客人本机上报的当前关卡场景名
+        private static readonly Dictionary<byte, float> _guestGatherVisibleSince = new Dictionary<byte, float>();
+        private static readonly Dictionary<PlayerId, (string Scene, float X, float Y)> _bossTargets =
+            new Dictionary<PlayerId, (string, float, float)>();
+        private static readonly GatherTransferTracker _gatherTransfers = new GatherTransferTracker();
+        private static ulong _lastGatherTransfer;
+        private static GatherArrivalMsg _guestGatherArrival;
+        private static uint _guestStartedGather;
+        private static float _guestStartedGatherDeadline;
 
         private sealed class PendingLocalTeleport
         {
@@ -194,8 +200,8 @@ namespace InariOnline.Mod
             public float ReadyAt;
             public bool MoveRequested;
             public bool CrossedScene;
-            public bool IsInvite;
-            public byte InviteId;
+            public uint InviteId;
+            public ulong GatherTransferId;
             public bool GoToBoss;
             public bool IsCatchUp;
             public bool Forced;
@@ -251,8 +257,11 @@ namespace InariOnline.Mod
         private static UiMessage _gatherNotice;
         public static string GatherNotice => _gatherNotice?.Render() ?? string.Empty;
         public static float GatherNoticeUntil => _gatherNoticeUntil;
-        public static float ActiveGatherRemaining => _gather.ActiveInvite != null ? _gather.ActiveInvite.Remaining(Time.unscaledTime) : 0f;
-        public static byte ActiveGatherSummoner => _gather.ActiveInvite != null ? _gather.ActiveInvite.Summoner.Value : (byte)255;
+        public static float ActiveGatherRemaining => Role == LobbyRole.Host
+            ? _gather.ActiveInvite?.Remaining(Time.unscaledTime) ?? 0f
+            : Mathf.Max(0f, _guestStartedGatherDeadline - Time.unscaledTime);
+        public static bool CanCancelGather => ActiveGatherRemaining > 0f &&
+            (Role == LobbyRole.Host ? _gather.ActiveInvite?.Summoner == PlayerId.Host : _guestStartedGather != 0);
         // ---- 留言板 / 头顶气泡 / 信号 ----
         private static readonly ChatLog _chat = new ChatLog();
         private static readonly string[] _bubbleText = new string[4];
@@ -710,8 +719,13 @@ namespace InariOnline.Mod
 
         private static void ResetGatherState()
         {
-            _guestBossFight.Clear();
-            _guestSceneNames.Clear();
+            _guestGatherVisibleSince.Clear();
+            _bossTargets.Clear();
+            _gatherTransfers.Reset();
+            _lastGatherTransfer = 0;
+            _guestGatherArrival = null;
+            _guestStartedGather = 0;
+            _guestStartedGatherDeadline = 0f;
             _pendingHostTp.Active = false;
             _pendingGuestTp.Active = false;
             _gather.Cancel();
@@ -723,24 +737,42 @@ namespace InariOnline.Mod
             SelfInBossFight = false;
             BossFightActive = false;
             CanGoToBoss = false;
-            PendingInvite = null;
-            PendingInviteDeadline = 0f;
+            ClearGatherPrompt();
             _gatherNotice = null;
             _gatherNoticeUntil = 0f;
         }
 
-        private static byte[] MakeGatherInviteBytes(byte inviteId, byte summoner, float remainingSeconds)
+        private static void ClearGatherPrompt()
         {
-            ushort ms = (ushort)Mathf.Clamp(Mathf.RoundToInt(remainingSeconds * 1000f), 0, 65535);
-            return new GatherInviteMsg { RoundId = _hostSession.RoundId, InviteId = inviteId, Summoner = summoner, RemainingMs = ms }.Encode();
+            PendingInvite = null;
+            PendingInviteDeadline = 0f;
         }
 
-        private static void BroadcastGatherResolved(byte inviteId, byte responder, bool accepted, bool teleported, float x, float y, byte reason, string sceneName = null)
+        private static void BroadcastGatherResolved(GatherResolvedMsg result)
         {
-            if (_hostSession == null) return;
-            var bytes = new GatherResolvedMsg { RoundId = _hostSession.RoundId, InviteId = inviteId, Responder = responder, Accepted = accepted, Teleported = teleported, X = x, Y = y, Reason = reason, SceneName = sceneName ?? string.Empty }.Encode();
+            if (result == null || _hostSession?.State != SessionState.InGame || result.RoundId != _hostSession.RoundId) return;
+            if (PendingInvite != null && result.ClosesPrompt(PendingInvite.InviteId, 0)) ClearGatherPrompt();
+            var bytes = result.Encode();
             _hostSession.GetJoinedPlayerIds(_joinedScratch);
-            foreach (var id in _joinedScratch) _hostSession.SendControl(id, bytes);
+            foreach (var id in _joinedScratch) TrySendHostRule(id, bytes);
+        }
+
+        private static void BroadcastGatherEnd(uint inviteId, byte reason) => BroadcastGatherResolved(new GatherResolvedMsg
+        {
+            RoundId = _hostSession.RoundId, InviteId = inviteId, Responder = byte.MaxValue, Reason = reason
+        });
+
+        private static void EndGatherInvite(GatherInvite invite, byte reason)
+        {
+            if (invite.Summoner == PlayerId.Host || PendingInvite?.InviteId == invite.InviteId)
+                ShowGatherEnd(reason);
+            BroadcastGatherEnd(invite.InviteId, reason);
+        }
+
+        private static void ShowGatherEnd(byte reason)
+        {
+            if (reason == GatherResolveReason.Expired) SetGatherNotice(Localized("notice.gather_expired_short"));
+            else if (reason == GatherResolveReason.Cancelled) SetGatherNotice(Localized("notice.gather_cancelled"));
         }
 
         private static void ClearCatchUpUi()
@@ -867,12 +899,6 @@ namespace InariOnline.Mod
             catch (Exception) { return string.Empty; }
         }
 
-        private static string PlayerSceneName(PlayerId id)
-        {
-            if (id.Value == 0) return LocalSceneName();
-            return _guestSceneNames.TryGetValue(id.Value, out var s) ? (s ?? string.Empty) : string.Empty;
-        }
-
         private static bool IsGameSceneReadyNow(string scene)
         {
             try
@@ -886,50 +912,24 @@ namespace InariOnline.Mod
             catch (Exception) { return false; }
         }
 
-        private static void ScheduleHostTeleport(string sceneName, float x, float y, bool isInvite, byte inviteId, bool goToBoss, bool isCatchUp = false, bool forced = false, ulong catchUpReservationId = 0)
+        private static void ScheduleLocalTeleport(PendingLocalTeleport p, string sceneName, float x, float y,
+            uint inviteId = 0, ulong gatherTransferId = 0, ulong catchUpReservationId = 0, bool forced = false)
         {
-            if (!IsValidTeleportTarget(sceneName, x, y)) return;
-            var p = _pendingHostTp;
-            CancelPendingCatchUp(p, true);
             p.Active = true;
-            p.Scene = sceneName ?? string.Empty;
+            p.Scene = sceneName;
             p.X = x; p.Y = y;
-            p.Deadline = Time.unscaledTime + 35f;
+            p.Deadline = Time.unscaledTime + GatherTransferTracker.LocalTimeoutSeconds;
             p.ReadyAt = 0f;
             p.MoveRequested = false;
             p.CrossedScene = false;
             p.RetryUntil = 0f;
-            p.IsInvite = isInvite;
             p.InviteId = inviteId;
-            p.GoToBoss = goToBoss;
-            p.IsCatchUp = isCatchUp;
+            p.GatherTransferId = gatherTransferId;
+            p.IsCatchUp = catchUpReservationId != 0;
+            p.GoToBoss = !p.IsCatchUp && inviteId == 0;
             p.Forced = forced;
             p.CatchUpReservationId = catchUpReservationId;
-            p.RoleTag = "host";
-            InariOnlinePlugin.Log.LogInfo($"[Gather] 房主跨场景传送已排队：目标场景={p.Scene} 坐标=({x:0.0},{y:0.0}) invite={isInvite} goToBoss={goToBoss}（等待场景加载完成后传送）");
-        }
-
-        private static void ScheduleGuestTeleport(string sceneName, float x, float y, bool goToBoss, bool isCatchUp = false, bool forced = false, ulong catchUpReservationId = 0)
-        {
-            if (!IsValidTeleportTarget(sceneName, x, y)) return;
-            var p = _pendingGuestTp;
-            CancelPendingCatchUp(p, false);
-            p.Active = true;
-            p.Scene = sceneName ?? string.Empty;
-            p.X = x; p.Y = y;
-            p.Deadline = Time.unscaledTime + 35f;
-            p.ReadyAt = 0f;
-            p.MoveRequested = false;
-            p.CrossedScene = false;
-            p.RetryUntil = 0f;
-            p.IsInvite = !goToBoss;
-            p.InviteId = 0;
-            p.GoToBoss = goToBoss;
-            p.IsCatchUp = isCatchUp;
-            p.Forced = forced;
-            p.CatchUpReservationId = catchUpReservationId;
-            p.RoleTag = "guest";
-            InariOnlinePlugin.Log.LogInfo($"[Gather] 客人跨场景传送已排队：目标场景={p.Scene} 坐标=({x:0.0},{y:0.0}) goToBoss={goToBoss}（等待场景加载完成后传送）");
+            p.RoleTag = p == _pendingHostTp ? "host" : "guest";
         }
 
         private static bool IsValidTeleportTarget(string scene, float x, float y) =>
@@ -956,29 +956,39 @@ namespace InariOnline.Mod
             }
         }
 
-        private static void FinishPendingTeleport(PendingLocalTeleport p, bool isHost, bool ok, string why, UiMessage notice = null)
+        private static void FinishPendingTeleport(PendingLocalTeleport p, bool isHost, GatherLanding landing, string why, UiMessage notice = null)
         {
-            CompletePendingCatchUp(p, isHost, ok);
             p.Active = false;
-            if (ok)
-            {
-                InariOnlinePlugin.Log.LogInfo($"[Gather] 跨场景传送完成（{p.RoleTag}）：scene={p.Scene} pos=({p.X:0.0},{p.Y:0.0}) invite={p.IsInvite} goToBoss={p.GoToBoss}");
-                SetGatherNotice(notice ?? (p.IsCatchUp
-                    ? (p.Forced ? Localized("notice.teleport_catch_up_forced") : Localized("notice.teleport_catch_up"))
-                    : (p.GoToBoss ? Localized("notice.teleport_go_to_boss") : Localized("notice.teleport_to_summoner"))), 6f);
-                if (isHost && p.IsInvite)
-                    BroadcastGatherResolved(p.InviteId, 0, true, true, p.X, p.Y, GatherResolveReason.Accepted, p.Scene);
-            }
+            if (p.IsCatchUp) CompletePendingCatchUp(p, isHost, landing == GatherLanding.ArrivedTarget);
             else
+            {
+                var position = default(Vector3);
+                if (landing != GatherLanding.Failed)
+                {
+                    if (IsGameSceneReadyNow(p.Scene))
+                        position = Singleton<GameManager>.Instance.PlayerStateMachine.transform.position;
+                    else landing = GatherLanding.Failed;
+                }
+                if (isHost)
+                {
+                    byte reason = landing == GatherLanding.FallbackSpawn ? GatherResolveReason.FallbackSpawn
+                        : landing == GatherLanding.Failed ? GatherResolveReason.Failed
+                        : p.GoToBoss ? GatherResolveReason.GoToBoss : GatherResolveReason.Accepted;
+                    BroadcastGatherResolved(MakeGatherResult(0, p.InviteId, reason, p.Scene, position.x, position.y));
+                }
+                else SendGuestGatherArrival(p.GatherTransferId, landing, p.Scene, position.x, position.y);
+            }
+
+            if (landing == GatherLanding.Failed)
             {
                 SetGatherNotice(notice ?? Localized("notice.teleport_failed"), 8f);
                 InariOnlinePlugin.Log.LogWarning($"[Gather] 传送失败：{why ?? "目的地没有可站立的地面"}（{p.RoleTag} scene={p.Scene} pos=({p.X:0.0},{p.Y:0.0})）");
-                if (isHost && p.IsInvite)
-                {
-                    _gather.Cancel();
-                    BroadcastGatherResolved(p.InviteId, 0, true, false, 0f, 0f, GatherResolveReason.Failed, p.Scene);
-                }
+                return;
             }
+            if (landing == GatherLanding.FallbackSpawn) notice = Localized("notice.default_spawn_fallback");
+            SetGatherNotice(notice ?? (p.IsCatchUp
+                ? (p.Forced ? Localized("notice.teleport_catch_up_forced") : Localized("notice.teleport_catch_up"))
+                : (p.GoToBoss ? Localized("notice.teleport_go_to_boss") : Localized("notice.teleport_to_summoner"))), 6f);
         }
 
         private static bool IsLocalPlayerOnGround()
@@ -994,63 +1004,55 @@ namespace InariOnline.Mod
             catch (Exception) { return true; }
         }
 
-        private static bool TryTeleportToSceneSpawn(bool isHost, out float sx, out float sy)
+        private static bool TryTeleportToSceneSpawn(PendingLocalTeleport p, bool isHost)
         {
-            sx = 0f; sy = 0f;
             try
             {
                 var gm = Singleton<GameManager>.Instance;
-                if (gm == null || gm.PlayerStateMachine == null) return false;
-                var seq = gm.CurrentGameSequenceManager;
-                if (seq == null || seq.CurrentSceneRoot == null) return false;
-                Vector3 sp = seq.CurrentSceneRoot.GetSpawnPoint();
-                if (sp == Vector3.zero) return false;
-                sx = sp.x; sy = sp.y;
-                bool ok = CoopWorldQuery.TeleportLocalPlayerSafe(gm.PlayerStateMachine, new Vector3(sp.x, sp.y, gm.PlayerStateMachine.transform.position.z), out _);
-                return ok;
+                if (gm?.PlayerStateMachine == null || !RespawnCheckpointObjects.TryGetActiveScene(gm, out var root) ||
+                    root.SceneName != p.Scene) return false;
+                Vector3 sp = root.GetSpawnPoint();
+                if (sp == Vector3.zero && (p.IsCatchUp || !CoopWorldQuery.HasSceneSpawnPoint(root))) return false;
+                if (isHost || p.IsCatchUp)
+                    return CoopWorldQuery.TeleportLocalPlayerSafe(gm.PlayerStateMachine, sp, out _, requireGround: !p.IsCatchUp);
+                return _clientGame?.TeleportLocalPlayerTo(sp.x, sp.y, requireGround: true) == true;
             }
             catch (Exception) { return false; }
-        }
-
-        private static void TryRescueToSceneSpawn(bool isHost)
-        {
-            if (TryTeleportToSceneSpawn(isHost, out float sx, out float sy))
-            {
-                InariOnlinePlugin.Log.LogInfo($"[Gather] 等待落地期间先回到场景默认出生点 ({sx:0.0},{sy:0.0}) 防止掉虚空");
-            }
         }
 
         private static void TickPendingTeleport(PendingLocalTeleport p, bool isHost, float now)
         {
             if (!p.Active) return;
-            if (p.IsCatchUp && (CoopRuntime.Rules?.CatchUpEnabled != true ||
-                Singleton<GameManager>.Instance?.PlayerStateMachine?.CurrentStateType == PlayerStateType.Dead))
+            var gm = Singleton<GameManager>.Instance;
+            var machine = gm?.PlayerStateMachine;
+            if ((!isHost && _clientGame?.HasActiveTempSave != true) || machine?.CurrentStateType == PlayerStateType.Dead ||
+                (!p.IsCatchUp && (machine?.Entity?.IsDead == true || RespawnRuleRuntime.WaitingRespawn)) ||
+                (p.IsCatchUp && CoopRuntime.Rules?.CatchUpEnabled != true))
             {
-                FinishPendingTeleport(p, isHost, false, "catch-up cancelled", Localized("notice.catch_up_cancelled"));
+                FinishPendingTeleport(p, isHost, GatherLanding.Failed, "teleport cancelled",
+                    p.IsCatchUp ? Localized("notice.catch_up_cancelled") : null);
                 return;
             }
-            if (now > p.Deadline)
+            if (now >= p.Deadline)
             {
-                FinishPendingTeleport(p, isHost, false, "scene switch timed out", Localized("notice.scene_switch_timeout"));
+                FinishPendingTeleport(p, isHost, GatherLanding.Failed, "scene switch timed out", Localized("notice.scene_switch_timeout"));
                 return;
             }
             if (!IsValidTeleportTarget(p.Scene, p.X, p.Y))
             {
-                FinishPendingTeleport(p, isHost, false, "unknown target scene", Localized("notice.scene_unknown"));
+                FinishPendingTeleport(p, isHost, GatherLanding.Failed, "unknown target scene", Localized("notice.scene_unknown"));
                 return;
             }
             if (!p.MoveRequested)
             {
-                var gm = Singleton<GameManager>.Instance;
                 if (gm?.PlayMode != PlayMode.GameMode || gm.SceneTranslationManager?.IsTransitionInProgress != false ||
-                    gm.SceneTranslationManager.IsLoadingScene) return;
+                    !RespawnCheckpointObjects.TryGetActiveScene(gm, out var root)) return;
                 // 已经在目标场景且加载完成 → 不重复 MoveScene，直接等待落地
-                bool alreadyThere = IsGameSceneReadyNow(p.Scene);
-                if (!alreadyThere)
+                if (root.SceneName != p.Scene)
                 {
                     if (!TryStartPendingSceneMove(p))
                     {
-                        FinishPendingTeleport(p, isHost, false, "scene switch failed", Localized("notice.scene_switch_failed"));
+                        FinishPendingTeleport(p, isHost, GatherLanding.Failed, "scene switch failed", Localized("notice.scene_switch_failed"));
                         return;
                     }
                     SetGatherNotice(Localized("notice.scene_switching", p.Scene), 30f);
@@ -1060,104 +1062,253 @@ namespace InariOnline.Mod
                 InariOnlinePlugin.Log.LogInfo($"[Gather] 已处于目标场景 {p.Scene}（{p.RoleTag}），无需切换，准备传送");
             }
             if (!IsGameSceneReadyNow(p.Scene)) return;
-            if (p.IsCatchUp && (!RespawnCheckpointObjects.TryGetActiveScene(Singleton<GameManager>.Instance, out var activeRoot) ||
-                activeRoot.SceneName != p.Scene)) return;
-            if (p.ReadyAt <= 0f) { p.ReadyAt = now + 0.35f; return; } // 场景加载完成后稍等流式/物理稳定
+            if ((p.CrossedScene || p.IsCatchUp) && p.ReadyAt <= 0f) { p.ReadyAt = now + 0.35f; return; }
             if (now < p.ReadyAt) return;
 
             bool ok;
             string failWhy = null;
             if (isHost)
             {
-                var gm = Singleton<GameManager>.Instance;
-                ok = gm != null && CoopWorldQuery.TeleportLocalPlayerSafe(gm.PlayerStateMachine, new Vector3(p.X, p.Y, 0f), out failWhy);
+                ok = CoopWorldQuery.TeleportLocalPlayerSafe(machine, new Vector3(p.X, p.Y, 0f),
+                    out failWhy, requireGround: !p.IsCatchUp);
             }
             else
             {
-                ok = _clientGame != null && _clientGame.TeleportLocalPlayerTo(p.X, p.Y);
+                ok = _clientGame.TeleportLocalPlayerTo(p.X, p.Y, requireGround: !p.IsCatchUp);
                 if (!ok) failWhy = "目的地没有可站立的地面（场景加载后仍无法落地）";
             }
             if (ok && p.IsCatchUp) ok = ConfirmLocalLanding(p);
-            if (!ok)
+            if (!ok && (p.CrossedScene || p.IsCatchUp))
             {
                 // 场景刚加载时流式/物理碰撞可能尚未稳定：短暂重试目标坐标；期间若角色不在可行走地面（旧场景坐标留在新场景会掉虚空），先救回当前场景默认出生点
                 if (p.RetryUntil <= 0f) p.RetryUntil = now + 2.5f;
                 if (now < p.RetryUntil)
                 {
-                    if ((!p.IsCatchUp || p.CrossedScene) && !IsLocalPlayerOnGround()) TryRescueToSceneSpawn(isHost);
+                    if (p.CrossedScene && !IsLocalPlayerOnGround()) TryTeleportToSceneSpawn(p, isHost);
                     p.ReadyAt = now + 0.4f;
                     return;
                 }
                 // 重试后仍无地面（或坐标本身在本地世界不可站立）：回退到当前场景默认出生点，绝不回滚到旧场景坐标导致掉虚空
-                if ((!p.IsCatchUp || p.CrossedScene) && TryTeleportToSceneSpawn(isHost, out float sx, out float sy))
+                if (p.CrossedScene && TryTeleportToSceneSpawn(p, isHost))
                 {
-                    InariOnlinePlugin.Log.LogWarning($"[Gather] 目的地 ({p.X:0.0},{p.Y:0.0}) 无地面，已回退到场景默认出生点 ({sx:0.0},{sy:0.0})（{p.RoleTag} scene={p.Scene}）");
-                    FinishPendingTeleport(p, isHost, !p.IsCatchUp, "已回退到场景默认出生点", Localized("notice.default_spawn_fallback"));
+                    FinishPendingTeleport(p, isHost, p.IsCatchUp ? GatherLanding.Failed : GatherLanding.FallbackSpawn,
+                        "已回退到场景默认出生点", Localized("notice.default_spawn_fallback"));
                     return;
                 }
             }
-            FinishPendingTeleport(p, isHost, ok, failWhy);
+            FinishPendingTeleport(p, isHost, ok ? GatherLanding.ArrivedTarget : GatherLanding.Failed, failWhy);
         }
 
         private static void TickPendingHostTeleport(float now) => TickPendingTeleport(_pendingHostTp, true, now);
         private static void TickPendingGuestTeleport(float now) => TickPendingTeleport(_pendingGuestTp, false, now);
 
-        private static void NotifyGatherTeleportFailed(byte requesterPid, byte inviteId, byte reason)
+        private static GatherResolvedMsg MakeGatherResult(byte player, uint invite, byte reason, string scene = "", float x = 0f, float y = 0f)
         {
-            if (requesterPid == 0) return;
-            try
+            bool landed = reason == GatherResolveReason.Accepted || reason == GatherResolveReason.GoToBoss || reason == GatherResolveReason.FallbackSpawn;
+            return new GatherResolvedMsg
             {
-                _hostSession?.SendControl(requesterPid, new GatherResolvedMsg
+                RoundId = _hostSession.RoundId, InviteId = invite, Responder = player,
+                Accepted = reason != GatherResolveReason.Declined && reason != GatherResolveReason.Unavailable,
+                Teleported = landed, Reason = reason, SceneName = landed ? scene : string.Empty, X = landed ? x : 0f, Y = landed ? y : 0f
+            };
+        }
+
+        private static void ShowGatherResult(GatherResolvedMsg result, byte localPlayer)
+        {
+            bool self = result.Responder == localPlayer;
+            string key = result.Reason switch
+            {
+                GatherResolveReason.Accepted => self ? "notice.teleport_to_summoner" : "notice.gather_player_arrived",
+                GatherResolveReason.GoToBoss => self ? "notice.teleport_go_to_boss" : "notice.gather_player_arrived",
+                GatherResolveReason.FallbackSpawn => self ? "notice.default_spawn_fallback" : "notice.gather_player_fallback",
+                GatherResolveReason.Failed => self ? "notice.gather_failed" : "notice.gather_player_failed",
+                GatherResolveReason.TimedOut => self ? "notice.gather_receipt_timeout" : "notice.gather_player_receipt_timeout",
+                GatherResolveReason.Declined => self ? "notice.gather_rejecting" : "notice.gather_declined",
+                GatherResolveReason.Unavailable => self ? "notice.gather_in_boss" : null,
+                _ => null
+            };
+            if (key != null)
+                SetGatherNotice(self ? Localized(key) : Localized(key, PlayerNameArgument(result.Responder)));
+        }
+
+        private static void HostStartGatherTeleport(byte player, uint invite,
+            (string Scene, float X, float Y) target, float now)
+        {
+            if (player == 0)
+            {
+                if (!_pendingHostTp.Active)
                 {
-                    RoundId = _hostSession.RoundId, InviteId = inviteId, Responder = requesterPid, Accepted = true, Teleported = false,
-                    X = 0f, Y = 0f, Reason = reason
-                }.Encode());
+                    ScheduleLocalTeleport(_pendingHostTp, target.Scene, target.X, target.Y, inviteId: invite);
+                    return;
+                }
             }
-            catch (Exception) { }
+            else if (_team.IsPresent(player) && !_guestCatchUps.ContainsKey(player) && !_gatherTransfers.IsPending(player))
+            {
+                var command = _gatherTransfers.Begin(player, _hostSession.RoundId, invite, target.Scene, target.X, target.Y, now);
+                if (command != null)
+                {
+                    if (!TrySendHostRule(player, command.Encode())) FinishGuestGatherTransfer(_gatherTransfers.Fail(player));
+                    return;
+                }
+            }
+            var failed = MakeGatherResult(player, invite, GatherResolveReason.Failed);
+            BroadcastGatherResolved(failed);
+            ShowGatherResult(failed, 0);
+        }
+
+        private static void HostReceiveGatherArrival(byte player, GatherArrivalMsg arrival) =>
+            FinishGuestGatherTransfer(_gatherTransfers.Receive(player, arrival, Time.unscaledTime));
+
+        private static void HostPollGatherTransfers(float now)
+        {
+            for (byte player = 1; player < ProtocolConstants.MaxPlayers; player++)
+                FinishGuestGatherTransfer(_gatherTransfers.Poll(player, now));
+        }
+
+        private static void FinishGuestGatherTransfer(GatherResolvedMsg result)
+        {
+            if (result == null) return;
+            if (result.Teleported)
+            {
+                try { PlayerCloneService.ApplyGatherLanding(result.Responder, new Vector2(result.X, result.Y)); }
+                catch (Exception ex) { InariOnlinePlugin.Log.LogWarning($"[Avatar] 应用 P{result.Responder} 落点异常：{ex.Message}"); }
+            }
+            if (TryGetRulePose(result.Responder, Time.unscaledTime, out var pose))
+                HostApplyGuestAvatar(result.Responder, pose.Avatar);
+            BroadcastGatherResolved(result);
+            ShowGatherResult(result, 0);
+        }
+
+        private static void HostApplyGuestAvatar(byte player, AvatarStateMsg avatar)
+        {
+            if (!_guestGatherVisibleSince.ContainsKey(player) || !_gatherTransfers.TryApplyPose(player, avatar.Seq)) return;
+            try { PlayerCloneService.ApplyAvatarState(player, avatar); }
+            catch (Exception ex) { InariOnlinePlugin.Log.LogWarning($"[Avatar] 应用客人 P{player} 姿态异常：{ex.Message}"); }
+        }
+
+        private static void HostRemoveGatherPlayer(byte player)
+        {
+            _guestGatherVisibleSince.Remove(player);
+            _lastGatherStateSent.Remove(player);
+            FinishGuestGatherTransfer(_gatherTransfers.RemovePlayer(player));
+            ExpireGather(Time.unscaledTime);
+            var invite = _gather.ActiveInvite;
+            _gather.RemovePlayer(new PlayerId(player));
+            if (invite != null && _gather.ActiveInvite == null)
+                EndGatherInvite(invite, invite.Summoner.Value == player ? GatherResolveReason.Cancelled : GatherResolveReason.Completed);
+        }
+
+        private static void GuestReceiveGatherTeleport(GatherTeleportMsg msg)
+        {
+            if (msg.TransferId <= _lastGatherTransfer) return;
+            _lastGatherTransfer = msg.TransferId;
+            _guestGatherArrival = null;
+            if (PendingInvite?.InviteId == msg.InviteId) ClearGatherPrompt();
+            if (_pendingGuestTp.Active || _clientGame?.HasActiveTempSave != true || !IsValidTeleportTarget(msg.SceneName, msg.X, msg.Y))
+            {
+                SendGuestGatherArrival(msg.TransferId, GatherLanding.Failed);
+                SetGatherNotice(Localized("notice.gather_failed"));
+                return;
+            }
+            ScheduleLocalTeleport(_pendingGuestTp, msg.SceneName, msg.X, msg.Y, inviteId: msg.InviteId, gatherTransferId: msg.TransferId);
+        }
+
+        private static void SendGuestGatherArrival(ulong transfer, GatherLanding landing, string scene = "", float x = 0f, float y = 0f)
+        {
+            if (_clientSession?.State != SessionState.InGame) return;
+            bool landed = landing != GatherLanding.Failed;
+            if (landed) SendGuestRulePose();
+            var receipt = new GatherArrivalMsg
+            {
+                RoundId = _clientSession.RoundId, TransferId = transfer, Landing = landing, AvatarSequence = landed ? _avatarSeq : (ushort)0,
+                SceneName = landed ? scene : string.Empty, X = landed ? x : 0f, Y = landed ? y : 0f
+            };
+            _guestGatherArrival = TrySendGuestRule(receipt.Encode()) ? null : receipt;
+        }
+
+        private static void GuestReceiveGatherResult(GatherResolvedMsg result)
+        {
+            byte self = _clientSession.LocalPlayerId;
+            bool closesPrompt = result.ClosesPrompt(PendingInvite?.InviteId ?? 0, self);
+            if (closesPrompt) ClearGatherPrompt();
+            if (GatherResolveReason.EndsInvite(result.Reason))
+            {
+                bool summoned = _guestStartedGather == result.InviteId;
+                if (summoned)
+                {
+                    _guestStartedGather = 0;
+                    _guestStartedGatherDeadline = 0f;
+                }
+                if (summoned || closesPrompt) ShowGatherEnd(result.Reason);
+                return;
+            }
+            if (result.Reason == GatherResolveReason.TimedOut && result.Responder == self)
+            {
+                if (_pendingGuestTp.Active && !_pendingGuestTp.IsCatchUp && _pendingGuestTp.InviteId == result.InviteId)
+                    _pendingGuestTp.Active = false;
+                _guestGatherArrival = null;
+            }
+            ShowGatherResult(result, self);
         }
 
         // ---- 房主：BOSS 战状态扫描 + 召集处理 ----
 
         /// <summary>
-        /// 汇总“谁在 BOSS 战中”：房主自己按房主世界扫描；客人按客人本机 AvatateState 上报的 FlagInBossFight
+        /// 汇总“谁在 BOSS 战中”：房主自己按房主世界扫描；客人按客人本机 AvatarState 上报的 FlagInBossFight
         /// （客人本地世界与房主世界各自独立，客人触发的 BOSS 战在房主世界可能尚未开战，必须以客人上报为准）。
         /// </summary>
         private static void HostCollectBossFightPlayers(List<PlayerId> dst, out bool active)
         {
             dst.Clear();
+            _bossTargets.Clear();
+            _hostSelfInBoss = false;
             bool hostAnyStarted = false;
-            bool hostSelf = CoopWorldQuery.GetLocalPlayerBossFightState(out hostAnyStarted);
-            bool anyGuest = false;
-            if (hostSelf) dst.Add(PlayerId.Host);
-            if (_hostSession != null)
+            if (TryGetHostGatherPosition(out var hostPosition) && CoopWorldQuery.GetLocalPlayerBossFightState(out hostAnyStarted))
             {
-                _hostSession.GetJoinedPlayerIds(_joinedScratch);
-                foreach (var pid in _joinedScratch)
-                {
-                    if (pid == 0) continue;
-                    if (_guestBossFight.TryGetValue(pid, out var inBoss) && inBoss)
-                    {
-                        dst.Add(new PlayerId(pid));
-                        anyGuest = true;
-                    }
-                }
+                _hostSelfInBoss = true;
+                dst.Add(PlayerId.Host);
+                _bossTargets.Add(PlayerId.Host, hostPosition);
             }
-            active = hostAnyStarted || anyGuest;
-            _hostSelfInBoss = hostSelf;
+            float now = Time.unscaledTime;
+            _hostSession.GetJoinedPlayerIds(_joinedScratch);
+            foreach (byte pid in _joinedScratch)
+            {
+                if (!TryGetRulePose(pid, now, out var pose) || !_gatherTransfers.CanApplyPose(pid, pose.Avatar.Seq)) continue;
+                bool visible = _guestGatherVisibleSince.TryGetValue(pid, out float visibleSince) && pose.At > visibleSince;
+                var avatar = pose.Avatar;
+                if (!GatherRuleEngine.IsEligibleBossPose(_team.IsPresent(pid), visible, avatar, now - pose.At) ||
+                    !AvatarStateUtil.CanLoadGameplayScene(avatar.SceneName)) continue;
+                var player = new PlayerId(pid);
+                dst.Add(player);
+                _bossTargets.Add(player, (avatar.SceneName, avatar.PosX, avatar.PosY));
+            }
+            active = hostAnyStarted || dst.Count != 0;
+        }
+
+        private static bool TryGetHostGatherPosition(out (string Scene, float X, float Y) target)
+        {
+            target = default;
+            var gm = Singleton<GameManager>.Instance;
+            var machine = gm?.PlayerStateMachine;
+            if (gm?.PlayMode != PlayMode.GameMode || gm.SceneTranslationManager?.IsTransitionInProgress != false ||
+                RespawnRuleRuntime.ObserveLife(machine) != TeamPlayerObservation.Alive ||
+                !RespawnCheckpointObjects.TryGetActiveScene(gm, out var root)) return false;
+            var position = machine.transform.position;
+            target = (root.SceneName, position.x, position.y);
+            return IsValidTeleportTarget(target.Scene, target.X, target.Y);
+        }
+
+        private static void ExpireGather(float now)
+        {
+            if (_gather.Tick(now, out var expired)) EndGatherInvite(expired, GatherResolveReason.Expired);
         }
 
         private static void HostPollGather()
         {
-            if (_hostSession == null || Lobby == null || Lobby.Role != LobbyRole.Host) return;
+            if (_hostSession?.State != SessionState.InGame) return;
             float now = Time.unscaledTime;
-
-            // 召集到期
-            if (_gather.Tick(now, out var expired))
-            {
-                BroadcastGatherResolved(expired.InviteId, 255, false, false, 0f, 0f, GatherResolveReason.Expired);
-                if (PendingInvite != null && PendingInvite.InviteId == expired.InviteId) PendingInvite = null;
-                SetGatherNotice(Localized("notice.gather_expired"));
-            }
+            ExpireGather(now);
+            HostPollGatherTransfers(now);
 
             if (now < _nextBossScan) return;
             _nextBossScan = now + 0.25f;
@@ -1167,7 +1318,7 @@ namespace InariOnline.Mod
             if (active != BossFightActive || inFight.Count != _lastBossFightCount || _hostSelfInBoss != SelfInBossFight)
             {
                 _lastBossFightCount = inFight.Count;
-                InariOnlinePlugin.Log.LogInfo($"[Gather] 房主汇总 BOSS 战状态：active={active} hostSelf={_hostSelfInBoss} inFight=[{string.Join(",", inFight.ConvertAll(p => p.Value.ToString()))}] guestsReported=[{string.Join(",", _guestBossFight)}]");
+                InariOnlinePlugin.Log.LogInfo($"[Gather] 房主汇总 BOSS 战状态：active={active} hostSelf={_hostSelfInBoss} inFight=[{string.Join(",", inFight.ConvertAll(p => p.Value.ToString()))}]");
             }
             BossFightActive = active;
             SelfInBossFight = _hostSelfInBoss;
@@ -1179,186 +1330,123 @@ namespace InariOnline.Mod
             _hostSession.GetJoinedPlayerIds(_joinedScratch);
             foreach (var pid in _joinedScratch)
             {
+                if (!_team.IsPresent(pid)) continue;
                 bool guestInFight = inFight.Contains(new PlayerId(pid));
                 byte packet = (byte)((active ? 1 : 0) | (guestInFight ? 2 : 0) | (goTarget << 2));
                 if (_lastGatherStateSent.TryGetValue(pid, out var last) && last == packet) continue;
-                _lastGatherStateSent[pid] = packet;
                 var msg = new GatherStateMsg { RoundId = _hostSession.RoundId, SelfInBossFight = guestInFight, BossActive = active, GoTarget = goTarget };
-                _hostSession.SendControl(pid, msg.Encode());
+                if (TrySendHostRule(pid, msg.Encode())) _lastGatherStateSent[pid] = packet;
             }
         }
 
-        private static bool HostStartGather(PlayerId summoner)
+        private static void HostStartGather(PlayerId summoner)
         {
-            if (_hostSession == null || _hostSession.State != SessionState.InGame)
+            if (_hostSession?.State != SessionState.InGame)
             {
                 SetGatherNotice(Localized("notice.gather_requires_game"));
-                return false;
+                return;
             }
-            var inFight = new List<PlayerId>(4);
+            float now = Time.unscaledTime;
+            ExpireGather(now);
+            var inFight = _hostBossScratch;
             HostCollectBossFightPlayers(inFight, out bool active);
             BossFightActive = active;
             SelfInBossFight = _hostSelfInBoss;
-            bool eligible = active && inFight.Contains(summoner);
-            var res = _gather.TryStartGather(summoner, Time.unscaledTime, eligible);
+            var res = _gather.TryStartGather(summoner, now, inFight.Contains(summoner));
             if (!res.Success)
             {
-                switch (res.Error)
-                {
-                    case GatherError.AlreadyActive: SetGatherNotice(Localized("notice.gather_already_active")); break;
-                    default: SetGatherNotice(Localized("notice.gather_not_eligible")); break;
-                }
-                return false;
+                if (summoner == PlayerId.Host)
+                    SetGatherNotice(Localized(res.Error == GatherError.AlreadyActive ? "notice.gather_already_active" : "notice.gather_not_eligible"));
+                return;
             }
-            if (summoner != PlayerId.Host && !_hostSelfInBoss)
+            var invite = _gather.ActiveInvite;
+            var message = new GatherInviteMsg
             {
-                PendingInvite = new GatherInviteMsg { InviteId = res.InviteId, Summoner = summoner.Value, RemainingMs = 15000 };
-                PendingInviteDeadline = Time.unscaledTime + GatherRuleEngine.GatherDurationSeconds;
-            }
-            else if (summoner == PlayerId.Host)
+                RoundId = _hostSession.RoundId, InviteId = res.InviteId, Summoner = summoner.Value,
+                RemainingMs = (ushort)(GatherRuleEngine.GatherDurationSeconds * 1000)
+            };
+            if (_hostRoundScene.InRound && _gather.RecordDelivery(PlayerId.Host, _hostSelfInBoss, now))
             {
-                PendingInvite = null;
+                PendingInvite = message;
+                PendingInviteDeadline = invite.ExpiresAtSeconds;
             }
-            float remaining = _gather.ActiveInvite.Remaining(Time.unscaledTime);
-            var inviteBytes = MakeGatherInviteBytes(res.InviteId, summoner.Value, remaining);
+            var inviteBytes = message.Encode();
             _hostSession.GetJoinedPlayerIds(_joinedScratch);
-            int sent = 0;
-            foreach (var pid in _joinedScratch)
+            foreach (byte pid in _joinedScratch)
             {
-                if (pid == summoner.Value) continue;
-                if (inFight.Contains(new PlayerId(pid))) continue; // 已在 BOSS 战中的玩家不接收召集
-                _hostSession.SendControl(pid, inviteBytes);
-                sent++;
+                var player = new PlayerId(pid);
+                bool inBoss = inFight.Contains(player);
+                if (_team.IsPresent(pid) && _gather.CanDeliver(player, inBoss, now) && TrySendHostRule(pid, inviteBytes))
+                    _gather.RecordDelivery(player, inBoss, now);
             }
-            SetGatherNotice(sent > 0
-                ? Localized("notice.gather_started", PlayerNameArgument(summoner.Value), sent)
-                : Localized("notice.gather_started_no_targets"), 6f);
-            return true;
+            int sent = invite.RecipientCount;
+            _gather.FinishDelivery();
+            ShowGatherStarted(summoner.Value, sent);
+            if (summoner != PlayerId.Host)
+                TrySendHostRule(summoner.Value, new GatherStartedMsg { RoundId = message.RoundId, InviteId = invite.InviteId, Recipients = (byte)sent }.Encode());
         }
 
-        private static void HostHandleGatherRequest(byte pid)
+        private static void ShowGatherStarted(byte summoner, int recipients)
         {
-            HostStartGather(new PlayerId(pid));
+            SetGatherNotice(recipients > 0 ? Localized("notice.gather_started", PlayerNameArgument(summoner), recipients)
+                : Localized("notice.gather_started_no_targets"));
         }
 
         private static void HostHandleGatherResponse(byte pid, GatherResponseMsg msg)
         {
+            if (_hostSession?.State != SessionState.InGame) return;
+            float now = Time.unscaledTime;
+            ExpireGather(now);
             var responder = new PlayerId(pid);
-            var inFight = new List<PlayerId>(4);
-            HostCollectBossFightPlayers(inFight, out bool active);
-            bool inBoss = inFight.Contains(responder);
-            var res = _gather.TryRespond(responder, msg.InviteId, msg.Accept, Time.unscaledTime, inBoss);
+            var invite = _gather.ActiveInvite;
+            if (!msg.Accept && _gather.TryCancel(responder, msg.InviteId))
+            {
+                EndGatherInvite(invite, GatherResolveReason.Cancelled);
+                return;
+            }
+            HostCollectBossFightPlayers(_hostBossScratch, out _);
+            var res = _gather.TryRespond(responder, msg.InviteId, msg.Accept, now, _hostBossScratch.Contains(responder));
             if (!res.Success)
             {
-                if (res.Error == GatherError.InviteExpired) BroadcastGatherResolved(msg.InviteId, 255, false, false, 0f, 0f, GatherResolveReason.Expired);
                 if (pid == 0) SetGatherNotice(res.Error == GatherError.InBossFight
                     ? Localized("notice.gather_in_boss") : Localized("notice.gather_invalid"));
-                return;
+                if (res.Error != GatherError.InBossFight) return;
+                BroadcastGatherResolved(MakeGatherResult(pid, msg.InviteId, GatherResolveReason.Unavailable));
             }
-            if (PendingInvite != null && PendingInvite.InviteId == msg.InviteId) PendingInvite = null;
-            if (!msg.Accept)
+            else if (!msg.Accept)
             {
-                BroadcastGatherResolved(msg.InviteId, pid, false, false, 0f, 0f, GatherResolveReason.Declined);
-                SetGatherNotice(Localized("notice.gather_declined", PlayerNameArgument(pid)));
-                return;
+                var declined = MakeGatherResult(pid, msg.InviteId, GatherResolveReason.Declined);
+                BroadcastGatherResolved(declined);
+                ShowGatherResult(declined, 0);
             }
-            if (!CoopWorldQuery.GetPlayerPosition(res.TargetPlayer, out var targetPos))
+            else if (_bossTargets.TryGetValue(res.TargetPlayer, out var target))
             {
+                HostStartGatherTeleport(pid, msg.InviteId, target, now);
+            }
+            else
+            {
+                BroadcastGatherResolved(MakeGatherResult(pid, msg.InviteId, GatherResolveReason.Failed));
                 SetGatherNotice(Localized("notice.gather_target_missing"));
-                NotifyGatherTeleportFailed(pid, msg.InviteId, GatherResolveReason.Failed);
-                _gather.Cancel();
-                BroadcastGatherResolved(msg.InviteId, 255, false, false, 0f, 0f, GatherResolveReason.Failed);
-                return;
             }
-            string targetScene = PlayerSceneName(res.TargetPlayer);
-            if (!IsValidTeleportTarget(targetScene, targetPos.x, targetPos.y))
-            {
-                _gather.Cancel();
-                NotifyGatherTeleportFailed(pid, msg.InviteId, GatherResolveReason.Failed);
-                BroadcastGatherResolved(msg.InviteId, byte.MaxValue, false, false, 0f, 0f, GatherResolveReason.Failed);
-                return;
-            }
-            if (pid == 0)
-            {
-                // 房主本人响应：若目标在另一场景，先切换房主本地场景，加载完成后再传送（见 TickPendingHostTeleport）
-                if (!IsGameSceneReadyNow(targetScene))
-                {
-                    SetGatherNotice(Localized("notice.scene_switching_to_player", targetScene, PlayerNameArgument(res.TargetPlayer.Value)), 30f);
-                    ScheduleHostTeleport(targetScene, targetPos.x, targetPos.y, isInvite: true, inviteId: msg.InviteId, goToBoss: false);
-                    return;
-                }
-                bool teleported = CoopWorldQuery.TeleportPlayer(responder, targetPos);
-                if (!teleported)
-                {
-                    SetGatherNotice(Localized("notice.gather_teleport_failed"), 8f);
-                    _gather.Cancel();
-                    BroadcastGatherResolved(msg.InviteId, 0, true, false, 0f, 0f, GatherResolveReason.Failed, targetScene);
-                    return;
-                }
-                BroadcastGatherResolved(msg.InviteId, pid, true, true, targetPos.x, targetPos.y, GatherResolveReason.Accepted, targetScene);
-                SetGatherNotice(Localized("notice.gather_teleported_to_player", PlayerNameArgument(res.TargetPlayer.Value)));
-                return;
-            }
-            // 客人响应：把目标坐标与目标场景名发给客人，由客人在本地按需切换场景、加载完成后再传送
-            try { CoopWorldQuery.TeleportPlayer(responder, targetPos); } catch (Exception) { }
-            BroadcastGatherResolved(msg.InviteId, pid, true, true, targetPos.x, targetPos.y, GatherResolveReason.Accepted, targetScene);
-            SetGatherNotice(Localized("notice.gather_player_agreed", PlayerNameArgument(pid), PlayerNameArgument(res.TargetPlayer.Value)));
+            if (_gather.ActiveInvite == null) BroadcastGatherEnd(msg.InviteId, GatherResolveReason.Completed);
         }
 
         private static void HostHandleBossGo(byte pid)
         {
-            if (_hostSession?.State != SessionState.InGame) return;
+            if (_hostSession?.State != SessionState.InGame || (pid == 0 ? _pendingHostTp.Active : _gatherTransfers.IsPending(pid))) return;
             var player = new PlayerId(pid);
-            var inFight = new List<PlayerId>(4);
+            var inFight = _hostBossScratch;
             HostCollectBossFightPlayers(inFight, out bool active);
             var res = _gather.TryGoToBoss(player, inFight.Contains(player), active, inFight);
             if (!res.Success)
             {
-                if (pid == 0) SetGatherNotice(res.Error == GatherError.InBossFight
-                    ? Localized("notice.boss_already")
-                    : (res.Error == GatherError.NoBossFight
-                        ? Localized("notice.boss_none") : Localized("notice.boss_no_target")));
+                if (pid == 0)
+                    SetGatherNotice(Localized(res.Error == GatherError.InBossFight ? "notice.boss_already" :
+                        res.Error == GatherError.NoBossFight ? "notice.boss_none" : "notice.boss_no_target"));
+                else TrySendHostRule(pid, MakeGatherResult(pid, 0, GatherResolveReason.Failed).Encode());
                 return;
             }
-            if (!CoopWorldQuery.GetPlayerPosition(res.TargetPlayer, out var pos))
-            {
-                SetGatherNotice(Localized("notice.boss_target_missing"));
-                NotifyGatherTeleportFailed(pid, 0, GatherResolveReason.Failed);
-                return;
-            }
-            string targetScene = PlayerSceneName(res.TargetPlayer);
-            if (!IsValidTeleportTarget(targetScene, pos.x, pos.y))
-            {
-                NotifyGatherTeleportFailed(pid, 0, GatherResolveReason.Failed);
-                return;
-            }
-            if (pid == 0)
-            {
-                if (!IsGameSceneReadyNow(targetScene))
-                {
-                    SetGatherNotice(Localized("notice.scene_switching_boss", targetScene), 30f);
-                    ScheduleHostTeleport(targetScene, pos.x, pos.y, isInvite: false, inviteId: 0, goToBoss: true);
-                    return;
-                }
-                bool tp = CoopWorldQuery.TeleportPlayer(player, pos);
-                if (!tp)
-                {
-                    SetGatherNotice(Localized("notice.boss_teleport_failed"), 8f);
-                    return;
-                }
-                SetGatherNotice(Localized("notice.boss_teleported", PlayerNameArgument(res.TargetPlayer.Value)));
-            }
-            else
-            {
-                // 客人请求前往：把目标坐标与目标场景名发给客人，由客人本地按需切换场景、加载完成后传送
-                try { CoopWorldQuery.TeleportPlayer(player, pos); } catch (Exception) { }
-                _hostSession?.SendControl(pid, new GatherResolvedMsg
-                {
-                    RoundId = _hostSession.RoundId, InviteId = 0, Responder = pid, Accepted = true, Teleported = true, X = pos.x, Y = pos.y,
-                    Reason = GatherResolveReason.GoToBoss, SceneName = targetScene
-                }.Encode());
-                SetGatherNotice(Localized("notice.boss_player_travelling", PlayerNameArgument(pid), PlayerNameArgument(res.TargetPlayer.Value)));
-            }
+            HostStartGatherTeleport(pid, 0, _bossTargets[res.TargetPlayer], Time.unscaledTime);
         }
 
         // ---- 界面按钮入口 ----
@@ -1394,36 +1482,43 @@ namespace InariOnline.Mod
 
         public static void RequestGatherFromUi()
         {
+            if (ActiveGatherRemaining > 0f) return;
             if (Role == LobbyRole.Host) HostStartGather(PlayerId.Host);
-            else if (Role == LobbyRole.Guest && _clientSession != null)
-            {
-                if (!_clientSession.InGame) return;
-                _clientSession.SendControl(SimpleExtraMessages.GatherRequest(_clientSession.RoundId));
+            else if (TrySendGuestRule(SimpleExtraMessages.GatherRequest(_clientSession?.RoundId ?? 0)))
                 SetGatherNotice(Localized("notice.gather_requesting"), 3f);
-            }
         }
 
         public static void GoToBossFromUi()
         {
             if (Role == LobbyRole.Host) HostHandleBossGo(0);
-            else if (Role == LobbyRole.Guest && _clientSession != null)
-            {
-                if (!_clientSession.InGame) return;
-                _clientSession.SendControl(SimpleExtraMessages.BossGoRequest(_clientSession.RoundId));
+            else if (TrySendGuestRule(SimpleExtraMessages.BossGoRequest(_clientSession?.RoundId ?? 0)))
                 SetGatherNotice(Localized("notice.boss_requesting"), 3f);
-            }
+        }
+
+        public static void CancelGatherFromUi()
+        {
+            if (!CanCancelGather) return;
+            if (Role == LobbyRole.Host)
+                HostHandleGatherResponse(0, new GatherResponseMsg { InviteId = _gather.ActiveInvite.InviteId, Accept = false });
+            else TrySendGuestRule(new GatherResponseMsg
+            {
+                RoundId = _clientSession.RoundId, InviteId = _guestStartedGather, Accept = false
+            }.Encode());
         }
 
         public static void RespondInviteFromUi(bool accept)
         {
             var inv = PendingInvite;
-            if (inv == null) return;
-            PendingInvite = null;
-            PendingInviteDeadline = 0f;
-            if (Role == LobbyRole.Host) HostHandleGatherResponse(0, new GatherResponseMsg { InviteId = inv.InviteId, Accept = accept });
-            else if (Role == LobbyRole.Guest && _clientSession != null)
+            if (inv == null || Time.unscaledTime >= PendingInviteDeadline) return;
+            var response = new GatherResponseMsg { RoundId = inv.RoundId, InviteId = inv.InviteId, Accept = accept };
+            if (Role == LobbyRole.Host)
             {
-                _clientSession.SendControl(new GatherResponseMsg { RoundId = _clientSession.RoundId, InviteId = inv.InviteId, Accept = accept }.Encode());
+                ClearGatherPrompt();
+                HostHandleGatherResponse(0, response);
+            }
+            else if (TrySendGuestRule(response.Encode()))
+            {
+                ClearGatherPrompt();
                 SetGatherNotice(accept ? Localized("notice.gather_accepting") : Localized("notice.gather_rejecting"), 3f);
             }
         }
@@ -1463,6 +1558,7 @@ namespace InariOnline.Mod
                 _hostBeginLoadPending = false;
                 if (_hostSession.State == SessionState.InGame || _hostSession.State == SessionState.Loading)
                     _hostSession.SuspendSessionToLobby("host returned to title");
+                else RespawnRuleRuntime.ResetForSession();
             }
             if (inGame && !wasInRound) TryBeginHostLoad(sceneName);
             if (inGame && _hostBeginLoadPending && _hostSession.JoinedPlayerCount > 0) TryBeginHostLoad(sceneName);
@@ -1482,7 +1578,7 @@ namespace InariOnline.Mod
 
             SteamGateway.Pump();
             CoopRemotePlayerView.Tick(); // 客人端房主镜像位置插值（每帧平滑）
-            if (Role != LobbyRole.Guest || _clientGame?.HasActiveTempSave == true)
+            if (Role == LobbyRole.Guest && _clientGame?.HasActiveTempSave == true)
                 RespawnRuleRuntime.Tick(Time.unscaledTime); // 死亡惩罚倒计时
             try { VoiceEngine.Tick(); } catch (Exception) { } // M8 语音采集/转发/解码播放
             uint combatScene = CombatSyncRuntime.GetLocalScene();
@@ -1524,10 +1620,11 @@ namespace InariOnline.Mod
                 HostPollGather();
                 if (inGame)
                 {
+                    RespawnRuleRuntime.Tick(now);
                     EnsureCatchUpEngine();
                     HostPollCheckpoints(now);
                 }
-                HostPollTeamWipe(now);
+                HostPollTeamWipe(now, inGame);
                 HostPollCatchUp(now);
                 HostPollCutsceneGates(now);
                 TickPendingHostTeleport(now);
@@ -1574,7 +1671,11 @@ namespace InariOnline.Mod
                 if (_clientSession?.State == SessionState.InGame)
                     _clientGame?.TickSaveEntry();
                 PollGuestGameplayRules(now, _clientGame?.HasActiveTempSave == true);
-                if (PendingInvite != null && Time.unscaledTime > PendingInviteDeadline) { PendingInvite = null; PendingInviteDeadline = 0f; }
+                if (PendingInvite != null && now >= PendingInviteDeadline)
+                {
+                    ClearGatherPrompt();
+                    SetGatherNotice(Localized("notice.gather_expired_short"));
+                }
                 if (_guestAutoLeaveAt > 0f && Time.unscaledTime >= _guestAutoLeaveAt)
                 {
                     _guestAutoLeaveAt = 0f;
@@ -2183,11 +2284,8 @@ namespace InariOnline.Mod
                 CoopRuntime.Players.UnbindConnection(player);
                 Lobby?.PublishPeerIdentity(pid, 0);
                 if (VoiceEngine.RemovePeer(pid, steamId)) PublishVoiceRoster();
-                _lastGatherStateSent.Remove(pid);
                 _bubbleText[pid] = null;
                 _bubbleUntil[pid] = 0f;
-                _guestBossFight.Remove(pid);
-                _guestSceneNames.Remove(pid);
                 RemoveGuestRuleState(pid, disconnected: true);
                 InariOnlinePlugin.Log.LogInfo($"[Session] 客人 P{pid} 离开会话：{reason}（状态 {_hostSession.State}）");
                 HostBroadcastSystemChat("chat.system.player_left", SystemChatPlayerName(pid, steamId));
@@ -2203,7 +2301,9 @@ namespace InariOnline.Mod
                 else if (st == SessionState.Lobby || st == SessionState.Closed)
                 {
                     VoiceEngine.EndRound();
-                    ResetGameplayRound(resumeDeath: st == SessionState.Closed && _hostRoundScene.InRound);
+                    bool keepHostSave = _hostRoundScene.InRound && !IsMainMenuSceneLoaded();
+                    ResetGameplayRound(resumeDeath: st == SessionState.Closed && keepHostSave,
+                        keepHostSave: st == SessionState.Lobby && keepHostSave);
                 }
                 if (st == SessionState.InGame) BeginHostNetworkRound();
                 InariOnlinePlugin.Log.LogInfo($"[Session] 房主会话状态 -> {st}");
@@ -2221,7 +2321,6 @@ namespace InariOnline.Mod
                 else if (st == SessionState.Lobby)
                 {
                     _hostGame.ResetRound();
-                    ResetGatherState();
                     _hostBeginLoadPending = _hostRoundScene.InRound && _hostSession.JoinedPlayerCount == 0;
                     string key = _hostSession.LastRoundEndReason == RoundEndReason.HostReturned
                         ? "chat.local.host_round_ended" : LoadRecoveryKey(_hostSession.LastRoundEndReason);
@@ -2233,14 +2332,17 @@ namespace InariOnline.Mod
             _hostSession.BaselineSendFailed += (pid, err) => InariOnlinePlugin.Log.LogWarning($"[Session] P{pid} 基线发送失败：{err}");
             _hostSession.StorySyncFailed += (pid, err) => InariOnlinePlugin.Log.LogWarning($"[StorySync] P{pid} 同步失败，将重试：{err}");
             _hostSession.PlayerLoadFailed += (pid, reason) => InariOnlinePlugin.Log.LogWarning($"[Session] P{pid} 加载失败：{reason}");
-            _hostSession.GatherRequested += pid => HostHandleGatherRequest(pid);
-            _hostSession.GatherResponded += (pid, msg) => HostHandleGatherResponse(pid, msg);
-            _hostSession.BossGoRequested += pid => HostHandleBossGo(pid);
+            _hostSession.GatherRequested += pid => HostStartGather(new PlayerId(pid));
+            _hostSession.GatherResponded += HostHandleGatherResponse;
+            _hostSession.GatherArrivalReceived += HostReceiveGatherArrival;
+            _hostSession.BossGoRequested += HostHandleBossGo;
             _hostSession.ChatSendRequested += (pid, msg) => HostAcceptChat(pid, msg != null ? msg.Text : string.Empty);
             _hostSession.CutsceneTriggerReceived += HostReceiveCutscene;
             _hostSession.SavePresenceReceived += HostObservePresence;
             _hostSession.PlayerPresenceReceived += (pid, inGame) =>
             {
+                if (inGame) _guestGatherVisibleSince.TryAdd(pid, Time.unscaledTime);
+                else _guestGatherVisibleSince.Remove(pid);
                 InariOnlinePlugin.Log.LogInfo($"[Presence] 客人 P{pid} {(inGame ? "进入游戏" : "退出存档回到标题")}");
                 try { _hostGame?.SetPlayerPresent(pid, inGame); } catch (Exception) { }
             };
@@ -2269,17 +2371,7 @@ namespace InariOnline.Mod
             };
             _hostSession.AvatarStateReceived += (pid, msg) =>
             {
-                try { PlayerCloneService.ApplyAvatarState(pid, msg); }
-                catch (Exception ex) { InariOnlinePlugin.Log.LogWarning($"[Avatar] 应用客人 P{pid} 姿态异常：{ex.Message}"); }
-                HostObserveGuestPose(pid, msg);
-                bool inBoss = msg != null && (msg.Flags & AvatarStateUtil.FlagInBossFight) != 0;
-                if (!_guestBossFight.TryGetValue(pid, out var prevBoss) || prevBoss != inBoss)
-                {
-                    _guestBossFight[pid] = inBoss;
-                    InariOnlinePlugin.Log.LogInfo($"[Gather] 客人 P{pid} 上报 BOSS 战状态：{(inBoss ? "在 BOSS 战中" : "不在 BOSS 战中")}");
-                }
-                if (msg != null && (msg.Flags & AvatarStateUtil.FlagVisible) != 0 && !string.IsNullOrEmpty(msg.SceneName))
-                    _guestSceneNames[pid] = msg.SceneName;
+                if (HostObserveGuestPose(pid, msg)) HostApplyGuestAvatar(pid, msg);
             };
             AttachGameplayRules();
             ResetGatherState();
@@ -2564,10 +2656,6 @@ namespace InariOnline.Mod
             _clientSession.ReturnedToLobbyReceived += msg =>
             {
                 InariOnlinePlugin.Log.LogInfo($"[Session] 回合 {msg.RoundId} 返回大厅：{msg.Code} {msg.Reason}");
-                PendingInvite = null; PendingInviteDeadline = 0f;
-                _guestPresenceInGame = null;
-                ResetGatherState();
-                CanGoToBoss = false; SelfInBossFight = false; BossFightActive = false;
                 _status = msg.Code == RoundEndReason.HostReturned ? Localized("session.host_round_ended")
                     : Localized(LoadRecoveryKey(msg.Code));
             };
@@ -2575,9 +2663,11 @@ namespace InariOnline.Mod
             _clientSession.SystemChatReceived += AddSystemChat;
             _clientSession.GatherInviteReceived += msg =>
             {
+                if (_clientGame?.HasActiveTempSave != true || msg.Summoner == _clientSession.LocalPlayerId) return;
                 PendingInvite = msg;
-                PendingInviteDeadline = Time.unscaledTime + Mathf.Max(0f, msg.RemainingMs / 1000f);
-                SetGatherNotice(Localized("notice.gather_invite", PlayerNameArgument(msg.Summoner)), 15f);
+                float remaining = msg.RemainingMs / 1000f;
+                PendingInviteDeadline = Time.unscaledTime + remaining;
+                SetGatherNotice(Localized("notice.gather_invite", PlayerNameArgument(msg.Summoner)), remaining);
             };
             _clientSession.GatherStateReceived += msg =>
             {
@@ -2585,44 +2675,14 @@ namespace InariOnline.Mod
                 BossFightActive = msg.BossActive;
                 CanGoToBoss = msg.BossActive && !msg.SelfInBossFight && msg.GoTarget != 255;
             };
-            _clientSession.GatherResolvedReceived += msg =>
+            _clientSession.GatherStartedReceived += msg =>
             {
-                if (msg.Teleported && !IsValidTeleportTarget(msg.SceneName, msg.X, msg.Y)) return;
-                if (PendingInvite != null && PendingInvite.InviteId == msg.InviteId) { PendingInvite = null; PendingInviteDeadline = 0f; }
-                if (msg.Reason == GatherResolveReason.Expired) { SetGatherNotice(Localized("notice.gather_expired_short")); return; }
-                if (msg.Reason == GatherResolveReason.Declined) { SetGatherNotice(Localized("notice.gather_declined_short")); return; }
-                bool self = _clientSession != null && msg.Responder == _clientSession.LocalPlayerId;
-                if (msg.Reason == GatherResolveReason.Failed)
-                {
-                    if (self) SetGatherNotice(Localized("notice.gather_failed_different_scene"));
-                    return;
-                }
-                if (self && _clientGame?.HasActiveTempSave == true)
-                {
-                    if (msg.Teleported)
-                    {
-                        string targetScene = msg.SceneName ?? string.Empty;
-                        if (!IsGameSceneReadyNow(targetScene))
-                        {
-                            // 跨场景：先切换到目标场景，等场景加载完成后再传送到目标坐标
-                            bool goBoss = msg.Reason == GatherResolveReason.GoToBoss;
-                            SetGatherNotice(Localized("notice.scene_switching", targetScene), 30f);
-                            ScheduleGuestTeleport(targetScene, msg.X, msg.Y, goBoss);
-                        }
-                        else
-                        {
-                            bool ok = _clientGame.TeleportLocalPlayerTo(msg.X, msg.Y);
-                            if (ok) SetGatherNotice(msg.Reason == GatherResolveReason.GoToBoss
-                                ? Localized("notice.teleport_go_to_boss") : Localized("notice.teleport_to_summoner"));
-                            else SetGatherNotice(Localized("notice.gather_teleport_failed"), 8f);
-                        }
-                    }
-                    else if (msg.Reason == GatherResolveReason.GoToBoss || msg.Reason == GatherResolveReason.Accepted)
-                    {
-                        SetGatherNotice(Localized("notice.gather_failed_different_scene"));
-                    }
-                }
+                _guestStartedGather = msg.Recipients == 0 ? 0 : msg.InviteId;
+                _guestStartedGatherDeadline = msg.Recipients == 0 ? 0f : Time.unscaledTime + GatherRuleEngine.GatherDurationSeconds;
+                ShowGatherStarted(_clientSession.LocalPlayerId, msg.Recipients);
             };
+            _clientSession.GatherTeleportReceived += GuestReceiveGatherTeleport;
+            _clientSession.GatherResolvedReceived += GuestReceiveGatherResult;
             ResetGatherState();
             ResetChatState();
 
@@ -2728,7 +2788,7 @@ namespace InariOnline.Mod
             CombatSyncRuntime.GetHostCombatPose = null;
             ShurikenFxRuntime.OnLocalFx = null;
             ClearCombatRound();
-            if (_hostSession != null) DetachGameplayRules(resumeDeath: _hostRoundScene.InRound);
+            if (_hostSession != null) DetachGameplayRules(resumeDeath: _hostRoundScene.InRound && !IsMainMenuSceneLoaded());
             try { _hostSession?.Dispose(); } catch { }
             _hostSession = null;
             _hostAdapter?.Dispose();

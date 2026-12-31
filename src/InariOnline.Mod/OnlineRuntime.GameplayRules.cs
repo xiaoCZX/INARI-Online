@@ -124,12 +124,11 @@ namespace InariOnline.Mod
             ResetGameplayRound(resumeDeath: resumeDeath);
         }
 
-        private static void ResetGameplayRound(bool resumeDeath = false)
+        private static void ResetGameplayRound(bool resumeDeath = false, bool keepHostSave = false)
         {
-            bool hadCatchUp = _pendingHostTp.Active && _pendingHostTp.IsCatchUp || _pendingGuestTp.Active && _pendingGuestTp.IsCatchUp ||
-                CatchUpCanUse || CatchUpForceActive;
             if (resumeDeath) RespawnRuleRuntime.RestartNow();
-            RespawnRuleRuntime.ResetForSession();
+            if (keepHostSave) RespawnRuleRuntime.InterruptHostRound();
+            else RespawnRuleRuntime.ResetForSession();
             CutsceneSync.ResetSession(resumeLocalTriggers: resumeDeath);
             _cutsceneGates.Clear();
             _cutsceneHud.Clear();
@@ -149,8 +148,6 @@ namespace InariOnline.Mod
             _guestCatchUps.Clear();
             _pendingHostTp.CatchUpReservationId = 0;
             _pendingGuestTp.CatchUpReservationId = 0;
-            if (_pendingHostTp.IsCatchUp) _pendingHostTp.Active = false;
-            if (_pendingGuestTp.IsCatchUp) _pendingGuestTp.Active = false;
             _catchUpEngine = null;
             _lastCatchUpCommand = 0;
             _guestPresenceInGame = null;
@@ -161,7 +158,7 @@ namespace InariOnline.Mod
             _lastCatchUpStateSent.Clear();
             _lastCatchUpStateSentAt.Clear();
             ClearCatchUpUi();
-            if (hadCatchUp) { _gatherNotice = null; _gatherNoticeUntil = 0f; }
+            ResetGatherState();
         }
 
         private static void BeginHostNetworkRound()
@@ -208,6 +205,7 @@ namespace InariOnline.Mod
                 _catchUpEngine?.RemovePlayer(new PlayerId(pid));
             }
             else _catchUpEngine?.ClearPlayerCheckpointProgress(new PlayerId(pid));
+            HostRemoveGatherPlayer(pid);
             foreach (var gate in _cutsceneGates.Values)
                 if (gate.Barrier.Remove(pid)) LogCutsceneProgress(gate);
         }
@@ -221,21 +219,22 @@ namespace InariOnline.Mod
             if (!present) RemoveGuestRuleState(pid, disconnected: false);
         }
 
-        private static void HostObserveGuestPose(byte pid, AvatarStateMsg avatar)
+        private static bool HostObserveGuestPose(byte pid, AvatarStateMsg avatar)
         {
-            if (_hostSession.State != SessionState.InGame || avatar.RoundId != _hostSession.RoundId || !_team.IsPresent(pid)) return;
+            if (_hostSession.State != SessionState.InGame || avatar.RoundId != _hostSession.RoundId || !_team.IsPresent(pid)) return false;
             if (!_recentRulePoses.TryGetValue(pid, out var recent))
                 _recentRulePoses[pid] = recent = new List<RulePose>(48);
             if (recent.Count > 0)
             {
                 var last = recent[recent.Count - 1].Avatar;
-                if (!Sequence.IsNewer(avatar.Seq, last.Seq)) return;
+                if (!Sequence.IsNewer(avatar.Seq, last.Seq)) return false;
                 if (last.SceneName != avatar.SceneName || avatar.SceneHash == 0) recent.Clear();
             }
             if (recent.Count == 48) recent.RemoveAt(0);
             float now = Time.unscaledTime;
             recent.Add(new RulePose(avatar, now));
             if (avatar.SceneHash != 0) _team.ObservePose(pid, now);
+            return true;
         }
 
         private static void HostReceiveLife(byte pid, DeathStateMsg msg)
@@ -248,13 +247,13 @@ namespace InariOnline.Mod
                 FinishGuestCatchUp(pid, false, Time.unscaledTime);
         }
 
-        private static void HostPollTeamWipe(float now)
+        private static void HostPollTeamWipe(float now, bool hostInGame)
         {
             if (_hostSession == null || _hostSession.State == SessionState.Closed ||
                 CoopRuntime.Rules?.DeathMode != DeathMode.SpectateUntilNextRespawnPoint) return;
 
             var gm = Singleton<GameManager>.Instance;
-            bool hostWaiting = RespawnRuleRuntime.Spectating && RespawnRuleRuntime.WaitingRespawn &&
+            bool hostWaiting = hostInGame && RespawnRuleRuntime.Spectating && RespawnRuleRuntime.WaitingRespawn &&
                 gm?.PlayMode != PlayMode.PauseMode && RespawnCheckpointObjects.TryGetActiveScene(gm, out _);
             if (_team.TryCollectWipe(RespawnRuleRuntime.DeathId, hostWaiting, now, _wipeGuests))
             {
@@ -774,6 +773,10 @@ namespace InariOnline.Mod
                     _localCheckpointReports.Clear();
                     _lastGuestLife = null;
                     ClearCatchUpUi();
+                    ClearGatherPrompt();
+                    _guestStartedGather = 0;
+                    _guestStartedGatherDeadline = 0f;
+                    CanGoToBoss = SelfInBossFight = BossFightActive = false;
                 }
                 var presence = new PlayerPresenceMsg { RoundId = _clientSession.RoundId, InSave = present, InGame = showAvatar };
                 if (TrySendGuestRule(presence.Encode(), warn: false))
@@ -792,9 +795,10 @@ namespace InariOnline.Mod
             if (!hasTempSave)
             {
                 CancelPendingCatchUp(_pendingGuestTp, false);
-                _pendingGuestTp.Active = false;
+                TickPendingGuestTeleport(now);
             }
             if (_guestArrival != null && TrySendGuestRule(_guestArrival.Encode())) _guestArrival = null;
+            if (_guestGatherArrival != null && TrySendGuestRule(_guestGatherArrival.Encode(), warn: false)) _guestGatherArrival = null;
             if (_guestPresenceInGame != true || !present) return;
 
             var life = RespawnRuleRuntime.ObserveLife(gm?.PlayerStateMachine);
@@ -870,7 +874,7 @@ namespace InariOnline.Mod
                     RespawnRuleRuntime.ObserveLife(gm.PlayerStateMachine) == TeamPlayerObservation.Alive &&
                     RespawnCheckpointObjects.TryGetActiveScene(gm, out _);
             }
-            return _team.IsPresent(pid) && _team.GetObservation(pid, now) == TeamPlayerObservation.Alive &&
+            return !_gatherTransfers.IsPending(pid) && _team.IsPresent(pid) && _team.GetObservation(pid, now) == TeamPlayerObservation.Alive &&
                 TryGetRulePose(pid, now, out var pose) && pose.Avatar.Hp != 0 && pose.Avatar.SceneHash != 0;
         }
 
@@ -889,8 +893,8 @@ namespace InariOnline.Mod
 
             if (pid == 0)
             {
-                ScheduleHostTeleport(target.Scene, target.X, target.Y, isInvite: false, inviteId: 0,
-                    goToBoss: false, isCatchUp: true, forced: forced, catchUpReservationId: reservation.ReservationId);
+                ScheduleLocalTeleport(_pendingHostTp, target.Scene, target.X, target.Y,
+                    catchUpReservationId: reservation.ReservationId, forced: forced);
                 return;
             }
             var command = new CatchUpTeleportMsg
@@ -926,8 +930,8 @@ namespace InariOnline.Mod
                 SendGuestCatchUpArrival(msg.ReservationId, false);
                 return;
             }
-            ScheduleGuestTeleport(target.Scene, target.X, target.Y, goToBoss: false, isCatchUp: true,
-                forced: msg.Forced != 0, catchUpReservationId: msg.ReservationId);
+            ScheduleLocalTeleport(_pendingGuestTp, target.Scene, target.X, target.Y,
+                catchUpReservationId: msg.ReservationId, forced: msg.Forced != 0);
         }
 
         private static void SendGuestCatchUpArrival(ulong id, bool landed)

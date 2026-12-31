@@ -107,6 +107,8 @@ namespace InariOnline.Core.Net
         public event Action<string> BaselineRecoveryFailed;
         public event Action<GatherInviteMsg> GatherInviteReceived;
         public event Action<GatherResolvedMsg> GatherResolvedReceived;
+        public event Action<GatherStartedMsg> GatherStartedReceived;
+        public event Action<GatherTeleportMsg> GatherTeleportReceived;
         public event Action<GatherStateMsg> GatherStateReceived;
         public event Action<CutsceneSyncMsg> CutsceneSyncReceived;
         public event Action<ChatBroadcastMsg> ChatBroadcastReceived;
@@ -440,6 +442,14 @@ namespace InariOnline.Core.Net
                 case MsgId.GatherResolved:
                     if (!GatherResolvedMsg.TryDecode(r, out var gr)) InvalidPackets++;
                     else if (IsCurrentRound(gr.RoundId)) GatherResolvedReceived?.Invoke(gr);
+                    break;
+                case MsgId.GatherStarted:
+                    if (!GatherStartedMsg.TryDecode(r, out var gatherStarted)) InvalidPackets++;
+                    else if (IsCurrentRound(gatherStarted.RoundId)) GatherStartedReceived?.Invoke(gatherStarted);
+                    break;
+                case MsgId.GatherTeleport:
+                    if (!GatherTeleportMsg.TryDecode(r, out var gatherTeleport)) InvalidPackets++;
+                    else if (IsCurrentRound(gatherTeleport.RoundId)) GatherTeleportReceived?.Invoke(gatherTeleport);
                     break;
                 case MsgId.GatherState:
                     if (!GatherStateMsg.TryDecode(r, out var gs)) InvalidPackets++;

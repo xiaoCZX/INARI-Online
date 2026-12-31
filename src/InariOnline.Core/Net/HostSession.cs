@@ -141,6 +141,7 @@ namespace InariOnline.Core.Net
         public event Action<byte, LoadFailure> PlayerLoadFailed;
         public event Action<byte> GatherRequested;
         public event Action<byte, GatherResponseMsg> GatherResponded;
+        public event Action<byte, GatherArrivalMsg> GatherArrivalReceived;
         public event Action<byte> BossGoRequested;
         public event Action<byte, ChatSendMsg> ChatSendRequested;
         public event Action<byte, CutsceneTriggerMsg> CutsceneTriggerReceived;
@@ -378,6 +379,10 @@ namespace InariOnline.Core.Net
                         if (TryGetRoundPeer(peerId, gr.RoundId, out _)) GatherResponded?.Invoke(peerId, gr);
                     }
                     else InvalidPackets++;
+                    break;
+                case MsgId.GatherArrival:
+                    if (!GatherArrivalMsg.TryDecode(r, out var gatherArrival)) InvalidPackets++;
+                    else if (TryGetRoundPeer(peerId, gatherArrival.RoundId, out _)) GatherArrivalReceived?.Invoke(peerId, gatherArrival);
                     break;
                 case MsgId.BossGoRequest:
                     if (!SimpleExtraMessages.TryDecodeRound(r, out var bossRound)) InvalidPackets++;

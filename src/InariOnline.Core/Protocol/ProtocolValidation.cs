@@ -14,6 +14,31 @@ namespace InariOnline.Core.Protocol
 
         public static bool IsPlayerId(byte id) => id < ProtocolConstants.MaxPlayers;
 
+        internal static bool IsGatherLandingPosition(bool landed, string scene, float x, float y) =>
+            landed ? IsSceneName(scene) && IsCheckpointPosition(x, y) : scene == string.Empty && x == 0f && y == 0f;
+
+        internal static bool IsGatherArrival(GatherLanding landing, ushort sequence, string scene, float x, float y) =>
+            landing <= GatherLanding.FallbackSpawn && (landing != GatherLanding.Failed || sequence == 0) &&
+            IsGatherLandingPosition(landing != GatherLanding.Failed, scene, x, y);
+
+        internal static bool IsGatherResolution(uint invite, byte player, byte reason, bool accepted, bool teleported)
+        {
+            if (GatherResolveReason.EndsInvite(reason))
+                return invite != 0 && player == byte.MaxValue && !accepted && !teleported;
+            if (!IsPlayerId(player)) return false;
+            switch (reason)
+            {
+                case GatherResolveReason.Accepted: return invite != 0 && accepted && teleported;
+                case GatherResolveReason.GoToBoss: return invite == 0 && accepted && teleported;
+                case GatherResolveReason.FallbackSpawn: return accepted && teleported;
+                case GatherResolveReason.Declined:
+                case GatherResolveReason.Unavailable: return invite != 0 && !accepted && !teleported;
+                case GatherResolveReason.Failed:
+                case GatherResolveReason.TimedOut: return accepted && !teleported;
+                default: return false;
+            }
+        }
+
         public static bool IsCutsceneKey(string key)
         {
             if (string.IsNullOrEmpty(key)) return false;
@@ -95,6 +120,7 @@ namespace InariOnline.Core.Protocol
         {
             if (msg == null) return false;
             if (!AllFinite(msg.PosX, msg.PosY, msg.VelX, msg.VelY)) return false;
+            msg.PositionClamped |= !IsCheckpointPosition(msg.PosX, msg.PosY);
             msg.PosX = Clamp(msg.PosX, -MaxCoord, MaxCoord);
             msg.PosY = Clamp(msg.PosY, -MaxCoord, MaxCoord);
             msg.VelX = Clamp(msg.VelX, -MaxVelocity, MaxVelocity);

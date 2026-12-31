@@ -7,20 +7,21 @@ namespace InariOnline.Core.Protocol
     public sealed class GatherInviteMsg
     {
         public uint RoundId;
-        public byte InviteId;
+        public uint InviteId;
         public byte Summoner;
         public ushort RemainingMs;
         public byte[] Encode()
         {
-            var w = new PacketWriter(8);
-            w.WriteByte((byte)MsgId.GatherInvite); w.WriteUInt(RoundId); w.WriteByte(InviteId); w.WriteByte(Summoner); w.WriteUShort(RemainingMs);
+            var w = new PacketWriter(12);
+            w.WriteByte((byte)MsgId.GatherInvite); w.WriteUInt(RoundId); w.WriteUInt(InviteId); w.WriteByte(Summoner); w.WriteUShort(RemainingMs);
             return w.ToArray();
         }
         public static bool TryDecode(PacketReader r, out GatherInviteMsg msg)
         {
             msg = null;
-            if (!r.TryReadUInt(out var round) || !r.TryReadByte(out var id) || !r.TryReadByte(out var s) || !ProtocolValidation.IsPlayerId(s) ||
-                !r.TryReadUShort(out var ms) || !r.IsAtEnd) return false;
+            if (!r.TryReadUInt(out var round) || round == 0 || !r.TryReadUInt(out var id) || id == 0 || !r.TryReadByte(out var s) ||
+                !ProtocolValidation.IsPlayerId(s) || !r.TryReadUShort(out var ms) || ms == 0 ||
+                ms > GatherRuleEngine.GatherDurationSeconds * 1000 || !r.IsAtEnd) return false;
             msg = new GatherInviteMsg { RoundId = round, InviteId = id, Summoner = s, RemainingMs = ms };
             return true;
         }
@@ -29,17 +30,40 @@ namespace InariOnline.Core.Protocol
     public sealed class GatherResponseMsg
     {
         public uint RoundId;
-        public byte InviteId;
-        public bool Accept;
+        public uint InviteId;
+        public bool Accept; // 发起人发送 false 取消该邀请。
         public byte[] Encode()
         {
-            var w = new PacketWriter(7); w.WriteByte((byte)MsgId.GatherResponse); w.WriteUInt(RoundId); w.WriteByte(InviteId); w.WriteBool(Accept); return w.ToArray();
+            var w = new PacketWriter(10); w.WriteByte((byte)MsgId.GatherResponse); w.WriteUInt(RoundId); w.WriteUInt(InviteId); w.WriteBool(Accept); return w.ToArray();
         }
         public static bool TryDecode(PacketReader r, out GatherResponseMsg msg)
         {
             msg = null;
-            if (!r.TryReadUInt(out var round) || !r.TryReadByte(out var id) || !r.TryReadBool(out var acc) || !r.IsAtEnd) return false;
+            if (!r.TryReadUInt(out var round) || round == 0 || !r.TryReadUInt(out var id) || id == 0 || !r.TryReadBool(out var acc) || !r.IsAtEnd) return false;
             msg = new GatherResponseMsg { RoundId = round, InviteId = id, Accept = acc };
+            return true;
+        }
+    }
+
+    public sealed class GatherStartedMsg
+    {
+        public uint RoundId;
+        public uint InviteId;
+        public byte Recipients;
+
+        public byte[] Encode()
+        {
+            var w = new PacketWriter(10);
+            w.WriteByte((byte)MsgId.GatherStarted); w.WriteUInt(RoundId); w.WriteUInt(InviteId); w.WriteByte(Recipients);
+            return w.ToArray();
+        }
+
+        public static bool TryDecode(PacketReader r, out GatherStartedMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadUInt(out var round) || round == 0 || !r.TryReadUInt(out var id) || id == 0 ||
+                !r.TryReadByte(out var count) || count >= ProtocolConstants.MaxPlayers || !r.IsAtEnd) return false;
+            msg = new GatherStartedMsg { RoundId = round, InviteId = id, Recipients = count };
             return true;
         }
     }
@@ -141,24 +165,35 @@ namespace InariOnline.Core.Protocol
         public const byte Declined = 1;
         public const byte Expired = 2;
         public const byte GoToBoss = 3;
-        public const byte Failed = 4; // 传送失败（双方不在同一场景 / 目的地没有可站立地面）
+        public const byte Failed = 4;
+        public const byte FallbackSpawn = 5;
+        public const byte Cancelled = 6;
+        public const byte Completed = 7;
+        public const byte TimedOut = 8;
+        public const byte Unavailable = 9;
+
+        public static bool EndsInvite(byte reason) => reason == Expired || reason == Cancelled || reason == Completed;
     }
 
     public sealed class GatherResolvedMsg
     {
         public uint RoundId;
-        public byte InviteId;
+        public uint InviteId;
         public byte Responder;
         public bool Accepted;
         public bool Teleported;
         public float X;
         public float Y;
         public byte Reason;
-        public string SceneName = string.Empty; // 目标位置所在关卡场景名（跨场景时客人端先切换到该场景，加载完成后再传送）
+        public string SceneName = string.Empty; // 实际落地的场景。
+
+        public bool ClosesPrompt(uint invite, byte localPlayer) => invite != 0 && InviteId == invite &&
+            (Responder == localPlayer || GatherResolveReason.EndsInvite(Reason));
+
         public byte[] Encode()
         {
             var w = new PacketWriter(100);
-            w.WriteByte((byte)MsgId.GatherResolved); w.WriteUInt(RoundId); w.WriteByte(InviteId); w.WriteByte(Responder); w.WriteBool(Accepted);
+            w.WriteByte((byte)MsgId.GatherResolved); w.WriteUInt(RoundId); w.WriteUInt(InviteId); w.WriteByte(Responder); w.WriteBool(Accepted);
             w.WriteBool(Teleported); w.WriteFloat(X); w.WriteFloat(Y); w.WriteByte(Reason);
             w.WriteString(SceneName ?? string.Empty, ProtocolConstants.MaxStringBytes);
             return w.ToArray();
@@ -166,12 +201,72 @@ namespace InariOnline.Core.Protocol
         public static bool TryDecode(PacketReader r, out GatherResolvedMsg msg)
         {
             msg = null;
-            if (!r.TryReadUInt(out var round) || !r.TryReadByte(out var id) || !r.TryReadByte(out var resp) ||
-                !r.TryReadBool(out var acc) || (!ProtocolValidation.IsPlayerId(resp) && (resp != byte.MaxValue || acc)) ||
-                !r.TryReadBool(out var tp) || (tp && !acc) || !r.TryReadFloat(out var x) || !r.TryReadFloat(out var y) ||
-                !r.TryReadByte(out var reason) || reason > GatherResolveReason.Failed || !r.TryReadString(ProtocolConstants.MaxStringBytes, out var scene) || !r.IsAtEnd ||
-                !ProtocolValidation.IsCheckpointPosition(x, y) || ((tp || scene.Length != 0) && !ProtocolValidation.IsSceneName(scene))) return false;
+            if (!r.TryReadUInt(out var round) || round == 0 || !r.TryReadUInt(out var id) || !r.TryReadByte(out var resp) ||
+                !r.TryReadBool(out var acc) || !r.TryReadBool(out var tp) || !r.TryReadFloat(out var x) || !r.TryReadFloat(out var y) ||
+                !r.TryReadByte(out var reason) || !r.TryReadString(ProtocolConstants.MaxStringBytes, out var scene) || !r.IsAtEnd ||
+                !ProtocolValidation.IsGatherResolution(id, resp, reason, acc, tp) ||
+                !ProtocolValidation.IsGatherLandingPosition(tp, scene, x, y)) return false;
             msg = new GatherResolvedMsg { RoundId = round, InviteId = id, Responder = resp, Accepted = acc, Teleported = tp, X = x, Y = y, Reason = reason, SceneName = scene };
+            return true;
+        }
+    }
+
+    /// <summary>房主发给实际执行传送的客人。</summary>
+    public sealed class GatherTeleportMsg
+    {
+        public uint RoundId, InviteId; // InviteId 为 0 表示主动前往 BOSS 战。
+        public ulong TransferId;
+        public string SceneName = string.Empty;
+        public float X, Y;
+
+        public byte[] Encode()
+        {
+            var w = new PacketWriter(100);
+            w.WriteByte((byte)MsgId.GatherTeleport); w.WriteUInt(RoundId); w.WriteULong(TransferId); w.WriteUInt(InviteId);
+            w.WriteString(SceneName, ProtocolConstants.MaxStringBytes); w.WriteFloat(X); w.WriteFloat(Y);
+            return w.ToArray();
+        }
+
+        public static bool TryDecode(PacketReader r, out GatherTeleportMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadUInt(out var round) || round == 0 || !r.TryReadULong(out var transfer) || transfer == 0 ||
+                !r.TryReadUInt(out var invite) || !r.TryReadString(ProtocolConstants.MaxStringBytes, out var scene) ||
+                !r.TryReadFloat(out var x) || !r.TryReadFloat(out var y) || !r.IsAtEnd ||
+                !ProtocolValidation.IsGatherLandingPosition(true, scene, x, y)) return false;
+            msg = new GatherTeleportMsg { RoundId = round, TransferId = transfer, InviteId = invite, SceneName = scene, X = x, Y = y };
+            return true;
+        }
+    }
+
+    public enum GatherLanding : byte { Failed, ArrivedTarget, FallbackSpawn }
+
+    /// <summary>客人回报实际落地结果和相应姿态序号，由房主按连接及传送编号核对。</summary>
+    public sealed class GatherArrivalMsg
+    {
+        public uint RoundId;
+        public ulong TransferId;
+        public GatherLanding Landing;
+        public ushort AvatarSequence;
+        public string SceneName = string.Empty;
+        public float X, Y;
+
+        public byte[] Encode()
+        {
+            var w = new PacketWriter(100);
+            w.WriteByte((byte)MsgId.GatherArrival); w.WriteUInt(RoundId); w.WriteULong(TransferId); w.WriteByte((byte)Landing);
+            w.WriteUShort(AvatarSequence); w.WriteString(SceneName, ProtocolConstants.MaxStringBytes); w.WriteFloat(X); w.WriteFloat(Y);
+            return w.ToArray();
+        }
+
+        public static bool TryDecode(PacketReader r, out GatherArrivalMsg msg)
+        {
+            msg = null;
+            if (!r.TryReadUInt(out var round) || round == 0 || !r.TryReadULong(out var transfer) || transfer == 0 ||
+                !r.TryReadByte(out var landing) || !r.TryReadUShort(out var seq) ||
+                !r.TryReadString(ProtocolConstants.MaxStringBytes, out var scene) || !r.TryReadFloat(out var x) || !r.TryReadFloat(out var y) || !r.IsAtEnd ||
+                !ProtocolValidation.IsGatherArrival((GatherLanding)landing, seq, scene, x, y)) return false;
+            msg = new GatherArrivalMsg { RoundId = round, TransferId = transfer, Landing = (GatherLanding)landing, AvatarSequence = seq, SceneName = scene, X = x, Y = y };
             return true;
         }
     }
@@ -192,7 +287,7 @@ namespace InariOnline.Core.Protocol
         public static bool TryDecode(PacketReader r, out GatherStateMsg msg)
         {
             msg = null;
-            if (!r.TryReadUInt(out var round) || !r.TryReadBool(out var self) || !r.TryReadBool(out var active) ||
+            if (!r.TryReadUInt(out var round) || round == 0 || !r.TryReadBool(out var self) || !r.TryReadBool(out var active) ||
                 !r.TryReadByte(out var target) || (target != byte.MaxValue && !ProtocolValidation.IsPlayerId(target)) || !r.IsAtEnd) return false;
             msg = new GatherStateMsg { RoundId = round, SelfInBossFight = self, BossActive = active, GoTarget = target };
             return true;

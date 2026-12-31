@@ -1,5 +1,4 @@
 using System;
-using System.Text;
 using DHUtil.Player.Animation;
 using InariOnline.Core.Net;
 using InariOnline.Core.Protocol;
@@ -11,9 +10,9 @@ namespace InariOnline.Game.Coop
     /// <summary>角色姿态/场景哈希采集工具：房主快照、客人 AvatarState 上报、双端镜像/代理共用同一套编码。</summary>
     public static class AvatarStateUtil
     {
-        public const byte FlagVisible = 1;
-        public const byte FlagInBossFight = 2; // 客人本机正在 BOSS 战场地中（本地世界自行判定，随姿态上报给房主用于召集/前往BOSS战）
-        public const byte FlagDead = 4;        // 死亡动画或联机复活等待
+        public const byte FlagVisible = AvatarStateMsg.FlagVisible;
+        public const byte FlagInBossFight = AvatarStateMsg.FlagInBossFight;
+        public const byte FlagDead = AvatarStateMsg.FlagDead;
 
         public const string PersistableSceneName = "PersistableGameScene";
 
@@ -74,12 +73,7 @@ namespace InariOnline.Game.Coop
             return string.Empty;
         }
 
-        public static uint HashScene(string name)
-        {
-            if (string.IsNullOrEmpty(name)) return 0u;
-            var bytes = Encoding.UTF8.GetBytes(name);
-            return Crc32.Compute(bytes, 0, bytes.Length);
-        }
+        public static uint HashScene(string name) => Crc32.ComputeUtf8(name);
 
         /// <summary>本地当前关卡场景哈希；不在游戏关卡（标题/加载中）返回 0。</summary>
         public static uint GetLocalSceneHash(GameManager gm)

@@ -1,6 +1,8 @@
-# 剧情、死亡与检查点（v21 引入，适用 v26）
+# 剧情、死亡与检查点（v21 引入，适用 v27）
 
-房主和客人需使用协议 v26 / Pump v3。`GameBuildCatalog.ProtocolVersion` 同时驱动游戏会话握手、大厅版本门禁与 `PluginInfo.ProtocolVersion`。语音包使用版本 2。
+房主和客人需使用协议 v27 / Pump v3。`GameBuildCatalog.ProtocolVersion` 同时驱动游戏会话握手、大厅版本门禁与 `PluginInfo.ProtocolVersion`。语音包使用版本 2。
+
+模式 1 中，房主仍在存档时，开局加载取消或唯一客人离房会保留本次死亡接管，并在原版死亡回调就绪且关闭暂停菜单后重开一次。确认退标题时清理死亡等待。多人死亡时仍按在场玩家的等待回执处理。[死亡等待与召集手工验证](../tests/InariOnline.Tests/DeathGather.manual.md)
 
 ## 消息与状态
 
