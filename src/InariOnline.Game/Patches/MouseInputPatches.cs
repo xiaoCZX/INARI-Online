@@ -1,6 +1,5 @@
 using HarmonyLib;
 using InariOnline.Game.Input;
-using UnityEngine;
 
 namespace InariOnline.Game.Patches
 {
@@ -18,15 +17,15 @@ namespace InariOnline.Game.Patches
         private static bool Prefix() => !UiInputGate.RightHijacked;
     }
 
-    /// <summary>不向游戏事件总线广播被劫持的鼠标攻击/投掷输入事件。</summary>
+    /// <summary>拦截文本输入和面板点击产生的游戏输入广播。</summary>
     [HarmonyPatch(typeof(InputManager), "PublishInputEvent")]
-    internal static class Patch_InputManager_PublishInputEventMouseHijack
+    internal static class Patch_InputManager_PublishInputEventHijack
     {
-        private static bool Prefix(string key)
+        private static bool Prefix(string __0)
         {
-            if (string.IsNullOrEmpty(key)) return true;
-            if ((key == "MS_Attack" || key == "Attack") && UiInputGate.LeftHijacked) return false;
-            if ((key == "MS_Throw" || key == "Throw") && UiInputGate.RightHijacked) return false;
+            if (UiInputGate.TextInputActive) return false;
+            if ((__0 == "MS_Attack" || __0 == "Attack") && UiInputGate.LeftHijacked) return false;
+            if ((__0 == "MS_Throw" || __0 == "Throw") && UiInputGate.RightHijacked) return false;
             return true;
         }
     }
@@ -44,14 +43,19 @@ namespace InariOnline.Game.Patches
         private static bool Prefix() => !UiInputGate.PointerOverPanel;
     }
 
-    /// <summary>第三道保险：角色状态机收到 Attack/Throw 动作时，若鼠标点击正被联机 UI 劫持则直接忽略。</summary>
+    /// <summary>拦截进入本地角色状态机的输入，包括绕过 IsInputable 的 Move 和 RightStick。</summary>
     [HarmonyPatch(typeof(PlayerStateMachine), "InputActionEvent")]
-    internal static class Patch_PlayerStateMachine_InputActionEventMouseHijack
+    internal static class Patch_PlayerStateMachine_InputActionEventHijack
     {
-        private static bool Prefix(KeyType keyType)
+        private static bool Prefix(PlayerStateMachine __instance, KeyType __0)
         {
-            if (keyType == KeyType.Attack && UiInputGate.LeftHijacked) return false;
-            if (keyType == KeyType.Throw && UiInputGate.RightHijacked) return false;
+            if (UiInputGate.TextInputActive)
+            {
+                var game = Singleton<GameManager>.Instance;
+                if (game != null && ReferenceEquals(game.PlayerStateMachine, __instance)) return false;
+            }
+            if (__0 == KeyType.Attack && UiInputGate.LeftHijacked) return false;
+            if (__0 == KeyType.Throw && UiInputGate.RightHijacked) return false;
             return true;
         }
     }
