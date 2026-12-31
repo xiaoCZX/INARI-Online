@@ -14,6 +14,12 @@ namespace InariOnline.Game.Patches
             var machine = gm != null ? gm.PlayerStateMachine : null;
             return machine != null && machine.ShurikenModule == module ? machine : null;
         }
+
+        internal static void Remove(ShurikenObject shuriken)
+        {
+            try { ShurikenFxRuntime.OnLocalRemove(shuriken); }
+            catch (Exception ex) { CoopLog.W("[ShurikenFx] 上报移除失败：" + ex.Message); }
+        }
     }
 
     [HarmonyPatch(typeof(ShurikenObject), nameof(ShurikenObject.Shoot), typeof(int), typeof(float), typeof(InGameEntity))]
@@ -31,6 +37,8 @@ namespace InariOnline.Game.Patches
             Launches.Remove(shuriken);
             return launch.Id;
         }
+
+        private static void Prefix(ShurikenObject __instance) => ShurikenFxHooks.Remove(__instance);
 
         private static void Postfix(ShurikenObject __instance, bool __runOriginal)
         {
@@ -63,12 +71,38 @@ namespace InariOnline.Game.Patches
                 if (machine == null || __state.Scene != CombatSyncRuntime.GetLocalScene()) return;
                 // Native CreateShuriken clears the list first. A pooled object can be launched again with the same list count.
                 foreach (var shuriken in __instance.ActiveShurikens)
-                    if (shuriken != null && shuriken.PlayerInGameEntity == machine.Entity &&
-                        Patch_ShurikenObject_Shoot_CoopFx.TakeLaunch(shuriken, __state.Before) != 0)
-                        ShurikenFxRuntime.OnLocalThrow(shuriken, machine, __state.Scene);
+                {
+                    if (shuriken == null || shuriken.PlayerInGameEntity != machine.Entity) continue;
+                    ulong id = Patch_ShurikenObject_Shoot_CoopFx.TakeLaunch(shuriken, __state.Before);
+                    if (id != 0) ShurikenFxRuntime.OnLocalThrow(shuriken, machine, __state.Scene, id);
+                }
             }
             catch (Exception ex) { CoopLog.W("[ShurikenFx] 上报投掷失败：" + ex.Message); }
         }
+    }
+
+    [HarmonyPatch(typeof(ShurikenObject), "OnHit", typeof(GameObject))]
+    internal static class Patch_ShurikenObject_OnHit_CoopFx
+    {
+        private static void Postfix(ShurikenObject __instance, GameObject __0, bool __runOriginal)
+        {
+            if (!__runOriginal) return;
+            try { ShurikenFxRuntime.OnLocalStick(__instance, __0); }
+            catch (Exception ex) { CoopLog.W("[ShurikenFx] 上报钉附失败：" + ex.Message); }
+        }
+    }
+
+    // TryDestroyShuriken detaches immediately, including the fade-out cases.
+    [HarmonyPatch(typeof(ShurikenObject), "DetachFromWorld")]
+    internal static class Patch_ShurikenObject_DetachFromWorld_CoopFx
+    {
+        private static void Prefix(ShurikenObject __instance) => ShurikenFxHooks.Remove(__instance);
+    }
+
+    [HarmonyPatch(typeof(ShurikenObject), "OnDisable")]
+    internal static class Patch_ShurikenObject_OnDisable_CoopFx
+    {
+        private static void Prefix(ShurikenObject __instance) => ShurikenFxHooks.Remove(__instance);
     }
 
     [HarmonyPatch(typeof(PlayerShurikenModule), nameof(PlayerShurikenModule.ShurikenTeleport))]

@@ -20,6 +20,8 @@ namespace InariOnline.Core.Rules
         private const int KunaiLaunchLifetimeMs = 15000;
         public const float FxMaxSpeed = 160f;
         public const float FxMaxRange = 48f;
+        public const float FxMaxAnchorOffset = 32f;
+        public const int MaxKunaiVisualsPerPlayer = 8;
         internal const byte AvatarVisible = 1;
         internal const byte AvatarDead = 4;
 
@@ -94,8 +96,8 @@ namespace InariOnline.Core.Rules
         }
 
         internal static bool IsFxNearPose(ShurikenFxMsg fx, AvatarStateMsg pose) =>
-            Within(fx.X, fx.Y, pose.PosX, pose.PosY, 6f) ||
-            (fx.Kind == 1 && Within(fx.EndX, fx.EndY, pose.PosX, pose.PosY, 6f));
+            Within(fx.X, fx.Y, pose.PosX, pose.PosY, fx.Kind == ShurikenFxMsg.Stick ? FxMaxRange + 6f : 6f) ||
+            (fx.Kind == ShurikenFxMsg.Dash && Within(fx.EndX, fx.EndY, pose.PosX, pose.PosY, 6f));
 
         internal static bool MatchesKunaiThrow(CombatAttackMsg attack, ShurikenFxMsg launch)
         {

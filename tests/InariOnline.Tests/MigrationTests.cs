@@ -28,7 +28,7 @@ namespace InariOnline.Tests
         {
             var msg = new ShurikenFxMsg
             {
-                Stamp = new CombatStamp(2, 3, 42, 4, 5, 600), Owner = 1, Kind = 0, X = 1.5f, Y = -2.5f,
+                Stamp = new CombatStamp(2, 3, 42, 4, 5, 600), Owner = 1, VisualId = 1, X = 1.5f, Y = -2.5f,
                 Angle = 45f, Speed = 25f, Range = 30f, EndX = 3f, EndY = 4f
             };
             var bytes = msg.Encode();
@@ -37,6 +37,7 @@ namespace InariOnline.Tests
             Assert.Equal(msg.Stamp, d.Stamp);
             Assert.Equal((byte)1, d.Owner);
             Assert.Equal((byte)0, d.Kind);
+            Assert.Equal(1UL, d.VisualId);
             Assert.Equal(45f, d.Angle);
             Assert.Equal(25f, d.Speed);
             Assert.Equal(30f, d.Range);
@@ -57,7 +58,7 @@ namespace InariOnline.Tests
             CombatSyncTests.ReportPose(h, c, 42);
             ShurikenFxMsg hostGot = null; byte hostPid = 255;
             h.Host.ShurikenFxReceived += (pid, m) => { hostPid = pid; hostGot = m; };
-            var outgoing = new ShurikenFxMsg { Speed = 20f, Range = 20f };
+            var outgoing = new ShurikenFxMsg { VisualId = 1, Speed = 20f, Range = 20f };
             c.Session.SendShurikenFx(42, outgoing);
             outgoing.Owner = 3;
             h.Network.Host.RaisePacket(1, PacketChannel.Control, outgoing.Encode());
@@ -94,24 +95,24 @@ namespace InariOnline.Tests
             elsewhere.Session.ShurikenFxReceived += _ => Assert.Fail("delivered to another scene");
             h.Host.ShurikenFxReceived += (_, _) => Assert.Fail("rendered on host in another scene");
 
-            sender.Session.SendShurikenFx(42, new ShurikenFxMsg { X = 1f, Y = 2f, Speed = 95f, Range = 20f });
+            sender.Session.SendShurikenFx(42, new ShurikenFxMsg { VisualId = 1, X = 1f, Y = 2f, Speed = 95f, Range = 20f });
             h.Network.DeliverAll();
             Assert.Equal(1, calls);
             Assert.Equal((byte)1, lastFx.Owner);
             nearby.Endpoint.InjectFromHost(PacketChannel.Control, lastFx.Encode());
             Assert.Equal(1, calls);
 
-            sender.Session.SendShurikenFx(42, new ShurikenFxMsg { X = 999f, Y = 2f, Speed = 95f, Range = 20f });
+            sender.Session.SendShurikenFx(42, new ShurikenFxMsg { VisualId = 2, X = 999f, Y = 2f, Speed = 95f, Range = 20f });
             sender.Session.SendShurikenFx(42, new ShurikenFxMsg { Kind = 1, X = 1f, Y = 2f, EndX = 50f });
             h.Network.DeliverAll();
             Assert.Equal(1, calls);
 
-            sender.Session.SendShurikenFx(42, new ShurikenFxMsg { X = 1f, Y = 2f, Speed = 95f, Range = 20f });
+            sender.Session.SendShurikenFx(42, new ShurikenFxMsg { VisualId = 3, X = 1f, Y = 2f, Speed = 95f, Range = 20f });
             nearby.Session.SetCombatScene(0);
             CombatSyncTests.ReportPose(h, nearby, 42, seq: 2);
             Assert.Equal(1, calls);
 
-            sender.Session.SendShurikenFx(42, new ShurikenFxMsg { X = 1f, Y = 2f, Speed = 95f, Range = 20f });
+            sender.Session.SendShurikenFx(42, new ShurikenFxMsg { VisualId = 4, X = 1f, Y = 2f, Speed = 95f, Range = 20f });
             h.Host.Tick(0.7f);
             sender.Session.Tick(0.7f);
             nearby.Session.Tick(0.7f);

@@ -49,6 +49,7 @@ namespace InariOnline.Core.Net
         internal bool CombatPresent;
         internal AvatarStateMsg CombatPose;
         internal ShurikenFxMsg KunaiLaunch;
+        internal readonly ShurikenFxState KunaiVisuals = new ShurikenFxState();
         internal CombatAttackRate AttackRate = new CombatAttackRate();
 
         internal void ResetCombat()
@@ -64,6 +65,7 @@ namespace InariOnline.Core.Net
             CombatScene = 0;
             CombatPose = null;
             KunaiLaunch = null;
+            KunaiVisuals.Clear();
         }
     }
 
@@ -93,6 +95,7 @@ namespace InariOnline.Core.Net
         private byte[] _loadingStory;
         private bool _disposed;
         private uint _combatRound, _combatConnection, _combatScene, _combatVisit, _combatSequence;
+        private readonly ShurikenFxState _kunaiVisuals = new ShurikenFxState();
         private ulong _legacyGeneration;
 
         private sealed class PeerRate
@@ -252,6 +255,7 @@ namespace InariOnline.Core.Net
                 if (wasJoined)
                 {
                     peer.Joined = false;
+                    InvalidateCombatScene(peer);
                     try { _game.OnPlayerLeft(peerId, reason); }
                     finally { PlayerLeft?.Invoke(peerId, reason); }
                     TryFinishLoadingAfterRemoval();
@@ -407,7 +411,7 @@ namespace InariOnline.Core.Net
                         if (TryGetRoundPeer(peerId, pp.RoundId, out var presencePeer))
                         {
                             presencePeer.CombatPresent = pp.InGame;
-                            if (!presencePeer.CombatPresent) presencePeer.InvalidateCombatScene();
+                            if (!presencePeer.CombatPresent) InvalidateCombatScene(presencePeer);
                             SavePresenceReceived?.Invoke(peerId, pp.InSave);
                             PlayerPresenceReceived?.Invoke(peerId, pp.InGame);
                         }
@@ -460,10 +464,9 @@ namespace InariOnline.Core.Net
                         visit.Round == _combatRound && visit.Connection == combatPeer.CombatConnection &&
                         CombatPolicy.IsNewer(visit.Visit, combatPeer.CombatVisit))
                     {
+                        InvalidateCombatScene(combatPeer);
                         combatPeer.CombatScene = visit.SceneHash;
                         combatPeer.CombatVisit = visit.Visit;
-                        combatPeer.CombatPose = null;
-                        combatPeer.KunaiLaunch = null;
                     }
                     break;
                 default:
@@ -484,7 +487,7 @@ namespace InariOnline.Core.Net
             {
                 // An avatar can overtake the reliable visit announcement. It can invalidate the old pose
                 // immediately, but cannot authorize combat in the new visit until the announcement arrives.
-                if (CombatPolicy.IsNewer(msg.CombatVisit, peer.CombatVisit)) peer.InvalidateCombatScene();
+                if (CombatPolicy.IsNewer(msg.CombatVisit, peer.CombatVisit)) InvalidateCombatScene(peer);
                 if (msg.CombatVisit == peer.CombatVisit && msg.SceneHash == peer.CombatScene && peer.CombatPresent &&
                     (peer.CombatPose == null || Sequence.IsNewer(msg.Seq, peer.CombatPose.Seq)))
                     peer.CombatPose = msg;
@@ -497,6 +500,7 @@ namespace InariOnline.Core.Net
         public void SetCombatScene(uint sceneHash)
         {
             if (State != SessionState.InGame || _combatScene == sceneHash) return;
+            ClearShurikenFx(_kunaiVisuals, _combatScene);
             _combatScene = sceneHash;
             CombatPolicy.Next(ref _combatVisit);
             foreach (var peer in _peers.Values)
@@ -534,15 +538,44 @@ namespace InariOnline.Core.Net
 
         private void HandleShurikenFx(byte playerId, ShurikenFxMsg fx)
         {
-            if (!TryGetCombatPose(playerId, fx.Stamp.SceneHash, out var pose)) return;
-            var peer = _peers[playerId];
-            if (!MatchesCombatPeer(fx.Stamp, peer, CombatNowMs, CombatPolicy.FxLifetimeMs) ||
-                !CombatPolicy.IsFxNearPose(fx, pose) || !CombatPolicy.IsNewer(fx.Stamp.Sequence, peer.LastFx)) return;
+            if (!TryGetRoundPeer(playerId, fx.Stamp.Round, out var peer) || !peer.CombatPresent ||
+                !fx.Stamp.IsFor(_combatRound, peer.CombatConnection, peer.CombatScene, peer.CombatVisit) ||
+                (peer.LastFx != 0 && !CombatPolicy.IsNewer(fx.Stamp.Sequence, peer.LastFx))) return;
+            if (fx.Kind != ShurikenFxMsg.Remove &&
+                (!CombatPolicy.IsFresh(CombatNowMs, fx.Stamp.TimeMs, CombatPolicy.FxLifetimeMs) ||
+                 !TryGetCombatPose(playerId, fx.Stamp.SceneHash, out var pose) || !CombatPolicy.IsFxNearPose(fx, pose))) return;
+
             peer.LastFx = fx.Stamp.Sequence;
-            fx.Owner = playerId;
-            if (fx.Kind == 0) peer.KunaiLaunch = fx;
+            if (!peer.KunaiVisuals.TryApply(fx)) return;
+            if (fx.Kind == ShurikenFxMsg.Throw) peer.KunaiLaunch = fx;
             RelayShurikenFx(fx, fx.Stamp.SceneHash, fx.Stamp.TimeMs, playerId);
             if (fx.Stamp.SceneHash == _combatScene) ShurikenFxReceived?.Invoke(playerId, fx);
+        }
+
+        private void InvalidateCombatScene(HostPeerState peer)
+        {
+            ClearShurikenFx(peer.KunaiVisuals, peer.CombatScene, peer);
+            peer.InvalidateCombatScene();
+        }
+
+        private void ClearShurikenFx(ShurikenFxState visuals, uint scene, HostPeerState source = null)
+        {
+            if (State == SessionState.InGame && scene != 0)
+            {
+                uint now = CombatNowMs;
+                byte owner = source?.PlayerId ?? 0;
+                foreach (ulong id in visuals.VisualIds)
+                {
+                    var remove = new ShurikenFxMsg { Kind = ShurikenFxMsg.Remove, VisualId = id };
+                    RelayShurikenFx(remove, scene, now, owner);
+                    if (source != null && scene == _combatScene)
+                    {
+                        remove.Stamp = MakeCombatStamp(source, scene, now);
+                        ShurikenFxReceived?.Invoke(owner, remove);
+                    }
+                }
+            }
+            visuals.Clear();
         }
 
         private bool MatchesCombatPeer(CombatStamp stamp, HostPeerState peer, uint now, int lifetimeMs) =>
@@ -562,7 +595,8 @@ namespace InariOnline.Core.Net
 
         public void SendShurikenFx(uint scene, ShurikenFxMsg fx)
         {
-            if (State != SessionState.InGame || scene == 0 || scene != _combatScene || !ProtocolValidation.ValidateShurikenFx(fx)) return;
+            if (State != SessionState.InGame || scene == 0 || scene != _combatScene ||
+                !ProtocolValidation.ValidateShurikenFx(fx) || !_kunaiVisuals.TryApply(fx)) return;
             RelayShurikenFx(fx, scene, CombatNowMs, 0);
         }
 
@@ -574,7 +608,8 @@ namespace InariOnline.Core.Net
             {
                 foreach (var peer in _peers.Values)
                 {
-                    if (peer.PlayerId == owner || !TryGetCombatPose(peer.PlayerId, scene, out _)) continue;
+                    if (peer.PlayerId == owner || !peer.Joined || !peer.Connected || peer.CombatScene != scene) continue;
+                    if (fx.Kind != ShurikenFxMsg.Remove && !TryGetCombatPose(peer.PlayerId, scene, out _)) continue;
                     fx.Stamp = MakeCombatStamp(peer, scene, time);
                     SendControl(peer.PlayerId, fx.Encode());
                 }
@@ -910,6 +945,7 @@ namespace InariOnline.Core.Net
             peer.Joined = false;
             peer.Connected = false;
             peer.KickedOrLeft = 1;
+            InvalidateCombatScene(peer);
             // 不立即断开底层连接：让可靠有序的 Kick 消息先送达客人（否则客人可能先收到 RemoteClosed，误以为房主退出）；
             // Tick 中延迟 0.4 秒再断开连接。
             peer.KickedDisconnectAt = _clock + 0.4f;
@@ -985,6 +1021,7 @@ namespace InariOnline.Core.Net
             _tickAccumulator = 0f;
             _snapshotSeq = 0;
             _combatRound = _combatScene = _combatVisit = _combatSequence = 0;
+            _kunaiVisuals.Clear();
         }
 
         /// <summary>房主→所有客人：模式1 全体阵亡，通知所有客人统一在上一重生点复活。</summary>
