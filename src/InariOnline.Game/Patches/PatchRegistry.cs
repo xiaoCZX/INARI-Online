@@ -39,6 +39,7 @@ namespace InariOnline.Game.Patches
             public string Name;
             public Type PatchType;
             public bool Required;
+            public bool BossChallenge;
         }
 
         private static readonly Descriptor[] Descriptors =
@@ -79,6 +80,28 @@ namespace InariOnline.Game.Patches
             new Descriptor { Name = "ShurikenObject.DetachFromWorld coop fx (optional)", PatchType = typeof(Patch_ShurikenObject_DetachFromWorld_CoopFx), Required = false },
             new Descriptor { Name = "ShurikenObject.OnDisable coop fx (optional)", PatchType = typeof(Patch_ShurikenObject_OnDisable_CoopFx), Required = false },
             new Descriptor { Name = "PlayerShurikenModule.ShurikenTeleport coop fx (optional)", PatchType = typeof(Patch_PlayerShurikenModule_ShurikenTeleport_CoopFx), Required = false },
+            new Descriptor { Name = "BossChallengeSelectUI.StartSelected", PatchType = typeof(Patch_BossChallenge_Select), BossChallenge = true },
+            new Descriptor { Name = "GameManager.BossChallengeScene", PatchType = typeof(Patch_BossChallenge_Entry), BossChallenge = true },
+            new Descriptor { Name = "GameManager.MoveScene2NextStage (challenge)", PatchType = typeof(Patch_BossChallenge_Advance), BossChallenge = true },
+            new Descriptor { Name = "SceneMoveTrigger.OnTriggerEnter2D (challenge)", PatchType = typeof(Patch_BossChallenge_TravelTrigger), BossChallenge = true },
+            new Descriptor { Name = "BossBlackboard.PlayIntroCutSceneAndBoss (challenge)", PatchType = typeof(Patch_BossChallenge_Intro), BossChallenge = true },
+            new Descriptor { Name = "BossBlackboard.CommitBossStart (challenge)", PatchType = typeof(Patch_BossChallenge_Start), BossChallenge = true },
+            new Descriptor { Name = "BossChallengeStage.Update", PatchType = typeof(Patch_BossChallenge_TickStage), BossChallenge = true },
+            new Descriptor { Name = "BossChallengeStage.RecordClear", PatchType = typeof(Patch_BossChallenge_RecordStage), BossChallenge = true },
+            new Descriptor { Name = "BossChallengeTimer.CanInteract", PatchType = typeof(Patch_BossChallenge_CanRetry), BossChallenge = true },
+            new Descriptor { Name = "BossChallengeRecord.MarkCleared", PatchType = typeof(Patch_BossChallenge_MarkCleared), BossChallenge = true },
+            new Descriptor { Name = "BossChallengeRecord.SubmitTime", PatchType = typeof(Patch_BossChallenge_SubmitTime), BossChallenge = true },
+            new Descriptor { Name = "PlayerDeadState.StopBgmIfBossStarted (challenge)", PatchType = typeof(Patch_BossChallenge_DeathMusic), BossChallenge = true },
+            new Descriptor { Name = "BossChallengeBgmStopTrigger.OnTriggerEnter2D", PatchType = typeof(Patch_BossChallenge_ExitMusic), BossChallenge = true },
+            new Descriptor { Name = "Door.Toggle (challenge)", PatchType = typeof(Patch_BossChallenge_DoorToggle), BossChallenge = true },
+            new Descriptor { Name = "GameRestartScenarioEvent.StartScenario (challenge)", PatchType = typeof(Patch_BossChallenge_DeathRestart), BossChallenge = true },
+            new Descriptor { Name = "GameSequenceManager.RegisterDynamicObject (challenge)", PatchType = typeof(Patch_BossChallenge_BombSpawn), BossChallenge = true },
+            new Descriptor { Name = "KanaeChainBomb.Init (challenge)", PatchType = typeof(Patch_BossChallenge_ChainBombSpawn), BossChallenge = true },
+            new Descriptor { Name = "KeeperAxe.Launch (challenge)", PatchType = typeof(Patch_BossChallenge_AxeLaunch), BossChallenge = true },
+            new Descriptor { Name = "KanaeBomb.FixedUpdate (challenge)", PatchType = typeof(Patch_BossChallenge_BombTick), BossChallenge = true },
+            new Descriptor { Name = "KanaePetalField.IsPlayerDead (challenge)", PatchType = typeof(Patch_BossChallenge_PetalTargets), BossChallenge = true },
+            new Descriptor { Name = "KanaePetalField.AddOrbBurst (challenge)", PatchType = typeof(Patch_BossChallenge_OrbWarning), BossChallenge = true },
+            new Descriptor { Name = "KanaePetalField.DrawPetal (challenge)", PatchType = typeof(Patch_BossChallenge_PetalWarning), BossChallenge = true },
         };
 
         internal static MethodInfo RequireTarget(Type type, string name, bool isStatic, Type returnType, params Type[] parameters)
@@ -97,6 +120,7 @@ namespace InariOnline.Game.Patches
         public static PatchReport ApplyAll(Harmony harmony)
         {
             var report = new PatchReport();
+            bool challengeReady = true;
             foreach (var d in Descriptors)
             {
                 var status = new PatchStatus { Name = d.Name, PatchType = d.PatchType, Required = d.Required };
@@ -115,9 +139,17 @@ namespace InariOnline.Game.Patches
                     status.Error = cause.GetType().Name + ": " + cause.Message;
                 }
                 report.Add(status);
+                if (d.BossChallenge || d.PatchType == typeof(Patch_PlayerDeadState_Enter_CoopDeathRules) ||
+                    d.PatchType == typeof(Patch_HitActiveObservers_Notify_CoopCombat)) challengeReady &= status.Applied;
                 if (d.PatchType == typeof(Patch_TimelineModulePlayer_Play)) CutsceneSync.Available = status.Applied;
                 if (status.Applied) CoopLog.I($"[Patch] OK {d.Name}");
                 else CoopLog.W($"[Patch] {(d.Required ? "REQUIRED" : "OPTIONAL")} {d.Name} -> {status.Error}");
+            }
+            try { BossChallengeRuntime.Available = challengeReady && BossChallengeRuntime.CheckNativeBindings(); }
+            catch (Exception ex)
+            {
+                BossChallengeRuntime.Available = false;
+                CoopLog.W("[Patch] BossChallenge bindings: " + ex.GetBaseException().Message);
             }
             return report;
         }

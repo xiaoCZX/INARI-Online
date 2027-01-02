@@ -21,6 +21,8 @@ namespace InariOnline.Core.Net
         public Func<uint> CombatClockMs;
         public Func<float> CombatAttackPower;
         public Func<StorySyncMsg> BuildStorySync;
+        public bool SupportsBossChallenge;
+        public Func<bool> BossChallengeEntryClosed;
         /// <summary>房间密码校验值；非空时 JoinRequest 必须携带匹配的 PasswordProof。</summary>
         public byte[] RequiredPasswordProof = Array.Empty<byte>();
         public LobbyAdmission Admission;
@@ -36,6 +38,7 @@ namespace InariOnline.Core.Net
         public bool Ready;
         internal uint LoadedRoundId;
         internal bool StoryAcknowledged;
+        internal bool SupportsBossChallenge;
         internal float NextStorySendAt;
         internal byte[] StoryPayload;
         public byte[] RejoinToken = new byte[16]; // Reserved wire field. Host admission currently uses Steam identity.
@@ -111,6 +114,8 @@ namespace InariOnline.Core.Net
 
         public SessionState State { get; private set; } = SessionState.Lobby;
         public uint RoundId { get; private set; }
+        public bool IsBossChallenge { get; private set; }
+        private bool SendsStory => !IsBossChallenge && _options.BuildStorySync != null;
         public bool HostSceneReady { get; set; } = true;
         public RoundEndReason LastRoundEndReason { get; private set; }
         public uint HostTick => _hostTick;
@@ -329,6 +334,11 @@ namespace InariOnline.Core.Net
                         p.Ready = ready.Ready;
                         PlayerReadyChanged?.Invoke(peerId);
                     }
+                    break;
+                case MsgId.BossChallengeSupport:
+                    if (!r.IsAtEnd) { InvalidPackets++; break; }
+                    if (State == SessionState.Lobby && _peers.TryGetValue(peerId, out var capable) && capable.Joined)
+                        capable.SupportsBossChallenge = true;
                     break;
                 case MsgId.LoadComplete:
                     if (!LoadCompleteMsg.TryDecode(r, out var lc)) { InvalidPackets++; break; }
@@ -661,6 +671,11 @@ namespace InariOnline.Core.Net
                 RejectJoin(peerId, JoinRejectReason.GameBuildMismatch, $"game build {req.GameBuildHash:x8} != {_options.GameBuildHash:x8}");
                 return;
             }
+            if (IsBossChallenge || _options.BossChallengeEntryClosed?.Invoke() == true)
+            {
+                RejectJoin(peerId, JoinRejectReason.GameInProgress, BossChallengeRound.AdmissionClosed);
+                return;
+            }
             var admissionRejection = _options.Admission?.ValidateJoin(peer.Connection, req);
             if (admissionRejection.HasValue)
             {
@@ -760,9 +775,21 @@ namespace InariOnline.Core.Net
         }
 
         /// <summary>开始加载场景：Lobby → Loading，广播 BeginLoad；所有已加入客人 LoadComplete 后自动 StartSession。</summary>
-        public bool BeginLoad(string sceneId, byte mode = 0)
+        public bool CanBeginBossChallenge()
         {
-            if (State != SessionState.Lobby || !HostSceneReady || !ProtocolValidation.IsSceneName(sceneId) || mode > 1) return false;
+            if (!_options.SupportsBossChallenge) return false;
+            foreach (var peer in _peers.Values)
+                if (peer.Joined && !peer.SupportsBossChallenge) return false;
+            return true;
+        }
+
+        public bool BeginLoad(string sceneId, byte mode = BossChallengeRound.StoryMode)
+        {
+            if (State != SessionState.Lobby || !HostSceneReady || !ProtocolValidation.IsSceneName(sceneId) ||
+                !BossChallengeRound.MatchesScene(mode, sceneId)) return false;
+            bool challenge = mode == BossChallengeRound.ChallengeMode;
+            if (challenge && !CanBeginBossChallenge()) return false;
+            IsBossChallenge = challenge;
             _currentSceneId = sceneId;
             RoundId = CombatPolicy.Next(ref _roundCounter);
             _loadStartedAt = _clock;
@@ -770,7 +797,7 @@ namespace InariOnline.Core.Net
             SetState(SessionState.Loading);
             var msg = new BeginLoadMsg
             {
-                RoundId = RoundId, SceneId = sceneId, Mode = mode, HostTick = _hostTick, IncludesStory = _options.BuildStorySync != null
+                RoundId = RoundId, SceneId = sceneId, Mode = mode, HostTick = _hostTick, IncludesStory = SendsStory
             };
             var bytes = msg.Encode();
             foreach (var p in _peers.Values)
@@ -783,7 +810,7 @@ namespace InariOnline.Core.Net
         }
 
         private bool IsPeerLoaded(HostPeerState peer) => peer.LoadedRoundId == RoundId &&
-            (_options.BuildStorySync == null || peer.StoryAcknowledged);
+            (!SendsStory || peer.StoryAcknowledged);
 
         private bool AllJoinedLoaded()
         {
@@ -825,7 +852,7 @@ namespace InariOnline.Core.Net
 
         private void TrySendStory(HostPeerState peer)
         {
-            if (_options.BuildStorySync == null || !peer.Joined || peer.StoryAcknowledged || _clock < peer.NextStorySendAt) return;
+            if (!SendsStory || !peer.Joined || peer.StoryAcknowledged || _clock < peer.NextStorySendAt) return;
             peer.NextStorySendAt = _clock + 5f;
             try
             {
@@ -873,6 +900,12 @@ namespace InariOnline.Core.Net
         {
             if (State == SessionState.Closed || message?.HasKnownTemplate != true) return;
             Broadcast(PacketChannel.Control, PacketDelivery.ReliableOrdered, message.Encode());
+        }
+
+        public void BroadcastBossChallengeState(BossChallengeState state)
+        {
+            if (State == SessionState.InGame && IsBossChallenge && state.RoundId == RoundId)
+                Broadcast(PacketChannel.Control, PacketDelivery.ReliableOrdered, state.Encode());
         }
 
         public void SendSystemChat(byte playerId, SystemChatMsg message)
@@ -998,6 +1031,7 @@ namespace InariOnline.Core.Net
         public bool SuspendSessionToLobby(string reason, RoundEndReason code = RoundEndReason.HostReturned)
         {
             if (State != SessionState.InGame && State != SessionState.Loading) return false;
+            if (code == RoundEndReason.ChallengeReload && !IsBossChallenge) return false;
             var bytes = new ReturnToLobbyMsg { RoundId = RoundId, Code = code, Reason = reason ?? string.Empty }.Encode();
             List<byte> failed = null;
             foreach (var p in _peers.Values)
@@ -1022,6 +1056,7 @@ namespace InariOnline.Core.Net
         private void ClearRound()
         {
             RoundId = 0;
+            IsBossChallenge = false;
             _currentSceneId = string.Empty;
             _loadingStory = null;
             _tickAccumulator = 0f;

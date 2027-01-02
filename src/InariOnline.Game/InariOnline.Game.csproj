@@ -41,6 +41,10 @@
       <HintPath>$(GameManagedDir)\Inari.Runtime.dll</HintPath>
       <Private>false</Private>
     </Reference>
+    <Reference Include="FMODUnity">
+      <HintPath>$(GameManagedDir)/FMODUnity.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
     <Reference Include="Eflatun.SceneReference">
       <HintPath>$(GameManagedDir)\Eflatun.SceneReference.dll</HintPath>
       <Private>false</Private>

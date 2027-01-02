@@ -25,8 +25,10 @@ namespace InariOnline.Tests
         private const uint BuildHash = 0x09F6C2EDu;
         private static readonly byte[] Tag = PumpHello.TagFromHex("242d918f09f6c2ed");
 
-        [Fact]
-        public void Full_Stack_Tunnel_To_Session_Handshake_Input_And_Snapshots()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void Full_Stack_Tunnel_To_Session_Handshake_Input_And_Snapshots(bool challenge)
         {
             var network = new InMemorySnsNetwork(HostSteam);
             var listener = network.CreateHostListener(HostSteam);
@@ -48,6 +50,7 @@ namespace InariOnline.Tests
                 TickRate = 60,
                 SnapshotHz = 20,
                 GameBuildHash = BuildHash,
+                SupportsBossChallenge = challenge,
                 Rules = SessionRules.FromOptions(2, DeathMode.RespawnAtLastRespawnPoint, CoopRuleDefaults.CreatePenalty(), CoopRuleDefaults.CreateCatchUp(), new CoopBalanceOptions())
             });
 
@@ -67,7 +70,11 @@ namespace InariOnline.Tests
             clientTransport.StartClient();
             var clientAdapter = new ClientPacketAdapter(clientTransport, clientPump);
             var clientGame = new StubClientGame();
-            var clientSession = new ClientSession(clientAdapter, clientGame, new ClientOptions { GameBuildHash = BuildHash, InputRedundancy = 3 });
+            var clientSession = new ClientSession(clientAdapter, clientGame, new ClientOptions
+            {
+                GameBuildHash = BuildHash, InputRedundancy = 3, SupportsBossChallenge = challenge
+            });
+            clientSession.Joined += clientPump.CompleteJoin;
             clientPump.Opened += (pid, token) =>
             {
                 Assert.Equal((byte)1, pid.Value);
@@ -115,12 +122,24 @@ namespace InariOnline.Tests
                 // 2) Ready → BeginLoad → 自动 LoadComplete → StartSession + 基线
                 clientSession.SetReady(true);
                 Assert.True(WaitFor(() => hostSession.TryGetPeer(1, out var p) && p.Ready, 3000, "ready"));
-                Assert.True(hostSession.BeginLoad("E2E_Scene"));
+                string scene = challenge ? "Scene_BossChallenge_1" : "E2E_Scene";
+                Assert.True(hostSession.BeginLoad(scene, challenge ? BossChallengeRound.ChallengeMode : BossChallengeRound.StoryMode));
                 Assert.True(WaitFor(() => hostSession.State == SessionState.InGame && clientSession.State == SessionState.InGame && clientSession.BaselinesApplied >= 1, 8000, "ingame"),
                     $"host={hostSession.State} client={clientSession.State} loaded={clientGame.LoadedScenes.Count} baselines={clientSession.BaselinesApplied} begins={clientSession.BaselineBeginsReceived} chunks={clientSession.BaselineChunksReceived} ends={clientSession.BaselineEndsReceived} err={clientSession.LastBaselineError}");
                 Assert.Equal(1, clientSession.BaselinesApplied);
                 Assert.Equal(hostGame.Baseline, clientGame.Baselines.Single());
                 Assert.Equal(1, clientSession.LocalPlayerId);
+                Assert.Equal(challenge, clientSession.IsBossChallenge);
+                Assert.Equal(scene, Assert.Single(clientGame.LoadedScenes));
+                if (challenge)
+                {
+                    BossChallengeState? result = null;
+                    clientSession.BossChallengeStateReceived += message => result = message;
+                    hostSession.BroadcastBossChallengeState(new BossChallengeState(hostSession.RoundId,
+                        BossChallengeFlags.Started, 2, 1, 13, 1f, 300f, 500f, 10f, 35f, 0f));
+                    Assert.True(WaitFor(() => result.HasValue, 3000, "challenge state"));
+                    Assert.Equal(2, result.Value.Phase);
+                }
 
                 // 3) 输入：客人按住右 + 跳，经真实隧道到达房主 InputBuffer 并成为快照 ack
                 clientGame.NextInput = new InputSample { MoveX = 32767, Buttons = InputButtons.Jump };
@@ -131,7 +150,7 @@ namespace InariOnline.Tests
                 var last = clientGame.Snapshots.Last(s => s.LastProcessedInputSeq > 0);
                 Assert.Equal(2, last.Players.Length);
                 Assert.True(last.LastProcessedInputSeq > 0);
-                Assert.True(last.Players.Any(p => p.PlayerId == 1 && p.PosX > 0.1f));
+                Assert.Contains(last.Players, p => p.PlayerId == 1 && p.PosX > 0.1f);
                 Assert.True(clientSession.RttMs >= 0);
             }
             finally

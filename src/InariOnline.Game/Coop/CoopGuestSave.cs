@@ -16,11 +16,14 @@ namespace InariOnline.Game.Coop
         private static readonly FieldInfo SavingOutGame = typeof(DataManager).GetField("_isSavingOutGame", BindingFlags.Instance | BindingFlags.NonPublic);
         private static DataManager _ownerManager;
         private static OutGameData _ownedSave;
+        private static bool _bossChallenge;
         private static float _retryAt;
         private static int _entryFrame;
         private static bool _warnedAboutNativeWrites;
 
         public static bool HasActiveSave => IsActive(Singleton<GameManager>.Instance, Ownership.Generation);
+        internal static bool IsBossChallengeSave(GameManager gm) => _bossChallenge && _ownedSave != null &&
+            ReferenceEquals(gm?.DataManager, _ownerManager) && ReferenceEquals(_ownerManager.OutGameData, _ownedSave);
 
         public static bool IsActive(GameManager gm, long generation)
             => GetWritableSave(gm, generation) != null && gm.PlayMode != PlayMode.MenuMode;
@@ -57,19 +60,20 @@ namespace InariOnline.Game.Coop
             return false;
         }
 
-        public static bool TryOpen(GameManager gm, bool copyLocalSave, out long generation)
+        public static bool TryOpen(GameManager gm, bool copyLocalSave, bool bossChallenge, out long generation)
         {
             generation = 0;
             var dm = gm != null ? gm.DataManager : null;
             if (!IsAtTitle(gm) || dm?.OutGameData == null || !NativeWritesIdle(dm) || !Ownership.TryAcquire(out generation)) return false;
 
             _ownerManager = dm;
+            _bossChallenge = bossChallenge;
             _entryFrame = Time.frameCount;
             try
             {
                 dm.DeleteSaveDataFile(GuestSaveOwnership.Slot);
-                if (copyLocalSave) CopyLocalSave(dm);
-                gm.LoadSlot(GuestSaveOwnership.Slot);
+                if (copyLocalSave && !bossChallenge) CopyLocalSave(dm);
+                gm.LoadSlot(GuestSaveOwnership.Slot, bossChallenge ? ConfigureBossChallengeSave : null);
                 _ownedSave = dm.OutGameData;
                 if (GetWritableSave(gm, generation) == null)
                     throw new InvalidOperationException($"临时存档加载后的槽位为 {_ownedSave?.SaveDataIndex}，预期为 #{GuestSaveOwnership.Slot}");
@@ -82,6 +86,12 @@ namespace InariOnline.Game.Coop
                 Retire(generation);
                 throw;
             }
+        }
+
+        private static void ConfigureBossChallengeSave(OutGameData data)
+        {
+            data.Difficulty = DifficultyLevel.Hard;
+            data.DataFileTime = DateTime.Now.ToString("yyyy-MM-dd");
         }
 
         private static void CopyLocalSave(DataManager dm)
@@ -154,6 +164,7 @@ namespace InariOnline.Game.Coop
                 Ownership.CompleteCleanup(generation);
                 _ownerManager = null;
                 _ownedSave = null;
+                _bossChallenge = false;
                 CoopLog.I($"[GuestSave] 已删除临时存档 #{GuestSaveOwnership.Slot}（第 {generation} 代）");
             }
             catch (Exception ex)

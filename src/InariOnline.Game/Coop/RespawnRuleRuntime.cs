@@ -155,7 +155,11 @@ namespace InariOnline.Game.Coop
 
         private static void PublishRestart()
         {
-            try { EventBus.Publish(new GameRestartScenarioEvent()); }
+            try
+            {
+                if (BossChallengeRuntime.IsNetworkFight) BossChallengeRuntime.RespawnLocalPlayer();
+                else EventBus.Publish(new GameRestartScenarioEvent());
+            }
             catch (Exception ex) { CoopLog.W("[Rules] 发布重开事件异常：" + ex.Message); }
         }
 
@@ -169,6 +173,7 @@ namespace InariOnline.Game.Coop
         /// <summary>本地玩家首次激活新重生点（存档点/剧情保存点）。重访旧点不重复触发。</summary>
         public static void OnLocalCheckpointActivated(string key, string scene, float x, float y)
         {
+            if (BossChallengeRuntime.IsNetworkFight) return;
             if (!Enabled) return;
             if (string.IsNullOrEmpty(key)) return;
             bool firstVisit = _visitedCheckpoints.Add((scene, key));

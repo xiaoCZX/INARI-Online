@@ -24,6 +24,7 @@ namespace InariOnline.Core.Net
         public float StateSyncRequestTimeoutSeconds = 4f;
         public int StateSyncMaxAttempts = 4;
         public Func<uint> CombatClockMs;
+        public bool SupportsBossChallenge;
     }
 
     /// <summary>
@@ -71,6 +72,7 @@ namespace InariOnline.Core.Net
 
         public SessionState State { get; private set; } = SessionState.Idle;
         public uint RoundId { get; private set; }
+        public bool IsBossChallenge { get; private set; }
         public byte LocalPlayerId { get; private set; }
         public SessionRules Rules { get; private set; } = new SessionRules();
         public byte[] RejoinToken { get; private set; } = new byte[16];
@@ -114,6 +116,7 @@ namespace InariOnline.Core.Net
         public event Action<ChatBroadcastMsg> ChatBroadcastReceived;
         public event Action<SystemChatMsg> SystemChatReceived;
         public event Action<StorySyncMsg> StorySyncReceived;
+        public event Action<BossChallengeState> BossChallengeStateReceived;
         public event Action<ReturnToLobbyMsg> ReturnedToLobbyReceived;
         public event Action<byte> RespawnPointActivatedReceived;
         public event Action<RespawnActivatedMsg> CheckpointConfirmed;
@@ -341,6 +344,7 @@ namespace InariOnline.Core.Net
                     Rules = acc.Rules ?? new SessionRules();
                     RejoinToken = acc.RejoinToken ?? new byte[16];
                     SetState(SessionState.Lobby);
+                    if (_options.SupportsBossChallenge) SendControl(BossChallengeRound.EncodeSupport());
                     Joined?.Invoke();
                     break;
                 case MsgId.JoinRejected:
@@ -504,9 +508,14 @@ namespace InariOnline.Core.Net
                 case MsgId.StorySyncData:
                     if (StorySyncMsg.TryDecode(r, out var ss)) ReceiveStory(ss); else InvalidPackets++;
                     break;
+                case MsgId.BossChallengeState:
+                    if (!BossChallengeState.TryDecode(r, out var challenge)) InvalidPackets++;
+                    else if (IsBossChallenge && IsCurrentRound(challenge.RoundId)) BossChallengeStateReceived?.Invoke(challenge);
+                    break;
                 case MsgId.ReturnToLobby:
                     if (!ReturnToLobbyMsg.TryDecode(r, out var rl)) InvalidPackets++;
-                    else if (rl.RoundId == RoundId && (State == SessionState.InGame || State == SessionState.Loading))
+                    else if (rl.RoundId == RoundId && (State == SessionState.InGame || State == SessionState.Loading) &&
+                        (rl.Code != RoundEndReason.ChallengeReload || IsBossChallenge))
                     {
                         if (State == SessionState.InGame || LastLoadFailure == LoadFailure.None) _game.OnRoundEnded();
                         ClearRound();
@@ -548,7 +557,14 @@ namespace InariOnline.Core.Net
             _load = begin;
             _loadStartedAt = _clock;
             LastLoadFailure = LoadFailure.None;
+            IsBossChallenge = begin.Mode == BossChallengeRound.ChallengeMode;
             SetState(SessionState.Loading);
+            if (!BossChallengeRound.MatchesScene(begin.Mode, begin.SceneId) ||
+                (IsBossChallenge && (!_options.SupportsBossChallenge || begin.IncludesStory)))
+            {
+                ReportLoad(LoadFailure.InvalidScene);
+                return;
+            }
             try { _game.OnBeginLoad(begin); }
             catch (Exception)
             {
@@ -560,7 +576,7 @@ namespace InariOnline.Core.Net
 
         private void ReceiveStory(StorySyncMsg story)
         {
-            if (story.RoundId != RoundId || (State != SessionState.Loading && State != SessionState.InGame)) return;
+            if (IsBossChallenge || story.RoundId != RoundId || (State != SessionState.Loading && State != SessionState.InGame)) return;
             if (State == SessionState.Loading && (LastLoadFailure != LoadFailure.None || story.Scene != _load.SceneId)) return;
             if (!_storyAccepted)
             {
@@ -810,6 +826,7 @@ namespace InariOnline.Core.Net
         private void ClearRound()
         {
             RoundId = 0;
+            IsBossChallenge = false;
             _load = null;
             _loadReportedReady = _storyAccepted = false;
             _history.Clear();

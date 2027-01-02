@@ -341,11 +341,13 @@ namespace InariOnline.Game.Coop
         public static void ApplyGuestSnapshot(Snapshot snap)
         {
             if (snap == null) return;
+            bool challenge = BossChallengeRuntime.IsGuestSave;
             if (CoopRuntime.Role != CoopNetRole.Guest || !CoopRuntime.InSession ||
                 !AvatarStateUtil.TryGetActiveGameplayScene(Singleton<GameManager>.Instance, out var root) ||
                 !CoopEntityBalancePolicy.SameScene(AvatarStateUtil.HashScene(root.SceneName), snap.SceneHash))
             {
-                ClearGuestState();
+                // Keep challenge puppets inert while a peer is paused or playing an arena presentation.
+                if (!challenge) ClearGuestState();
                 return;
             }
 
@@ -356,9 +358,16 @@ namespace InariOnline.Game.Coop
                 _guestScene = scene;
                 _guestSceneHash = snap.SceneHash;
                 var list = snap.Entities ?? Array.Empty<EntitySnapshot>();
+                int actorCount = 0;
                 for (int i = 0; i < list.Length; i++)
                 {
                     var entity = list[i];
+                    if (BossChallengeHazard.IsArchetype(entity.Archetype))
+                    {
+                        if (challenge) BossChallengeHazards.ApplyGuest(in entity, scene);
+                        continue;
+                    }
+                    actorCount++;
                     var info = ParseInfo(entity);
                     bool wasDead = _guestDead.TryGetValue(entity.EntityId, out var previousDead) && previousDead;
                     _guestEntities[entity.EntityId] = entity;
@@ -369,10 +378,10 @@ namespace InariOnline.Game.Coop
                     ApplyGuestPuppet(entity.EntityId, entity, info);
                 }
                 GuestSnapshotsApplied++;
-                if (list.Length != _lastLoggedGuest)
+                if (actorCount != _lastLoggedGuest)
                 {
-                    _lastLoggedGuest = list.Length;
-                    Log?.Invoke($"[EntitySync] 客人收到远端实体快照：{list.Length} 个（已登记 {_guestEntities.Count} 个）");
+                    _lastLoggedGuest = actorCount;
+                    Log?.Invoke($"[EntitySync] 客人收到远端实体快照：{actorCount} 个（已登记 {_guestEntities.Count} 个）");
                 }
             }
             catch (Exception ex)
@@ -415,7 +424,7 @@ namespace InariOnline.Game.Coop
                 }
 
                 var go = binding.Puppet.gameObject;
-                if (info.IsDead)
+                if (info.IsDead && !(info.IsBoss && BossChallengeRuntime.IsGuestSave))
                 {
                     if (go.activeSelf) go.SetActive(false);
                     try { binding.Puppet.Health = 0f; binding.Puppet.IsDead = true; } catch (Exception) { }
@@ -428,7 +437,7 @@ namespace InariOnline.Game.Coop
                 try
                 {
                     binding.Puppet.Health = Mathf.Max(0f, info.Hp);
-                    binding.Puppet.IsDead = false;
+                    binding.Puppet.IsDead = info.IsDead;
                 }
                 catch (Exception) { }
             }
@@ -453,6 +462,9 @@ namespace InariOnline.Game.Coop
             float bestDistance = 16f * 16f;
             if (info.IsBoss)
             {
+                var root = Singleton<GameManager>.Instance?.SceneTranslationManager?.CurrentSceneRoot;
+                if (BossChallengeRuntime.IsGuestSave && BossChallengeRuntime.TryGetStage(root, out _, out var boss) &&
+                    GetPrototypeId(boss.Entity) == info.PrototypeId && !_puppetBound.Contains(boss.Entity)) return boss.Entity;
                 var bosses = UnityEngine.Object.FindObjectsByType<BossInGameEntity>(FindObjectsSortMode.None);
                 for (int i = 0; i < bosses.Length; i++) ConsiderCandidate(bosses[i], info, x, y, ref best, ref bestDistance);
             }

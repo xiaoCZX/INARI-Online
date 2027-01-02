@@ -910,7 +910,11 @@ namespace InariOnline.Mod
         {
             _gatherHitRects.Clear();
             if (OnlineRuntime.Role == LobbyRole.None) return;
-            if (!OnlineRuntime.LocalInGameplay) return; // 标题/主菜单/加载中不显示游戏内按键
+            if (!OnlineRuntime.LocalInGameplay)
+            {
+                if (OnlineRuntime.ShowChallengeEntryNotice) DrawGatherNotice(18f, 80f, GatherHudWidth());
+                return;
+            }
             bool canCancelGather = OnlineRuntime.CanCancelGather;
             if (!canCancelGather && !OnlineRuntime.SelfInBossFight && !OnlineRuntime.CanGoToBoss && OnlineRuntime.PendingInvite == null &&
                 !OnlineRuntime.CatchUpCanUse && !OnlineRuntime.CatchUpForceActive &&
@@ -919,7 +923,7 @@ namespace InariOnline.Mod
             float u = U;
             float x = 18f;
             float y = 80f;
-            float w = Mathf.Min(600f * u, Mathf.Max(220f, Screen.width - x * 2f));
+            float w = GatherHudWidth();
 
             var inv = OnlineRuntime.PendingInvite;
             if (inv != null && Time.unscaledTime < OnlineRuntime.PendingInviteDeadline)
@@ -987,15 +991,24 @@ namespace InariOnline.Mod
                 y += fr.height + 8f * u;
             }
 
-            if (!string.IsNullOrEmpty(OnlineRuntime.GatherNotice) && Time.unscaledTime < OnlineRuntime.GatherNoticeUntil)
-            {
-                float innerW = w - 24f * u;
-                float h = t.Text.MeasureHeight(OnlineRuntime.GatherNotice, PanelScale, innerW);
-                var nr = new Rect(x, y, w, h + 16f * u);
-                GUI.Box(nr, GUIContent.none, t.Box);
-                _gatherHitRects.Add(nr);
-                t.Text.DrawWrapped(x + 12f * u, y + 8f * u, OnlineRuntime.GatherNotice, PanelScale, innerW, PixelTheme.ColText);
-            }
+            DrawGatherNotice(x, y, w);
+        }
+
+        private float GatherHudWidth() => Mathf.Min(600f * U, Mathf.Max(220f, Screen.width - 36f));
+
+        private void DrawGatherNotice(float x, float y, float width)
+        {
+            if (Time.unscaledTime >= OnlineRuntime.GatherNoticeUntil) return;
+            string notice = OnlineRuntime.GatherNotice;
+            if (string.IsNullOrEmpty(notice)) return;
+            var theme = _theme;
+            float u = U;
+            float innerWidth = width - 24f * u;
+            float height = theme.Text.MeasureHeight(notice, PanelScale, innerWidth);
+            var rect = new Rect(x, y, width, height + 16f * u);
+            GUI.Box(rect, GUIContent.none, theme.Box);
+            _gatherHitRects.Add(rect);
+            theme.Text.DrawWrapped(x + 12f * u, y + 8f * u, notice, PanelScale, innerWidth, PixelTheme.ColText);
         }
 
         private void DrawCutsceneHud()

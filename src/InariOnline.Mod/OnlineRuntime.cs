@@ -79,6 +79,8 @@ namespace InariOnline.Mod
                 if (req.RemoteSteamId == _lobby.HostSteamId || !_lobby.IsMember(req.RemoteSteamId))
                     return PumpValidationResult.Reject(PumpRejectReason.NotMember, "not a guest in this lobby");
                 ulong owner = _lobby.GetCurrentOwnerSteamId();
+                if (ChallengeEntryClosed())
+                    return PumpValidationResult.Reject(PumpRejectReason.GameInProgress, BossChallengeRound.AdmissionClosed);
                 if (owner != _lobby.HostSteamId || !_admission.CanStartJoin(req.RemoteSteamId))
                     return PumpValidationResult.Reject(PumpRejectReason.GameInProgress, "room admission paused");
                 if (!_admission.PasswordMatches(req.Hello.PasswordProof))
@@ -324,7 +326,7 @@ namespace InariOnline.Mod
 
         private static SessionRules CurrentRoomRules => _hostSession?.Rules ?? (TunnelReady ? _clientSession?.Rules : null);
         internal static SessionRules DisplayRoomRules => CurrentRoomRules ?? BuildRules();
-        public static bool RoomCoopCutscene => CutsceneSync.Available && CurrentRoomRules?.CoopCutsceneAllPlayers == true;
+        public static bool RoomCoopCutscene => !InBossChallenge && CutsceneSync.Available && CurrentRoomRules?.CoopCutsceneAllPlayers == true;
 
         private static float _nextRelayPoll;
         private static float _nextOwnerCheck;
@@ -521,7 +523,8 @@ namespace InariOnline.Mod
             }
         }
 
-        public static bool CanEnterGameFromPanel => Role == LobbyRole.Guest && _clientSession?.State == SessionState.InGame && _clientGame?.CanEnterFromTitle == true;
+        public static bool CanEnterGameFromPanel => Role == LobbyRole.Guest && _clientSession?.State == SessionState.InGame &&
+            !_clientSession.IsBossChallenge && _clientGame?.CanEnterFromTitle == true;
         public static string GuestSaveEntryNotice => _clientGame?.HasPersonalSaveInUse == true
             ? Localization.T("session.exit_save_first") : null;
         internal static LocalizedText GuestSaveEntryDetails => _clientGame?.LastAutoEnterInfo;
@@ -1311,7 +1314,7 @@ namespace InariOnline.Mod
 
         private static void HostPollGather()
         {
-            if (_hostSession?.State != SessionState.InGame) return;
+            if (_hostSession?.State != SessionState.InGame || InBossChallenge) return;
             float now = Time.unscaledTime;
             ExpireGather(now);
             HostPollGatherTransfers(now);
@@ -1347,6 +1350,7 @@ namespace InariOnline.Mod
 
         private static void HostStartGather(PlayerId summoner)
         {
+            if (InBossChallenge) return;
             if (_hostSession?.State != SessionState.InGame)
             {
                 SetGatherNotice(Localized("notice.gather_requires_game"));
@@ -1439,6 +1443,7 @@ namespace InariOnline.Mod
 
         private static void HostHandleBossGo(byte pid)
         {
+            if (InBossChallenge) return;
             if (_hostSession?.State != SessionState.InGame || (pid == 0 ? _pendingHostTp.Active : _gatherTransfers.IsPending(pid))) return;
             var player = new PlayerId(pid);
             var inFight = _hostBossScratch;
@@ -1531,32 +1536,43 @@ namespace InariOnline.Mod
         private static void TryBeginHostLoad(string sceneName)
         {
             if (_hostSession == null || _hostSession.State != SessionState.Lobby || _outgoingHandoff != null || _hostAwaitingOldLeave != null) return;
+            bool challenge = BossChallengeRound.IsScene(sceneName);
+            if (challenge && sceneName != _hostChallengeScene) return;
             if (_hostSession.JoinedPlayerCount == 0)
             {
+                if (challenge)
+                {
+                    _holdChallengeBoss = false;
+                    return;
+                }
                 _hostBeginLoadPending = true;
                 _status = Localized("session.waiting_for_guest_connection");
                 return;
             }
             _hostBeginLoadPending = false;
-            if (_hostSession.BeginLoad(sceneName, 0))
+            if (_hostSession.BeginLoad(sceneName, challenge ? BossChallengeRound.ChallengeMode : BossChallengeRound.StoryMode))
             {
                 _status = Localized("session.starting_notify_guests");
                 InariOnlinePlugin.Log.LogInfo($"[Session] 房主进入游戏场景 {sceneName}，广播 BeginLoad，等待客人 LoadComplete");
             }
+            else if (challenge) FailHostChallengeEntry(RoundEndReason.LoadFailed);
         }
 
         private static bool ObserveHostRoundScene()
         {
             if (_hostSession == null) return false;
+            if (PollHostChallengeEntry()) return false;
             bool inGame = IsHostInGameScene(out var sceneName);
+            if (inGame && BossChallengeRound.IsScene(sceneName) && sceneName != _hostChallengeScene) inGame = false;
             bool wasInRound = _hostRoundScene.InRound;
             bool titleReady = false;
-            if (!inGame && wasInRound)
+            if (!inGame && (wasInRound || _hostChallengeScene != null))
             {
                 var gm = Singleton<GameManager>.Instance;
                 titleReady = gm?.PlayMode == PlayMode.MenuMode && gm.SceneTranslationManager?.IsLoadingScene != true &&
                     gm.SceneTranslationManager?.IsTransitionInProgress != true && IsMainMenuSceneLoaded();
             }
+            if (titleReady) _hostChallengeScene = null;
             _hostSession.HostSceneReady = inGame;
             if (_hostRoundScene.Observe(inGame, titleReady))
             {
@@ -1582,6 +1598,7 @@ namespace InariOnline.Mod
         }
 
         private static bool CanOpenHostEntry(SessionState state) =>
+            !ChallengeEntryClosed() &&
             LobbyPublication.CanOpenEntry(state, state == SessionState.InGame && IsSafeForLateJoin());
 
         private static void SyncHostLobbyState(SessionState state)
@@ -1604,6 +1621,7 @@ namespace InariOnline.Mod
             SteamGateway.Pump();
             if (Role == LobbyRole.Guest && _clientGame?.HasActiveTempSave == true)
                 RespawnRuleRuntime.Tick(Time.unscaledTime); // 死亡惩罚倒计时
+            BossChallengeRuntime.ExpireGuestHazards();
             try { VoiceEngine.Tick(); } catch (Exception) { } // M8 语音采集/转发/解码播放
             uint combatScene = CombatSyncRuntime.GetLocalScene();
             ShurikenFxRuntime.Tick(combatScene);
@@ -1648,15 +1666,19 @@ namespace InariOnline.Mod
                 }
                 if (_hostAwaitingOldLeave != null || _migratedHostAwaitingTitle) return;
                 RegisterHostPlayerIfNeeded();
+                PollHostChallenge(now);
                 HostPollGather();
                 if (inGame)
                 {
                     RespawnRuleRuntime.Tick(now);
-                    EnsureCatchUpEngine();
-                    HostPollCheckpoints(now);
+                    if (!InBossChallenge)
+                    {
+                        EnsureCatchUpEngine();
+                        HostPollCheckpoints(now);
+                    }
                 }
                 HostPollTeamWipe(now, inGame);
-                HostPollCatchUp(now);
+                if (!InBossChallenge) HostPollCatchUp(now);
                 HostPollCutsceneGates(now);
                 TickPendingHostTeleport(now);
                 if (_hostSession != null) SyncHostLobbyState(_hostSession.State);
@@ -1810,6 +1832,11 @@ namespace InariOnline.Mod
         public static async void HostFromUi()
         {
             if (!OnlineEntryReady || Busy || Role != LobbyRole.None) return;
+            if (HasLocalChallengeScene())
+            {
+                ShowChallengeNotice("session.boss_challenge_return_first");
+                return;
+            }
             Busy = true;
             try
             {
@@ -2372,11 +2399,14 @@ namespace InariOnline.Mod
                 GameBuildHash = BuildHashFromTag(fp.ShortTag),
                 Rules = handoff?.Rules ?? localRules,
                 BuildStorySync = _hostGame.BuildStorySync,
+                SupportsBossChallenge = BossChallengeRuntime.Available,
+                BossChallengeEntryClosed = ChallengeEntryClosed,
                 CombatClockMs = CombatClockMs,
                 CombatAttackPower = HostCombatAttackPower,
                 Admission = _admission
             };
             _hostSession = new HostSession(_hostAdapter, _hostGame, options);
+            AttachHostChallenge();
             CoopRuntime.Rules = _hostSession.Rules;
             _hostRoundScene.Reset();
             _hostBeginLoadPending = false;
@@ -2427,6 +2457,8 @@ namespace InariOnline.Mod
             };
             _hostSession.StateChanged += st =>
             {
+                if (st == SessionState.InGame || (st == SessionState.Lobby && _pendingChallengeScene == null))
+                    _holdChallengeBoss = false;
                 SyncHostLobbyState(st);
                 if (st != SessionState.InGame) ClearCombatRound();
                 if (st == SessionState.Loading) StartVoiceRound();
@@ -2454,10 +2486,14 @@ namespace InariOnline.Mod
                 {
                     _hostGame.ResetRound();
                     _hostBeginLoadPending = _hostRoundScene.InRound && _hostSession.JoinedPlayerCount == 0;
-                    string key = _hostSession.LastRoundEndReason == RoundEndReason.HostReturned
-                        ? "chat.local.host_round_ended" : LoadRecoveryKey(_hostSession.LastRoundEndReason);
+                    string key = _hostSession.LastRoundEndReason switch
+                    {
+                        RoundEndReason.HostReturned => "chat.local.host_round_ended",
+                        RoundEndReason.ChallengeReload => "session.boss_challenge_reloading",
+                        _ => LoadRecoveryKey(_hostSession.LastRoundEndReason)
+                    };
                     _status = Localized(key);
-                    HostBroadcastSystemChat(key);
+                    if (_hostSession.LastRoundEndReason != RoundEndReason.ChallengeReload) HostBroadcastSystemChat(key);
                 }
             };
             _hostSession.BaselineSent += (pid, id) => InariOnlinePlugin.Log.LogDebug($"[Session] 已向 P{pid} 下发基线 #{id}");
@@ -2650,6 +2686,7 @@ namespace InariOnline.Mod
             // 会话层（M4）
             _clientAdapter = new ClientPacketAdapter(_clientTransport, _clientPump);
             _clientGame = _clientGame ?? new CoopClientGame();
+            BossChallengeRuntime.CanSelect = CanSelectBossChallenge;
             _clientGame.SyncStoryEnabled = InariOnlinePlugin.Cfg.SyncStoryWithHost.Value;
             _clientGame.IsRejoin = rejoin;
             if (rejoin) InariOnlinePlugin.Log.LogInfo("[Tunnel] 本次为重连恢复模式：不重复剧情/场景同步，仅恢复快照与位置对齐");
@@ -2670,15 +2707,21 @@ namespace InariOnline.Mod
                     return;
                 }
                 bool kicked = reason == DisconnectReasonCode.Kicked || rejection == JoinRejectReason.Kicked;
+                bool lostChallenge = BossChallengeRuntime.IsGuestSave;
+                bool challengeHandoff = lostChallenge && (_hostHandoffNotice != null || _guestHandoff != null ||
+                    _migrationWaiting || Lobby.HostDepartureConfirmed());
                 UiMessage leaveStatus = kicked ? Localized("lobby.kicked") : (reason, rejection) switch
                 {
                     (_, JoinRejectReason.InvalidPassword) => Localized("lobby.password_changed"),
                     (_, JoinRejectReason.VersionMismatch) => Localized("ui.lobby.protocol_mismatch"),
                     (_, JoinRejectReason.GameBuildMismatch) => Localized("ui.lobby.build_mismatch"),
+                    (_, JoinRejectReason.GameInProgress) when message == $"{JoinRejectReason.GameInProgress}: {BossChallengeRound.AdmissionClosed}" =>
+                        Localized("session.boss_challenge_no_late_join"),
                     (DisconnectReasonCode.SessionEnded, _) => Localized("lobby.host_closed"),
                     (DisconnectReasonCode.LocalClosed, _) => Localized("session.host_left"),
-                    _ => null
+                    _ => lostChallenge && !challengeHandoff ? Localized("session.boss_challenge_no_late_join") : null
                 };
+                if (lostChallenge) _clientGame?.ExitSaveToMainMenu();
                 ResetGameplayRound(resumeDeath: leaveStatus == null && _clientGame?.HasActiveTempSave == true);
                 if (leaveStatus != null) QueueGuestLeave(leaveStatus, kicked);
                 else
@@ -2700,6 +2743,7 @@ namespace InariOnline.Mod
                 ClientNonce = _joinAttemptId,
                 ExpectedMaxPlayers = (byte)Lobby.MaxPlayers,
                 InputRedundancy = 4,
+                SupportsBossChallenge = BossChallengeRuntime.Available,
                 CombatClockMs = CombatClockMs,
                 PasswordProof = Lobby.PasswordProof ?? Array.Empty<byte>()
             });
@@ -2749,6 +2793,7 @@ namespace InariOnline.Mod
             _clientSession.BaselineRecoveryFailed += err => InariOnlinePlugin.Log.LogWarning($"[Session] 基线恢复耗尽重试：{err}");
             _clientSession.CutsceneSyncReceived += GuestReceiveCutscene;
             _clientSession.CheckpointConfirmed += GuestReceiveCheckpoint;
+            _clientSession.BossChallengeStateReceived += BossChallengeRuntime.ReceiveState;
             _clientSession.CatchUpStateReceived += st =>
             {
                 if (_clientGame?.HasActiveTempSave == true) ApplyCatchUpUiState(st);
@@ -2796,8 +2841,12 @@ namespace InariOnline.Mod
             _clientSession.ReturnedToLobbyReceived += msg =>
             {
                 InariOnlinePlugin.Log.LogInfo($"[Session] 回合 {msg.RoundId} 返回大厅：{msg.Code} {msg.Reason}");
-                _status = msg.Code == RoundEndReason.HostReturned ? Localized("session.host_round_ended")
-                    : Localized(LoadRecoveryKey(msg.Code));
+                _status = Localized(msg.Code switch
+                {
+                    RoundEndReason.HostReturned => "session.host_round_ended",
+                    RoundEndReason.ChallengeReload => "session.boss_challenge_reloading",
+                    _ => LoadRecoveryKey(msg.Code)
+                });
             };
             _clientSession.ChatBroadcastReceived += msg => AddPlayerChatToLog(msg.Sender, msg.Text);
             _clientSession.SystemChatReceived += AddSystemChat;
@@ -2879,7 +2928,10 @@ namespace InariOnline.Mod
                 case PumpRejectReason.GameBuildMismatch: QueueGuestLeave(Localized("ui.lobby.build_mismatch")); break;
                 case PumpRejectReason.NotMember: QueueGuestLeave(Localized("lobby.not_member")); break;
                 case PumpRejectReason.LobbyFull: TryScheduleClientRetry(Localized("ui.lobby.room_full")); break;
-                case PumpRejectReason.GameInProgress: TryScheduleClientRetry(Localized("ui.lobby.status_in_game")); break;
+                case PumpRejectReason.GameInProgress:
+                    if (message == BossChallengeRound.AdmissionClosed) QueueGuestLeave(Localized("session.boss_challenge_no_late_join"));
+                    else TryScheduleClientRetry(Localized("ui.lobby.status_in_game"));
+                    break;
                 case PumpRejectReason.StaleSession: TryScheduleClientRetry(Localized("lobby.host_not_ready")); break;
                 default: TryScheduleClientRetry(Localized("error.connection_failed")); break;
             }
@@ -2920,11 +2972,13 @@ namespace InariOnline.Mod
         {
             CombatSyncRuntime.Reset();
             ShurikenFxRuntime.Clear();
+            BossChallengeRuntime.ClearHazards();
             CoopRuntime.Marks.Clear();
         }
 
         private static void DisposeHostTunnel()
         {
+            ClearHostChallenge();
             ResetGatherState();
             VoiceEngine.Reset();
             CombatSyncRuntime.OnHostSendHurt = null;
