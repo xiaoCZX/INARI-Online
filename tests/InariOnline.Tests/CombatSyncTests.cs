@@ -28,6 +28,46 @@ namespace InariOnline.Tests
 
         private static PlayerHurtMsg Hurt() => new PlayerHurtMsg { AttackType = 11, Damage = 9f };
 
+        [Fact]
+        public void GuestAttackDeliveryRetriesOnlyFailedSendsAndStopsAfterSuccessOrAttemptLimit()
+        {
+            var delivery = new GuestAttackDelivery();
+            int sendCount = 0;
+            Assert.True(delivery.CanAttempt);
+            Assert.False(delivery.TrySend(() => { sendCount++; return false; }));
+            Assert.Equal(1, delivery.Attempts);
+            Assert.True(delivery.CanAttempt);
+            Assert.True(delivery.TrySend(() => { sendCount++; return true; }));
+            Assert.True(delivery.AttackSent);
+            Assert.False(delivery.CanAttempt);
+            Assert.False(delivery.TrySend(() => { sendCount++; return true; }));
+            Assert.Equal(2, delivery.Attempts);
+            Assert.Equal(2, sendCount);
+
+            delivery.Reset();
+            for (int i = 0; i < GuestAttackDelivery.MaxAttempts + 2; i++)
+                delivery.TrySend(() => { sendCount++; return false; });
+            Assert.Equal(GuestAttackDelivery.MaxAttempts, delivery.Attempts);
+            Assert.False(delivery.AttackSent);
+            Assert.False(delivery.CanAttempt);
+        }
+
+        [Fact]
+        public void ReflectedAxeKeepsPerPlayerHitLedgerUntilTheNextLaunch()
+        {
+            var ledger = new LaunchHitLedger();
+            uint firstLaunch = ledger.BeginLaunch();
+            Assert.True(ledger.TryRecordHit(1));
+            Assert.False(ledger.TryRecordHit(1));
+            Assert.False(ledger.HasHit(2));
+
+            uint secondLaunch = ledger.BeginLaunch();
+            Assert.NotEqual(firstLaunch, secondLaunch);
+            Assert.False(ledger.HasHit(1));
+            Assert.True(ledger.TryRecordHit(1));
+            Assert.True(ledger.TryRecordHit(2));
+        }
+
         private static CombatStamp WithSequence(CombatStamp stamp, uint seq) =>
             new CombatStamp(stamp.Round, stamp.Connection, stamp.SceneHash, stamp.Visit, seq, stamp.TimeMs);
 

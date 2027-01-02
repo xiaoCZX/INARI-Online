@@ -462,6 +462,8 @@ namespace InariOnline.Game.Coop
                 return;
             }
             CoopBalanceRuntime.SetPlayerCount(Math.Max(1, snap.Players?.Length ?? 0));
+            if (_bossChallenge && RespawnCheckpointObjects.TryGetActiveScene(gm, out var challengeRoot))
+                BossChallengeRuntime.PrepareGuestPresentation(gm, challengeRoot);
             if (gm.PlayMode == PlayMode.GameMode) TryApplyStorySyncToCurrentSave(gm, _hostSceneName);
             EntitySyncRuntime.ApplyGuestSnapshot(snap);
             if (_bossChallenge) BossChallengeRuntime.ApplyGuestPresentation(gm, snap);
@@ -855,7 +857,14 @@ namespace InariOnline.Game.Coop
             if (!RespawnCheckpointObjects.TryGetActiveScene(gm, out var root)) return ClientLoadState.Pending;
             if (root.SceneName != _beginLoadScene) return _roundEntryReady ? ClientLoadState.Cancelled : ClientLoadState.EntryFailed;
             if (_bossChallenge && !BossChallengeRuntime.TryGetStage(root, out _, out _)) return ClientLoadState.EntryFailed;
-            if (!HasUsablePlayer(gm)) return ClientLoadState.Pending;
+            if (_bossChallenge && !BossChallengeRuntime.PrepareGuestPresentation(gm, root)) return ClientLoadState.EntryFailed;
+            bool playerReady = HasUsablePlayer(gm);
+            if (_bossChallenge && !RespawnRuleRuntime.CanCompleteChallengeLoad(_roundId, playerReady))
+            {
+                BossChallengeRuntime.RecoverGuestEntryPlayer(gm);
+                playerReady = HasUsablePlayer(gm);
+            }
+            if (!playerReady) return ClientLoadState.Pending;
             if (!_roundEntryReady) RecordSceneReady(root.SceneName);
             _roundEntryReady = true;
             return ClientLoadState.Ready;
@@ -864,7 +873,8 @@ namespace InariOnline.Game.Coop
         private static bool HasUsablePlayer(GameManager gm)
         {
             var player = gm.PlayerStateMachine;
-            return player != null && player.Entity != null && player.isActiveAndEnabled && player.InputController != null;
+            return player != null && player.Entity != null && !player.Entity.IsDead &&
+                player.CurrentStateType != PlayerStateType.Dead && player.isActiveAndEnabled && player.InputController != null;
         }
 
         private void RecordSceneReady(string scene)
@@ -927,8 +937,7 @@ namespace InariOnline.Game.Coop
                     _entryTransitionObserved = false;
                     _sceneEntryDeadline = Time.unscaledTime + 60f;
                     CoopGuestSave.MarkSceneEntry();
-                    if (_bossChallenge) BossChallengeRuntime.StopEntryMusic();
-                    else
+                    if (!_bossChallenge)
                         try { Singleton<BGMManager>.Instance.BeginLoadRestore(gm.DataManager.OutGameData); } catch (Exception) { }
                     gm.MoveScene(scene, skipTransition: false, isLoad: !_bossChallenge);
                     LastAutoEnterInfo = new LocalizedText("game.guest_save.loading", GuestTempSaveSlot, scene);

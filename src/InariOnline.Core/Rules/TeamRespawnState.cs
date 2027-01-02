@@ -3,6 +3,107 @@ using System.Collections.Generic;
 
 namespace InariOnline.Core.Rules
 {
+    public enum ChallengeDeathAction : byte
+    {
+        WaitForTeam,
+        WaitForPenalty,
+        RecoverDuringEntry,
+        RecoverAfterResult
+    }
+
+    /// <summary>One accepted host challenge transition, bound to the source scene instance and round.</summary>
+    public sealed class ChallengeRequestContext
+    {
+        public object SourceScene { get; private set; }
+        public uint SourceRound { get; private set; }
+        public bool Active { get; private set; }
+
+        public bool TryBegin(object sourceScene, uint sourceRound, bool requestAccepted)
+        {
+            if (!requestAccepted || Active) return false;
+            SourceScene = sourceScene;
+            SourceRound = sourceRound;
+            Active = true;
+            return true;
+        }
+
+        public bool Matches(object sourceScene, uint sourceRound) => Active &&
+            ReferenceEquals(SourceScene, sourceScene) && SourceRound == sourceRound;
+
+        public void Clear()
+        {
+            SourceScene = null;
+            SourceRound = 0;
+            Active = false;
+        }
+    }
+
+    public sealed class ChallengeWipeRetryState
+    {
+        private float _retryAt;
+        private float _deadline;
+        public bool Active { get; private set; }
+
+        public void Begin(float now, float timeoutSeconds)
+        {
+            if (Active) return;
+            Active = true;
+            _retryAt = now;
+            _deadline = now + Math.Max(0f, timeoutSeconds);
+        }
+
+        public bool CanRetry(float now) => Active && now >= _retryAt && now < _deadline;
+        public bool ShouldRecover(float now) => Active && now >= _deadline;
+        public void Rejected(float now, float retryInterval) { if (Active) _retryAt = now + Math.Max(0.05f, retryInterval); }
+        public void Complete()
+        {
+            Active = false;
+            _retryAt = _deadline = 0f;
+        }
+    }
+
+    public static class BossChallengeDeathPolicy
+    {
+        public static ChallengeDeathAction Resolve(bool challengeActive, bool entryWaiting, bool resultActive, DeathMode mode)
+        {
+            if (challengeActive && entryWaiting) return ChallengeDeathAction.RecoverDuringEntry;
+            if (challengeActive && resultActive) return ChallengeDeathAction.RecoverAfterResult;
+            return mode == DeathMode.SpectateUntilNextRespawnPoint
+                ? ChallengeDeathAction.WaitForTeam
+                : ChallengeDeathAction.WaitForPenalty;
+        }
+    }
+
+    /// <summary>在挑战场景本地加载与会话开局交接期间，保护尚未存活的本地主角。</summary>
+    public sealed class ChallengeEntryProtection
+    {
+        private uint _roundId;
+        private bool _active;
+
+        public bool IsActive(uint roundId) => _active && roundId != 0 && roundId == _roundId;
+        public bool NeedsRecovery(uint roundId, bool alive) => IsActive(roundId) && !alive;
+        public bool CanCompleteLoad(uint roundId, bool alive) => roundId != 0 && roundId == _roundId && alive;
+
+        public void Begin(uint roundId)
+        {
+            _roundId = roundId;
+            _active = roundId != 0;
+        }
+
+        public bool MarkAlive(uint roundId)
+        {
+            if (!IsActive(roundId)) return false;
+            _active = false;
+            return true;
+        }
+
+        public void Reset()
+        {
+            _roundId = 0;
+            _active = false;
+        }
+    }
+
     public enum TeamPlayerObservation : byte
     {
         Absent,
@@ -70,6 +171,12 @@ namespace InariOnline.Core.Rules
 
         public bool TryCollectWipe(uint hostDeathId, bool hostWaiting, float now, Dictionary<byte, uint> waitingGuests)
         {
+            if (!TryObserveWipe(hostDeathId, hostWaiting, now, waitingGuests)) return false;
+            return CommitWipe(hostDeathId, waitingGuests);
+        }
+
+        public bool TryObserveWipe(uint hostDeathId, bool hostWaiting, float now, Dictionary<byte, uint> waitingGuests)
+        {
             waitingGuests.Clear();
             if (!hostWaiting || hostDeathId <= _lastHostDeath) return false;
             foreach (var entry in _guests)
@@ -82,6 +189,18 @@ namespace InariOnline.Core.Rules
                     return false;
                 }
                 waitingGuests.Add(entry.Key, entry.Value.DeathId);
+            }
+            return true;
+        }
+
+        public bool CommitWipe(uint hostDeathId, IReadOnlyDictionary<byte, uint> waitingGuests)
+        {
+            if (hostDeathId == 0 || hostDeathId <= _lastHostDeath || waitingGuests == null) return false;
+            foreach (var entry in waitingGuests)
+            {
+                if (!_guests.TryGetValue(entry.Key, out var guest) || guest.Present == false ||
+                    guest.State != TeamPlayerObservation.WaitingRespawn || guest.DeathId != entry.Value ||
+                    guest.DeathId <= guest.RevivedDeathId) return false;
             }
             _lastHostDeath = hostDeathId;
             foreach (byte player in waitingGuests.Keys) InvalidateWaitingReceipt(player);

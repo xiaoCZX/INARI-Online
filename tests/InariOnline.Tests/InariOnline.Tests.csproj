@@ -18,6 +18,7 @@
     <Compile Include="..\..\src\InariOnline.Mod\GamepadGestureState.cs" Link="GamepadGestureState.cs" />
     <Compile Include="..\..\src\InariOnline.Mod\GamepadUiFocus.cs" Link="GamepadUiFocus.cs" />
     <Compile Include="..\..\src\InariOnline.Mod\LanguageChoice.cs" Link="LanguageChoice.cs" />
+    <Compile Include="..\..\src\InariOnline.Mod\PluginInfo.cs" Link="PluginInfo.cs" />
     <Compile Remove="AlphaDefaultsTests.cs;MarkDetonationHookTests.cs;BossChallengeNativeTests.cs" />
     <Compile Include="..\..\src\InariOnline.Game\Input\UiInputGate.cs" Link="UiInputGate.cs"
              Condition="'$(INARI_GAME_DIR)' == '' or '$(BepInExCoreDir)' == ''" />

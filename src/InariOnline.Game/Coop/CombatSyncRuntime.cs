@@ -50,7 +50,7 @@ namespace InariOnline.Game.Coop
         private sealed class HitInstanceState
         {
             public int Generation = -1;
-            public bool AttackSent;
+            public readonly GuestAttackDelivery AttackDelivery = new GuestAttackDelivery();
             public bool ImpactSent;
             public readonly HashSet<byte> HitPlayers = new HashSet<byte>();
         }
@@ -85,7 +85,7 @@ namespace InariOnline.Game.Coop
                 if (state.Generation != inst.Generation)
                 {
                     state.Generation = inst.Generation;
-                    state.AttackSent = false;
+                    state.AttackDelivery.Reset();
                     state.ImpactSent = false;
                     state.HitPlayers.Clear();
                 }
@@ -151,6 +151,7 @@ namespace InariOnline.Game.Coop
                 var h = clones[i];
                 if (h == null || !h.IsProxy || !h.Visible || h.Root == null || !h.HasAvatarState) continue;
                 if (state.HitPlayers.Contains(h.PlayerId)) continue;
+                if (challenge && shape == null && BossChallengeHazards.HasAxeHitPlayer(inst, h.PlayerId)) continue;
                 var pose = GetHostCombatPose?.Invoke(h.PlayerId, hostHash);
                 if (pose == null) continue;
                 GetAvatarBounds(pose, out var min, out var max);
@@ -172,6 +173,7 @@ namespace InariOnline.Game.Coop
                 };
                 if (!OnHostSendHurt(h.PlayerId, hostHash, msg)) continue;
                 state.HitPlayers.Add(h.PlayerId);
+                if (challenge && shape == null) BossChallengeHazards.RecordAxeHitPlayer(inst, h.PlayerId);
                 HostHurtsSent++;
                 if (!challenge) CoopLog.I($"[Combat] 房主怪物 {src.name} 命中客人 P{h.PlayerId}：伤害 {dmg:0.#} 击退 {msg.KnockbackPower:0.#}×{msg.KnockbackDuration:0.##}s 类型={at}");
             }
@@ -242,7 +244,7 @@ namespace InariOnline.Game.Coop
 
         private static void OnGuestHitInstanceTick(HitInstance inst, HitInstanceState state)
         {
-            if (state.AttackSent) return;
+            if (!state.AttackDelivery.CanAttempt) return;
 
             var gm = Singleton<GameManager>.Instance;
             if (gm == null || gm.PlayMode != PlayMode.GameMode || gm.PlayerStateMachine == null) return;
@@ -251,9 +253,11 @@ namespace InariOnline.Game.Coop
             // TriggerSink and SingleTarget are handled by their native action paths.
             if (!(inst.Lifetime?.Detector is IHitShapeQuery)) return;
 
-            state.AttackSent = true;
-            if (!TryBuildNativeAttack(inst, gm.PlayerStateMachine, out var msg)) return;
-            SendGuestAttack(msg);
+            state.AttackDelivery.TrySend(() =>
+            {
+                if (!TryBuildNativeAttack(inst, gm.PlayerStateMachine, out var msg)) return false;
+                return SendGuestAttack(msg);
+            });
         }
 
         private static bool TryBuildNativeAttack(HitInstance inst, PlayerStateMachine machine, out CombatAttackMsg msg)
@@ -337,13 +341,15 @@ namespace InariOnline.Game.Coop
             });
         }
 
-        private static void SendGuestAttack(CombatAttackMsg msg)
+        private static bool SendGuestAttack(CombatAttackMsg msg)
         {
-            if (OnGuestAttack == null || CoopRuntime.Role != CoopNetRole.Guest) return;
+            if (OnGuestAttack == null || CoopRuntime.Role != CoopNetRole.Guest) return false;
             uint scene = GetLocalScene();
-            if (scene == 0) return;
+            if (scene == 0) return false;
             msg.Frame = unchecked((uint)Time.frameCount);
-            if (OnGuestAttack(scene, msg)) GuestAttacksSent++;
+            bool sent = OnGuestAttack(scene, msg);
+            if (sent) GuestAttacksSent++;
+            return sent;
         }
 
         // ------------------------------------------------------------------ 房主端：客人攻击形状 → 敌人/BOSS 结算
@@ -483,7 +489,7 @@ namespace InariOnline.Game.Coop
                 }
                 if (!kunaiTeleport && BossChallengeRuntime.IsHostBattle)
                 {
-                    BossChallengeHazards.CollectBombs(scene, _challengeBombs);
+                    BossChallengeHazards.CollectBombs(root, _challengeBombs);
                     foreach (var bomb in _challengeBombs)
                         if (bomb != null && TryGetEntityBounds(bomb, out var min, out var max) && MatchesAttack(msg, min, max))
                             ApplyToEntity(bomb, msg, source, owner);

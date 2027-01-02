@@ -13,13 +13,15 @@ namespace InariOnline.Mod
         private static string _hostChallengeScene;
         private static SceneRoot _previousChallengeRoot;
         private static bool _challengeEntryIssued;
+        private static bool _challengeFailedOpenEntry;
+        private static uint _challengeRequestSourceRound;
         private static bool _holdChallengeBoss;
         private static float _challengeEntryDeadline;
         private static float _nextChallengeStateAt;
         private static BossChallengeState _lastChallengeState;
 
         private static bool HostChallengeReserved => _pendingChallengeScene != null || _hostChallengeScene != null;
-        private static bool ChallengeEntryClosed() => HostChallengeReserved || HasLocalChallengeScene();
+        private static bool ChallengeEntryClosed() => !_challengeFailedOpenEntry && (HostChallengeReserved || HasLocalChallengeScene());
         private static bool InBossChallenge => HostChallengeReserved || _clientSession?.IsBossChallenge == true;
         internal static bool ShowChallengeEntryNotice => _gatherNotice?.Key is
             "session.boss_challenge_host_only" or "session.boss_challenge_update" or "session.boss_challenge_return_first";
@@ -52,26 +54,34 @@ namespace InariOnline.Mod
             BossChallengeRuntime.CanSelect = CanSelectBossChallenge;
             BossChallengeRuntime.RequestHostScene = RequestHostChallenge;
             BossChallengeRuntime.HoldHostBoss = () => _holdChallengeBoss;
-            BossChallengeRuntime.HostRoundActive = () => _hostSession?.IsBossChallenge == true || _pendingChallengeScene != null;
+            BossChallengeRuntime.HostRoundActive = () => _hostSession?.IsBossChallenge == true || _pendingChallengeScene != null || _hostChallengeScene != null;
             BossChallengeRuntime.HostCombatActive = () => _hostSession?.IsBossChallenge == true && _hostSession.State == SessionState.InGame;
+            BossChallengeRuntime.HostRoundId = () => _hostSession?.IsBossChallenge == true ? _hostSession.RoundId : 0;
         }
 
-        private static void RequestHostChallenge(string scene, bool advancing)
+        private static bool RequestHostChallenge(string scene, bool advancing)
         {
-            if (!CanSelectBossChallenge()) return;
+            if (!CanSelectBossChallenge()) return false;
             var gm = Singleton<GameManager>.Instance;
             var scenes = gm?.SceneTranslationManager;
             if (scenes == null || scenes.IsTransitionInProgress || scenes.IsLoadingScene ||
-                !BossChallengeRound.IsScene(scene) || !AvatarStateUtil.CanLoadGameplayScene(scene)) return;
+                !BossChallengeRound.IsScene(scene) || !AvatarStateUtil.CanLoadGameplayScene(scene)) return false;
 
             var root = scenes.CurrentSceneRoot;
             if (advancing && (!BossChallengeRound.CanAdvance(root?.SceneName, scene) ||
-                !BossChallengeRuntime.TryGetStage(root, out var stage, out _) || !stage.IsRecorded)) return;
-            if (_hostSession.State is not (SessionState.Lobby or SessionState.Loading or SessionState.InGame)) return;
-            if (_hostSession.State != SessionState.Lobby && !_hostSession.IsBossChallenge) return;
+                !BossChallengeRuntime.TryGetStage(root, out var stage, out _) || !stage.IsRecorded)) return false;
+            if (_hostSession.State is not (SessionState.Lobby or SessionState.Loading or SessionState.InGame)) return false;
+            if (_hostSession.State != SessionState.Lobby && !_hostSession.IsBossChallenge) return false;
+
+            uint sourceRound = _hostSession.RoundId;
+            if (_hostSession.State != SessionState.Lobby &&
+                !_hostSession.SuspendSessionToLobby("boss challenge loading", RoundEndReason.ChallengeReload)) return false;
 
             _pendingChallengeScene = scene;
             _previousChallengeRoot = root;
+            _challengeRequestSourceRound = sourceRound;
+            _challengeFailedOpenEntry = false;
+            BossChallengeRuntime.SetChallengeRequestContext(root, sourceRound);
             _challengeEntryIssued = false;
             _challengeEntryDeadline = Time.unscaledTime + _hostSession.Options.LoadTimeoutSeconds;
             _nextChallengeStateAt = 0f;
@@ -81,9 +91,10 @@ namespace InariOnline.Mod
             _hostRoundScene.Reset();
             BossChallengeRuntime.ForgetHostBoss();
             _hostSession.HostSceneReady = false;
-            _hostSession.SuspendSessionToLobby("boss challenge loading", RoundEndReason.ChallengeReload);
+            BossChallengeRuntime.StopEntryMusic();
             _status = Localized("session.boss_challenge_reloading");
             SyncHostLobbyState(_hostSession.State);
+            return true;
         }
 
         // A same-name retry must have a different Unity scene instance before its BeginLoad goes out.
@@ -97,6 +108,12 @@ namespace InariOnline.Mod
             }
             var gm = Singleton<GameManager>.Instance;
             var scenes = gm?.SceneTranslationManager;
+            if (!_challengeEntryIssued && (!ReferenceEquals(scenes?.CurrentSceneRoot, _previousChallengeRoot) ||
+                !BossChallengeRuntime.IsChallengeRequestContext(_previousChallengeRoot, _challengeRequestSourceRound)))
+            {
+                FailHostChallengeEntry(RoundEndReason.LoadFailed);
+                return false;
+            }
             if (scenes != null && !scenes.IsLoadingScene && !scenes.IsTransitionInProgress)
             {
                 if (!_challengeEntryIssued && BossChallengeRuntime.NativeWritesIdle(gm))
@@ -124,6 +141,8 @@ namespace InariOnline.Mod
                         _hostChallengeScene = loaded;
                         _pendingChallengeScene = null;
                         _previousChallengeRoot = null;
+                        _challengeRequestSourceRound = 0;
+                        BossChallengeRuntime.ClearChallengeRequestContext();
                     }
                     return false;
                 }
@@ -133,10 +152,25 @@ namespace InariOnline.Mod
 
         private static void FailHostChallengeEntry(RoundEndReason reason)
         {
+            var source = BossChallengeRuntime.ChallengeRequestRoot;
+            var current = Singleton<GameManager>.Instance?.SceneTranslationManager?.CurrentSceneRoot;
+            bool canRetryInPlace = source != null && ReferenceEquals(source, current) && BossChallengeRound.IsScene(source.SceneName);
             _pendingChallengeScene = null;
-            _hostChallengeScene = null;
+            _hostChallengeScene = canRetryInPlace ? source.SceneName : null;
             _previousChallengeRoot = null;
-            _holdChallengeBoss = false;
+            _challengeRequestSourceRound = 0;
+            _challengeFailedOpenEntry = canRetryInPlace;
+            _holdChallengeBoss = canRetryInPlace;
+            if (canRetryInPlace && _hostSession != null) _hostSession.HostSceneReady = true;
+            BossChallengeRuntime.RestoreChallengeInteraction(BossChallengeRuntime.ChallengeRequestRoot);
+            BossChallengeRuntime.ClearChallengeRequestContext();
+            try
+            {
+                var gm = Singleton<GameManager>.Instance;
+                var music = Singleton<BGMManager>.Instance;
+                if (gm?.DataManager?.OutGameData != null) music?.BeginLoadRestore(gm.DataManager.OutGameData);
+            }
+            catch (Exception ex) { InariOnlinePlugin.Log.LogWarning("[BossChallenge] Entry music restore failed: " + ex.GetType().Name); }
             _status = Localized(LoadRecoveryKey(reason));
             BossChallengeRuntime.ReleaseHostBoss();
         }
@@ -144,15 +178,19 @@ namespace InariOnline.Mod
         private static void ClearHostChallenge()
         {
             _pendingChallengeScene = _hostChallengeScene = null;
+            _challengeFailedOpenEntry = false;
             _previousChallengeRoot = null;
+            _challengeRequestSourceRound = 0;
             _holdChallengeBoss = false;
             _lastChallengeState = default;
+            BossChallengeRuntime.ClearChallengeRequestContext();
             BossChallengeRuntime.ReleaseHostBoss();
             BossChallengeRuntime.ForgetHostBoss();
             BossChallengeRuntime.RequestHostScene = null;
             BossChallengeRuntime.HoldHostBoss = null;
             BossChallengeRuntime.HostRoundActive = null;
             BossChallengeRuntime.HostCombatActive = null;
+            BossChallengeRuntime.HostRoundId = null;
         }
 
         private static void PollHostChallenge(float now)
@@ -166,7 +204,7 @@ namespace InariOnline.Mod
                 if (state.Has(BossChallengeFlags.Defeated) && RespawnRuleRuntime.WaitingRespawn)
                 {
                     RespawnRuleRuntime.ClearPending();
-                    gm.PlayerStateMachine?.TryReviveFromBossKill();
+                    BossChallengeRuntime.RespawnLocalPlayer();
                 }
                 if (!state.SamePresentation(in _lastChallengeState))
                 {
@@ -176,10 +214,10 @@ namespace InariOnline.Mod
             }
         }
 
-        private static void RetryWipedChallenge(GameManager gm)
+        private static bool RetryWipedChallenge(GameManager gm)
         {
             var root = gm?.SceneTranslationManager?.CurrentSceneRoot;
-            if (root != null) RequestHostChallenge(root.SceneName, false);
+            return root != null && RequestHostChallenge(root.SceneName, false);
         }
     }
 }

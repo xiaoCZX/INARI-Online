@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using InariOnline.Core.Protocol;
 
 namespace InariOnline.Core.Rules
@@ -12,6 +13,24 @@ namespace InariOnline.Core.Rules
     }
 
     public enum KunaiAnchorState { Waiting, Attached, Remove }
+
+    /// <summary>Tracks one player hit per player for a projectile launch, including reflected hit instances.</summary>
+    public sealed class LaunchHitLedger
+    {
+        private readonly HashSet<byte> _players = new HashSet<byte>();
+        public uint Generation { get; private set; }
+
+        public uint BeginLaunch()
+        {
+            Generation = Generation == uint.MaxValue ? 1u : Generation + 1u;
+            if (Generation == 0) Generation = 1;
+            _players.Clear();
+            return Generation;
+        }
+
+        public bool HasHit(byte playerId) => _players.Contains(playerId);
+        public bool TryRecordHit(byte playerId) => _players.Add(playerId);
+    }
 
     public static class CombatPolicy
     {
@@ -126,6 +145,28 @@ namespace InariOnline.Core.Rules
         {
             float dx = x - otherX, dy = y - otherY;
             return dx * dx + dy * dy <= radius * radius;
+        }
+    }
+
+    public sealed class GuestAttackDelivery
+    {
+        public const int MaxAttempts = 30;
+        public int Attempts { get; private set; }
+        public bool AttackSent { get; private set; }
+        public bool CanAttempt => !AttackSent && Attempts < MaxAttempts;
+
+        public bool TrySend(Func<bool> send)
+        {
+            if (!CanAttempt || send == null) return false;
+            Attempts++;
+            AttackSent = send();
+            return AttackSent;
+        }
+
+        public void Reset()
+        {
+            Attempts = 0;
+            AttackSent = false;
         }
     }
 

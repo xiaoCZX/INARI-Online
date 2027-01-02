@@ -155,7 +155,7 @@ namespace InariOnline.Core.Net
             yield return new KeyValuePair<string, string>(PasswordSaltKey, Nonce(passwordSalt));
             yield return new KeyValuePair<string, string>("io_vis", isPublic ? "public" : "private");
             yield return new KeyValuePair<string, string>("io_proto", Id(GameBuildCatalog.ProtocolVersion));
-            yield return new KeyValuePair<string, string>("io_mod", GameBuildCatalog.ModVersion);
+            yield return new KeyValuePair<string, string>("io_mod", GameBuildCatalog.WireCompatibleVersion);
             yield return new KeyValuePair<string, string>("io_game", gameTag);
             yield return new KeyValuePair<string, string>("io_mode", "coop");
             if (state != null) yield return new KeyValuePair<string, string>(StateKey, state);

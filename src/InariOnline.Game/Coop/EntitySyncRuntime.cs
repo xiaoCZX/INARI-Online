@@ -516,16 +516,26 @@ namespace InariOnline.Game.Coop
                 Ai = GetAiBehaviour(puppet, archetype == ArchetypeBoss)
             };
             original.AiEnabled = original.Ai != null && original.Ai.enabled;
-            var body = puppet is EnemyInGameEntity enemy ? enemy.EnemyStateMachine?.Collision2D?.Collider2D :
-                (puppet as BossInGameEntity)?.Blackboard?.Collision2D?.Collider2D;
-            if (body != null && body.enabled)
+            if (puppet is BossInGameEntity challengeBoss && BossChallengeRuntime.IsGuestSave &&
+                challengeBoss.Blackboard != null && BossChallengeRuntime.TryGetGuestKunaiAnchor(challengeBoss.Blackboard, out var anchor, out var anchorHalfSize))
             {
-                var bounds = body.bounds;
-                if (bounds.extents.x > 0f && bounds.extents.y > 0f)
+                original.KunaiBody = anchor;
+                original.KunaiBodyCenter = anchor.transform.InverseTransformPoint(anchor.transform.position);
+                original.KunaiBodyHalfSize = anchorHalfSize;
+            }
+            else
+            {
+                var body = puppet is EnemyInGameEntity enemy ? enemy.EnemyStateMachine?.Collision2D?.Collider2D :
+                    (puppet as BossInGameEntity)?.Blackboard?.Collision2D?.Collider2D;
+                if (body != null && body.enabled)
                 {
-                    original.KunaiBody = body;
-                    original.KunaiBodyCenter = body.transform.InverseTransformPoint(bounds.center);
-                    original.KunaiBodyHalfSize = bounds.extents;
+                    var bounds = body.bounds;
+                    if (bounds.extents.x > 0f && bounds.extents.y > 0f)
+                    {
+                        original.KunaiBody = body;
+                        original.KunaiBodyCenter = body.transform.InverseTransformPoint(bounds.center);
+                        original.KunaiBodyHalfSize = bounds.extents;
+                    }
                 }
             }
             original.Colliders = puppet.GetComponentsInChildren<Collider2D>(true);

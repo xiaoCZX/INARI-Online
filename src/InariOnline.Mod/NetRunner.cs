@@ -760,7 +760,9 @@ namespace InariOnline.Mod
                 var e = entries[i];
                 string name = e.IsSystem ? Localization.T("chat.system") : e.SenderName;
                 string hex = e.IsSystem ? Hex(PixelTheme.ColMuted) : PlayerHex(e.Sender.Value);
-                string formatted = Localization.T("chat.entry", $"<color=#{hex}>{name}</color>", e.Text);
+                string safeName = e.IsSystem ? name : ChatLog.EscapeRichText(name);
+                string safeText = e.IsSystem ? e.Text : ChatLog.EscapeRichText(e.Text);
+                string formatted = Localization.T("chat.entry", $"<color=#{hex}>{safeName}</color>", safeText);
                 float h = t.Text.MeasureHeight(formatted, ChatScale, width - 20f * cu) + 4f * cu;
                 if (blocks.Count > 0 && total + h > availH) break; // 放不下时保留最新消息
                 blocks.Add(new KeyValuePair<string, float>(formatted, h));
@@ -880,6 +882,7 @@ namespace InariOnline.Mod
 
             if (OnlineRuntime.TryGetPlayerBubble(playerId, out var text, out _))
             {
+                text = ChatLog.EscapeRichText(text);
                 float maxW = 340f;
                 float th = t.Text.MeasureHeight(text, FixedScale, maxW);
                 float textW = Mathf.Min(maxW, t.Text.MeasureWidth(text, FixedScale));

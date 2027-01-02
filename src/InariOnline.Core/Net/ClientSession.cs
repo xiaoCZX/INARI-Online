@@ -9,7 +9,7 @@ namespace InariOnline.Core.Net
     public sealed class ClientOptions
     {
         public byte ProtocolVersion = GameBuildCatalog.ProtocolVersion;
-        public string ModVersion = GameBuildCatalog.ModVersion;
+        public string ModVersion = GameBuildCatalog.WireCompatibleVersion;
         public uint GameBuildHash;
         public ulong ClientNonce;
         public byte PreferredSlot;
@@ -520,6 +520,7 @@ namespace InariOnline.Core.Net
                         if (State == SessionState.InGame || LastLoadFailure == LoadFailure.None) _game.OnRoundEnded();
                         ClearRound();
                         SetState(SessionState.Lobby);
+                        if (_options.SupportsBossChallenge) SendControl(BossChallengeRound.EncodeSupport());
                         ReturnedToLobbyReceived?.Invoke(rl);
                     }
                     break;

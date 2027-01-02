@@ -30,7 +30,27 @@ namespace InariOnline.Game.Coop
         public static float LastCheckpointY { get; private set; }
         private static readonly HashSet<(string, string)> _visitedCheckpoints = new HashSet<(string, string)>();
         private static readonly TeamRespawnDelivery _teamRespawnDelivery = new TeamRespawnDelivery();
+        private static readonly ChallengeEntryProtection _challengeEntry = new ChallengeEntryProtection();
+        private static uint _challengeEntryRound;
         internal static Action ReleaseDeathOverride { set => _teamRespawnDelivery.ReleaseOverride = value; }
+        public static bool ChallengeEntryWaiting => _challengeEntry.IsActive(_challengeEntryRound);
+        public static bool CanCompleteChallengeLoad(uint roundId, bool alive) =>
+            !_challengeEntry.IsActive(roundId) || _challengeEntry.CanCompleteLoad(roundId, alive);
+
+        public static void BeginChallengeEntry(uint roundId)
+        {
+            _challengeEntryRound = roundId;
+            _challengeEntry.Begin(roundId);
+        }
+
+        public static void CompleteChallengeEntryIfAlive(uint roundId, bool alive)
+        {
+            if (alive && _challengeEntry.MarkAlive(roundId))
+            {
+                _challengeEntryRound = 0;
+                if (WaitingRespawn) ClearPending();
+            }
+        }
 
         public static uint DeathId => _teamRespawnDelivery.LastDeathId;
         public static Func<bool> IsActiveSession;
@@ -76,6 +96,8 @@ namespace InariOnline.Game.Coop
 
         public static void ResetForRound(uint round)
         {
+            _challengeEntry.Reset();
+            _challengeEntryRound = 0;
             _teamRespawnDelivery.Reset(round);
             ClearWait();
             ClearLocalProgress();
@@ -104,7 +126,23 @@ namespace InariOnline.Game.Coop
             var rules = CoopRuntime.Rules;
             if (!Enabled) return false;
             DeathCount++;
-            if (rules.DeathMode == DeathMode.SpectateUntilNextRespawnPoint)
+            var action = BossChallengeDeathPolicy.Resolve(BossChallengeRuntime.IsNetworkFight, ChallengeEntryWaiting,
+                BossChallengeRuntime.IsResultActive, rules.DeathMode);
+            if (action == ChallengeDeathAction.RecoverDuringEntry)
+            {
+                WaitingRespawn = true;
+                Spectating = false;
+                RespawnAt = Time.unscaledTime;
+                Tick(Time.unscaledTime);
+                return true;
+            }
+            if (action == ChallengeDeathAction.RecoverAfterResult)
+            {
+                ClearPending();
+                BossChallengeRuntime.RespawnLocalPlayer();
+                return true;
+            }
+            if (action == ChallengeDeathAction.WaitForTeam)
             {
                 WaitingRespawn = true;
                 Spectating = true;
@@ -136,6 +174,23 @@ namespace InariOnline.Game.Coop
             if (!RespawnCheckpointObjects.TryGetActiveScene(gm, out _) ||
                 gm.SceneTranslationManager.IsTransitionInProgress || gm.PlayMode == PlayMode.ReStartMode) return;
             bool paused = gm.PlayMode == PlayMode.PauseMode;
+            if (_challengeEntry.NeedsRecovery(_challengeEntryRound, alive: false))
+            {
+                bool alive = gm.PlayerStateMachine?.CurrentStateType != PlayerStateType.Dead && gm.PlayerStateMachine?.Entity?.IsDead != true;
+                if (alive)
+                {
+                    CompleteChallengeEntryIfAlive(_challengeEntryRound, alive: true);
+                    return;
+                }
+                if (paused || now < RespawnAt) return;
+                if (BossChallengeRuntime.RecoverGuestEntryPlayer(gm))
+                {
+                    CompleteChallengeEntryIfAlive(_challengeEntryRound, alive: true);
+                    return;
+                }
+                RespawnAt = now + 0.25f;
+                return;
+            }
             if (_teamRespawnDelivery.TryConsume(WaitingRespawn,
                 allowTeamNotice: Spectating && CoopRuntime.Rules?.DeathMode == DeathMode.SpectateUntilNextRespawnPoint,
                 paused: paused))

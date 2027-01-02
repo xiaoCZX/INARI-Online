@@ -3,12 +3,58 @@ using InariOnline.Core.GameBuild;
 using InariOnline.Core.Net;
 using InariOnline.Core.Protocol;
 using InariOnline.Core.Rules;
+using InariOnline.Mod;
 using Xunit;
 
 namespace InariOnline.Tests
 {
     public class SessionFlowTests
     {
+        [Fact]
+        public void ProductVersionIsSeparateFromTheV27WireCompatibilityVersion()
+        {
+            Assert.Equal("0.1.1", PluginInfo.Version);
+            Assert.Equal("0.1.1", GameBuildCatalog.ProductVersion);
+            Assert.Equal("0.1.0", GameBuildCatalog.WireCompatibleVersion);
+            Assert.True(GameBuildCatalog.IsWireCompatibleVersion("0.1.0"));
+            Assert.False(GameBuildCatalog.IsWireCompatibleVersion(GameBuildCatalog.ProductVersion));
+            Assert.Equal(GameBuildCatalog.WireCompatibleVersion, GameBuildCatalog.ModVersion);
+            Assert.Equal(GameBuildCatalog.WireCompatibleVersion, new HostOptions().ModVersion);
+            Assert.Equal(GameBuildCatalog.WireCompatibleVersion, new ClientOptions().ModVersion);
+        }
+
+        [Fact]
+        public void CurrentProductClientJoinsAndPlaysARegularCampaignUsingTheOldWireVersion()
+        {
+            using var harness = new SessionHarness();
+            var client = harness.AddClient(1);
+            Assert.Equal(SessionState.Lobby, client.Session.State);
+            Assert.Equal(1, harness.Host.JoinedPlayerCount);
+            harness.Host.Options.BuildStorySync = () => new StorySyncMsg { Scene = "Forest_01" };
+            Assert.True(harness.Host.BeginLoad("Forest_01"));
+            harness.TickAll(0.05f, 4);
+            Assert.Equal(SessionState.InGame, client.Session.State);
+            Assert.False(client.Session.IsBossChallenge);
+        }
+
+        [Fact]
+        public void CurrentHostAcceptsAnAlpha010ClientAndKeepsBossChallengeCapabilityOptional()
+        {
+            using var harness = new SessionHarness();
+            var client = harness.AddClient(1, options =>
+            {
+                options.SupportsBossChallenge = false;
+            });
+
+            Assert.Equal(SessionState.Lobby, client.Session.State);
+            Assert.False(harness.Host.CanBeginBossChallenge());
+            harness.Host.Options.BuildStorySync = () => new StorySyncMsg { Scene = "Forest_01" };
+            Assert.True(harness.Host.BeginLoad("Forest_01"));
+            harness.TickAll(0.05f, 4);
+            Assert.Equal(SessionState.InGame, client.Session.State);
+            Assert.False(client.Session.IsBossChallenge);
+        }
+
         [Theory]
         [InlineData(null)]
         [InlineData((byte)0)]
@@ -111,7 +157,7 @@ namespace InariOnline.Tests
             Assert.Equal(SessionState.InGame, c.Session.State);
             Assert.Equal(new[] { "Forest_01" }, c.Game.LoadedScenes.ToArray());
             Assert.Equal(1, h.HostGame.SessionStarts);
-            Assert.Equal(1, c.Game.Baselines.Count);
+            Assert.Single(c.Game.Baselines);
             Assert.Equal(h.HostGame.Baseline, c.Game.Baselines[0]);
             Assert.Equal(1, c.Session.BaselinesApplied);
             Assert.Equal("", c.Session.LastBaselineError);

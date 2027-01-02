@@ -14,7 +14,7 @@ namespace InariOnline.Core.Net
         public float InputStaleSeconds = 0.25f;
         public float LoadTimeoutSeconds = 60f;
         public byte ProtocolVersion = GameBuildCatalog.ProtocolVersion;
-        public string ModVersion = GameBuildCatalog.ModVersion;
+        public string ModVersion = GameBuildCatalog.WireCompatibleVersion;
         public uint GameBuildHash;
         public SessionRules Rules = new SessionRules();
         public int SnapshotByteBudget = 900;
@@ -129,6 +129,8 @@ namespace InariOnline.Core.Net
                 return n;
             }
         }
+        public long SnapshotEntitiesDropped { get; private set; }
+        public long SnapshotHazardWarningsDropped { get; private set; }
         public HostOptions Options => _options;
         public SessionRules Rules => _options.Rules;
         public long SnapshotsSent { get; private set; }
@@ -337,7 +339,7 @@ namespace InariOnline.Core.Net
                     break;
                 case MsgId.BossChallengeSupport:
                     if (!r.IsAtEnd) { InvalidPackets++; break; }
-                    if (State == SessionState.Lobby && _peers.TryGetValue(peerId, out var capable) && capable.Joined)
+                    if (State != SessionState.Closed && _peers.TryGetValue(peerId, out var capable) && capable.Joined && capable.Connected)
                         capable.SupportsBossChallenge = true;
                     break;
                 case MsgId.LoadComplete:
@@ -1213,11 +1215,22 @@ namespace InariOnline.Core.Net
             {
                 var entity = entities[i];
                 candidates.Add(new EntitySelectionCandidate(
-                    entity.EntityId, entity.Archetype, Snapshot.EstimateEntityBytes(entity), entity.Archetype == 20));
+                    entity.EntityId, entity.Archetype, Snapshot.EstimateEntityBytes(entity), entity.Archetype == 20,
+                    entity.Archetype == BossChallengeHazard.Warning));
             }
             var selected = CoopEntityBalancePolicy.SelectEntityIndices(candidates, entities.Count, headroom);
+            SnapshotEntitiesDropped += entities.Count - selected.Length;
             var trimmed = new List<EntitySnapshot>(selected.Length);
-            for (int i = 0; i < selected.Length; i++) trimmed.Add(entities[selected[i]]);
+            int selectedWarnings = 0;
+            int totalWarnings = 0;
+            for (int i = 0; i < entities.Count; i++)
+                if (entities[i].Archetype == BossChallengeHazard.Warning) totalWarnings++;
+            for (int i = 0; i < selected.Length; i++)
+            {
+                if (entities[selected[i]].Archetype == BossChallengeHazard.Warning) selectedWarnings++;
+                trimmed.Add(entities[selected[i]]);
+            }
+            SnapshotHazardWarningsDropped += totalWarnings - selectedWarnings;
             entities = trimmed;
 
             _snapshotSeq++;

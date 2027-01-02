@@ -58,6 +58,7 @@ namespace InariOnline.Mod
         private static readonly Dictionary<byte, uint> _wipeGuests = new Dictionary<byte, uint>();
         private static readonly Dictionary<byte, TeamRespawnMsg> _wipeNotices = new Dictionary<byte, TeamRespawnMsg>();
         private static readonly Dictionary<byte, RespawnActivatedMsg> _checkpointNotices = new Dictionary<byte, RespawnActivatedMsg>();
+        private static readonly ChallengeWipeRetryState _challengeWipeRetry = new ChallengeWipeRetryState();
         private static readonly Dictionary<byte, List<RulePose>> _recentRulePoses = new Dictionary<byte, List<RulePose>>();
         private static readonly Dictionary<byte, ushort> _checkpointPoseUsed = new Dictionary<byte, ushort>();
         private static readonly Dictionary<(byte Player, string Scene, string Id), PendingCheckpoint> _checkpointReports =
@@ -99,7 +100,8 @@ namespace InariOnline.Mod
                 ? _hostSession != null && _hostSession.State != SessionState.Closed &&
                     (!HostChallengeReserved || _hostSession.IsBossChallenge || _pendingChallengeScene != null) &&
                     (!HasLocalChallengeScene() || HostChallengeReserved)
-                : _clientSession?.State == SessionState.InGame;
+                : _clientSession?.State == SessionState.InGame ||
+                    (_clientSession?.State == SessionState.Loading && _clientSession.IsBossChallenge);
             RespawnRuleRuntime.LocalCheckpointActivated = OnLocalCheckpoint;
             SceneManager.sceneUnloaded += OnRuleSceneUnloaded;
         }
@@ -140,6 +142,7 @@ namespace InariOnline.Mod
             _team.Reset();
             _wipeGuests.Clear();
             _wipeNotices.Clear();
+            _challengeWipeRetry.Complete();
             _checkpointNotices.Clear();
             _recentRulePoses.Clear();
             _checkpointPoseUsed.Clear();
@@ -257,20 +260,48 @@ namespace InariOnline.Mod
             var gm = Singleton<GameManager>.Instance;
             bool hostWaiting = hostInGame && RespawnRuleRuntime.Spectating && RespawnRuleRuntime.WaitingRespawn &&
                 gm?.PlayMode != PlayMode.PauseMode && RespawnCheckpointObjects.TryGetActiveScene(gm, out _);
-            if (_team.TryCollectWipe(RespawnRuleRuntime.DeathId, hostWaiting, now, _wipeGuests))
+            if (BossChallengeRuntime.IsResultActive) return;
+            if (_team.TryObserveWipe(RespawnRuleRuntime.DeathId, hostWaiting, now, _wipeGuests))
             {
                 if (_hostSession.IsBossChallenge)
                 {
-                    RetryWipedChallenge(gm);
-                    return;
+                    _challengeWipeRetry.Begin(now, 15f);
+                    if (_challengeWipeRetry.CanRetry(now))
+                    {
+                        if (RetryWipedChallenge(gm))
+                        {
+                            _team.CommitWipe(RespawnRuleRuntime.DeathId, _wipeGuests);
+                            _challengeWipeRetry.Complete();
+                            return;
+                        }
+                        _challengeWipeRetry.Rejected(now, 0.5f);
+                    }
+                    if (!_challengeWipeRetry.ShouldRecover(now))
+                    {
+                        return;
+                    }
+                    if (!_team.CommitWipe(RespawnRuleRuntime.DeathId, _wipeGuests)) return;
+                    uint recoveryGeneration = _hostSession.NextTeamRespawnGeneration();
+                    foreach (var guest in _wipeGuests)
+                        _wipeNotices[guest.Key] = new TeamRespawnMsg
+                        {
+                            RoundId = _hostSession.RoundId, Generation = recoveryGeneration, DeathId = guest.Value
+                        };
+                    _nextWipeSend = now;
+                    _challengeWipeRetry.Complete();
+                    RespawnRuleRuntime.OnTeamWipeRespawn();
                 }
-                if (HostChallengeReserved) return;
-                uint generation = _hostSession.NextTeamRespawnGeneration();
-                foreach (var guest in _wipeGuests)
-                    _wipeNotices[guest.Key] = new TeamRespawnMsg { RoundId = _hostSession.RoundId, Generation = generation, DeathId = guest.Value };
-                _nextWipeSend = now;
-                InariOnlinePlugin.Log.LogInfo($"[Rules] 全队已进入复活等待，执行第 {generation} 次全灭复活");
-                RespawnRuleRuntime.OnTeamWipeRespawn();
+                else
+                {
+                    if (!_team.CommitWipe(RespawnRuleRuntime.DeathId, _wipeGuests)) return;
+                    if (HostChallengeReserved) return;
+                    uint generation = _hostSession.NextTeamRespawnGeneration();
+                    foreach (var guest in _wipeGuests)
+                        _wipeNotices[guest.Key] = new TeamRespawnMsg { RoundId = _hostSession.RoundId, Generation = generation, DeathId = guest.Value };
+                    _nextWipeSend = now;
+                    InariOnlinePlugin.Log.LogInfo($"[Rules] 全队已进入复活等待，执行第 {generation} 次全灭复活");
+                    RespawnRuleRuntime.OnTeamWipeRespawn();
+                }
             }
             if (_wipeNotices.Count == 0 || now < _nextWipeSend) return;
             _nextWipeSend = now + 0.5f;

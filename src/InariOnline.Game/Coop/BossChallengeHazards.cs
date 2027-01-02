@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using Inari.Hit;
 using InariOnline.Core.Net;
 using InariOnline.Core.Protocol;
+using InariOnline.Core.Rules;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
@@ -17,16 +18,25 @@ namespace InariOnline.Game.Coop
         {
             public Component Source;
             public SpriteRenderer Renderer;
+            public SceneRoot Root;
+            public BossBlackboard Boss;
+            public uint RoundId;
+            public uint SceneHash;
             public uint Id;
             public uint WarningId;
             public Vector2 PreviousCenter;
+            public uint LaunchGeneration;
+            public readonly LaunchHitLedger HitLedger = new LaunchHitLedger();
         }
 
         private readonly struct Pulse
         {
-            public Pulse(EntitySnapshot snapshot, float until) { Snapshot = snapshot; Until = until; }
+            public Pulse(EntitySnapshot snapshot, float until, SceneRoot root, uint roundId)
+            { Snapshot = snapshot; Until = until; Root = root; RoundId = roundId; }
             public EntitySnapshot Snapshot { get; }
             public float Until { get; }
+            public SceneRoot Root { get; }
+            public uint RoundId { get; }
         }
 
         private readonly struct Petal
@@ -49,6 +59,9 @@ namespace InariOnline.Game.Coop
         private static readonly List<Transform> _gone = new List<Transform>();
         private static readonly List<Pulse> _pulses = new List<Pulse>();
         private static readonly List<Petal> _petals = new List<Petal>(16);
+        private static readonly List<EntitySnapshot> _warningScratch = new List<EntitySnapshot>(32);
+        private static readonly Dictionary<uint, List<uint>> _phaseIds = new Dictionary<uint, List<uint>>();
+        private static readonly Dictionary<uint, int> _phaseDrawCounts = new Dictionary<uint, int>();
         private static readonly Dictionary<uint, Ghost> _ghosts = new Dictionary<uint, Ghost>();
         private static readonly Stack<Ghost> _freeGhosts = new Stack<Ghost>();
         private static readonly List<uint> _expired = new List<uint>();
@@ -57,7 +70,15 @@ namespace InariOnline.Game.Coop
         private static bool _loadedSprites;
         private static Sprite _circle, _box;
         private static uint _sceneHash;
+        private static SceneRoot _sceneRoot;
+        private static BossBlackboard _sceneBoss;
+        private static uint _roundId;
         private static int _petalFrame = -1;
+        private static uint _nextPhaseId;
+        private static int _warningRotation;
+        private static int _lastClockFrame = -1;
+        private static float _challengeClock;
+        internal static long MissedVisuals { get; private set; }
 
         private static class Native
         {
@@ -75,22 +96,60 @@ namespace InariOnline.Game.Coop
             internal static readonly Func<KanaeBomb, bool> IsStuck = BossChallengeBindings.Bind<Func<KanaeBomb, bool>>(typeof(KanaeBomb), "get_IsShurikenStuck", false);
         }
 
-        internal static bool CheckNativeBindings() => Native.Body != null;
+        internal static bool CheckNativeBindings() => Native.Telegraph != null && Native.Body != null && Native.InFlight != null &&
+            Native.SetInFlight != null && Native.Contact != null && Native.Exploded != null && Native.Radius != null &&
+            Native.FloorWidth != null && Native.FloorHeight != null && Native.Shape != null && Native.Explode != null && Native.IsStuck != null;
 
         internal static void Track(Component source)
         {
             if (!BossChallengeRuntime.IsHostBattle || source == null) return;
-            if (_sceneHash == 0)
-            {
-                var root = Singleton<GameManager>.Instance?.SceneTranslationManager?.CurrentSceneRoot;
-                if (root == null) return;
-                _sceneHash = AvatarStateUtil.HashScene(root.SceneName);
-            }
-            var shot = new Shot { Source = source, Renderer = source.GetComponentInChildren<SpriteRenderer>(true) };
+            var root = Singleton<GameManager>.Instance?.SceneTranslationManager?.CurrentSceneRoot;
+            uint roundId = BossChallengeRuntime.HostRoundId?.Invoke() ?? 0;
+            if (root == null || roundId == 0) return;
+            EnsureOwner(root, roundId);
+            var shot = new Shot { Source = source, Renderer = source.GetComponentInChildren<SpriteRenderer>(true),
+                Root = root, Boss = _sceneBoss, RoundId = roundId, SceneHash = _sceneHash };
             var body = source is KanaeBomb bomb ? Native.Body(bomb) : (source as KeeperAxe)?.Collider2D;
             shot.PreviousCenter = body != null ? body.bounds.center : source.transform.position;
             shot.Id = CoopRuntime.EntityIds.GetId(shot);
+            shot.LaunchGeneration = shot.HitLedger.BeginLaunch();
             _shots[source.transform] = shot;
+        }
+
+        internal static void TrackAxeLaunch(KeeperAxe axe)
+        {
+            if (!BossChallengeRuntime.IsHostBattle || axe == null) return;
+            var root = Singleton<GameManager>.Instance?.SceneTranslationManager?.CurrentSceneRoot;
+            uint roundId = BossChallengeRuntime.HostRoundId?.Invoke() ?? 0;
+            if (root == null || roundId == 0) return;
+            EnsureOwner(root, roundId);
+            if (!_shots.TryGetValue(axe.transform, out var shot) || shot.Source != axe)
+            {
+                Track(axe);
+                return;
+            }
+            shot.LaunchGeneration = shot.HitLedger.BeginLaunch();
+            shot.PreviousCenter = axe.Collider2D != null ? axe.Collider2D.bounds.center : axe.transform.position;
+            shot.WarningId = 0;
+        }
+
+        internal static bool HasAxeHitPlayer(HitInstance hit, byte playerId) => hit?.OriginTransform != null &&
+            _shots.TryGetValue(hit.OriginTransform, out var shot) && shot.Source is KeeperAxe && shot.HitLedger.HasHit(playerId);
+
+        internal static void RecordAxeHitPlayer(HitInstance hit, byte playerId)
+        {
+            if (hit?.OriginTransform != null && _shots.TryGetValue(hit.OriginTransform, out var shot) && shot.Source is KeeperAxe)
+                shot.HitLedger.TryRecordHit(playerId);
+        }
+
+        private static void EnsureOwner(SceneRoot root, uint roundId)
+        {
+            if (ReferenceEquals(root, _sceneRoot) && _roundId == roundId) return;
+            Reset();
+            _sceneRoot = root;
+            _roundId = roundId;
+            _sceneHash = AvatarStateUtil.HashScene(root.SceneName);
+            BossChallengeRuntime.TryGetStage(root, out _, out _sceneBoss);
         }
 
         internal static bool TryGetAxeSweep(HitInstance hit, out Vector2 from, out Vector2 to, out Vector2 extent)
@@ -107,13 +166,18 @@ namespace InariOnline.Game.Coop
         }
 
         internal static bool SweepOverlaps(Vector2 from, Vector2 to, Vector2 extent, Vector2 min, Vector2 max)
+            => TryGetSweepContact(from, to, extent, min, max, out _);
+
+        internal static bool TryGetSweepContact(Vector2 from, Vector2 to, Vector2 extent, Vector2 min, Vector2 max, out float distance)
         {
+            distance = 0f;
             min -= extent;
             max += extent;
-            if (to.x >= min.x && to.x <= max.x && to.y >= min.y && to.y <= max.y) return true;
             Vector2 delta = to - from;
             float length = delta.magnitude;
-            return length > 0.001f && HitShapeMath.SegmentIntersectsAabb(from, delta / length, length, min, max, out _);
+            if (length <= 0.001f)
+                return from.x >= min.x && from.x <= max.x && from.y >= min.y && from.y <= max.y;
+            return HitShapeMath.SegmentIntersectsAabb(from, delta / length, length, min, max, out distance);
         }
 
         internal static void TickBombContact(KanaeBomb bomb)
@@ -121,7 +185,7 @@ namespace InariOnline.Game.Coop
             if (!BossChallengeRuntime.IsHostBattle || _sceneHash == 0 || !_shots.TryGetValue(bomb.transform, out var shot)) return;
             var gm = Singleton<GameManager>.Instance;
             if (!AvatarStateUtil.TryGetActiveGameplayScene(gm, out var root) ||
-                !EntitySyncRuntime.IsInScene(bomb, root.gameObject.scene)) return;
+                !IsOwned(shot, root)) return;
             var body = Native.Body(bomb);
             if (body == null || !body.enabled) return;
             var bounds = body.bounds;
@@ -130,25 +194,35 @@ namespace InariOnline.Game.Coop
             if (!Native.Contact(bomb) || !Native.InFlight(bomb) || Native.Exploded(bomb) || Native.IsStuck(bomb)) return;
 
             var clones = PlayerCloneService.Clones;
+            float earliestContact = float.PositiveInfinity;
+            bool contacted = false;
             for (int i = 0; i < clones.Count; i++)
             {
                 var pose = CombatSyncRuntime.GetHostCombatPose?.Invoke(clones[i].PlayerId, _sceneHash);
                 if (pose == null) continue;
                 CombatSyncRuntime.GetAvatarBounds(pose, out var min, out var max);
-                if (!SweepOverlaps(from, bounds.center, bounds.extents, min, max)) continue;
-                Native.SetInFlight(bomb, false);
-                Native.Explode(bomb);
-                return;
+                if (TryGetSweepContact(from, bounds.center, bounds.extents, min, max, out float distance) && distance < earliestContact)
+                {
+                    earliestContact = distance;
+                    contacted = true;
+                }
             }
+            if (!contacted) return;
+            Native.SetInFlight(bomb, false);
+            Native.Explode(bomb);
         }
 
-        internal static void CollectBombs(Scene scene, List<KanaeBomb> dst)
+        internal static void CollectBombs(SceneRoot root, List<KanaeBomb> dst)
         {
             dst.Clear();
             foreach (var shot in _shots.Values)
                 if (shot.Source is KanaeBomb bomb && bomb != null && bomb.isActiveAndEnabled &&
-                    !bomb.IsDead && EntitySyncRuntime.IsInScene(bomb, scene)) dst.Add(bomb);
+                    !bomb.IsDead && IsOwned(shot, root)) dst.Add(bomb);
         }
+
+        private static bool IsOwned(Shot shot, SceneRoot root) => shot != null && ReferenceEquals(shot.Root, root) &&
+            ReferenceEquals(shot.Boss, _sceneBoss) && shot.RoundId != 0 && shot.RoundId == _roundId &&
+            shot.SceneHash == _sceneHash && ReferenceEquals(_sceneRoot, root);
 
         internal static void RecordImpact(HitInstance hit)
         {
@@ -180,60 +254,105 @@ namespace InariOnline.Game.Coop
             {
                 _petalFrame = frame;
                 _petals.Clear();
+                _phaseDrawCounts.Clear();
             }
             // The native petal phase is assigned at spawn and stays constant as the petal moves.
-            // Reserve the high bit to keep these visual IDs apart from the entity registry.
-            if (_petals.Count < 16)
-                _petals.Add(new Petal(unchecked((uint)BitConverter.SingleToInt32Bits(phase)) | 0x80000000u,
-                    position, size, rotation * Mathf.Rad2Deg));
+            if (_petals.Count >= 16) return;
+            uint phaseBits = unchecked((uint)BitConverter.SingleToInt32Bits(phase));
+            if (!_phaseIds.TryGetValue(phaseBits, out var ids))
+            {
+                ids = new List<uint>(1);
+                _phaseIds[phaseBits] = ids;
+            }
+            _phaseDrawCounts.TryGetValue(phaseBits, out int drawIndex);
+            _phaseDrawCounts[phaseBits] = drawIndex + 1;
+            while (ids.Count <= drawIndex)
+            {
+                _nextPhaseId = (_nextPhaseId + 1) & 0x7fffffffu;
+                if (_nextPhaseId == 0) _nextPhaseId = 1;
+                ids.Add(_nextPhaseId | 0x80000000u);
+            }
+            uint id = ids[drawIndex];
+            _petals.Add(new Petal(id, position, size, rotation * Mathf.Rad2Deg));
         }
 
         private static void AddPulse(ushort archetype, Vector2 position, Vector2 size, float angle, byte flags, float ttl)
         {
+            var root = Singleton<GameManager>.Instance?.SceneTranslationManager?.CurrentSceneRoot;
+            uint roundId = BossChallengeRuntime.HostRoundId?.Invoke() ?? 0;
+            if (root == null || roundId == 0) return;
+            EnsureOwner(root, roundId);
             if (_pulses.Count >= MaxVisuals) _pulses.RemoveAt(0);
             uint id = CoopRuntime.EntityIds.GetId(new object());
-            _pulses.Add(new Pulse(CreateVisual(id, archetype, position, size, angle, flags), Time.unscaledTime + ttl));
+            _pulses.Add(new Pulse(CreateVisual(id, archetype, position, size, angle, flags), ChallengeTime() + ttl, root, roundId));
         }
 
         internal static void CollectHost(List<EntitySnapshot> dst, int maxEntities)
         {
             if (!BossChallengeRuntime.IsHostBattle) return;
-            float now = Time.unscaledTime;
+            var root = Singleton<GameManager>.Instance?.SceneTranslationManager?.CurrentSceneRoot;
+            uint roundId = BossChallengeRuntime.HostRoundId?.Invoke() ?? 0;
+            if (root == null || roundId == 0) return;
+            EnsureOwner(root, roundId);
+            float now = ChallengeTime();
+            _warningScratch.Clear();
             for (int i = _pulses.Count - 1; i >= 0; i--)
             {
                 var pulse = _pulses[i];
-                if (now >= pulse.Until) _pulses.RemoveAt(i);
+                if (pulse.RoundId != roundId || !ReferenceEquals(pulse.Root, root) || now >= pulse.Until) _pulses.RemoveAt(i);
+                else if (pulse.Snapshot.Archetype == BossChallengeHazard.Warning) _warningScratch.Add(pulse.Snapshot);
                 else if (dst.Count < maxEntities) dst.Add(pulse.Snapshot);
+                else MissedVisuals++;
             }
             _gone.Clear();
             foreach (var pair in _shots)
             {
                 var shot = pair.Value;
-                if (shot.Source == null || !shot.Source.gameObject.activeInHierarchy)
+                if (shot.Source == null || !shot.Source.gameObject.activeInHierarchy || !IsOwned(shot, root))
                 {
                     _gone.Add(pair.Key);
                     continue;
                 }
-                if (dst.Count >= maxEntities) continue;
                 if (shot.Source is KanaeBomb bomb && Native.Telegraph(bomb) is GameObject marker && marker != null && marker.activeInHierarchy)
                 {
                     if (shot.WarningId == 0) shot.WarningId = CoopRuntime.EntityIds.GetId(new object());
                     bool box = Native.Shape(bomb) == KanaeBomb.ExplosionShape.FloorWide;
                     Vector2 size = box ? new Vector2(Native.FloorWidth(bomb), Native.FloorHeight(bomb)) : Vector2.one * (Native.Radius(bomb) * 2f);
                     Vector2 offset = box ? Vector2.up * (size.y * 0.5f) : Vector2.zero;
-                    dst.Add(CreateVisual(shot.WarningId, BossChallengeHazard.Warning, (Vector2)marker.transform.position + offset,
+                    _warningScratch.Add(CreateVisual(shot.WarningId, BossChallengeHazard.Warning, (Vector2)marker.transform.position + offset,
                         size, 0f, box ? BossChallengeHazard.Rectangle : (byte)0));
                 }
                 if (dst.Count < maxEntities) dst.Add(CaptureProjectile(shot));
+                else MissedVisuals++;
             }
             foreach (var key in _gone) _shots.Remove(key);
             if (Time.frameCount - _petalFrame <= 2)
-                for (int i = 0; i < _petals.Count && dst.Count < maxEntities; i++)
+                for (int i = 0; i < _petals.Count; i++)
                 {
                     var petal = _petals[i];
-                    dst.Add(CreateVisual(petal.Id, BossChallengeHazard.Warning, petal.Position,
+                    _warningScratch.Add(CreateVisual(petal.Id, BossChallengeHazard.Warning, petal.Position,
                         new Vector2(petal.Size * 0.65f, petal.Size), petal.Angle, 0));
                 }
+            if (_warningScratch.Count > 0)
+            {
+                int first = _warningRotation % _warningScratch.Count;
+                for (int i = 0; i < _warningScratch.Count; i++)
+                {
+                    if (dst.Count >= maxEntities + MaxVisuals) { MissedVisuals += _warningScratch.Count - i; break; }
+                    dst.Add(_warningScratch[(first + i) % _warningScratch.Count]);
+                }
+                _warningRotation = (_warningRotation + 1) % _warningScratch.Count;
+            }
+        }
+
+        private static float ChallengeTime()
+        {
+            int frame = Time.frameCount;
+            if (_lastClockFrame == frame) return _challengeClock;
+            _lastClockFrame = frame;
+            float timeScale = Singleton<GameManager>.Instance?.TimeManager?.TimeScale ?? 1f;
+            _challengeClock += Mathf.Max(0f, Time.unscaledDeltaTime * timeScale);
+            return _challengeClock;
         }
 
         private static EntitySnapshot CaptureProjectile(Shot shot)
@@ -370,11 +489,22 @@ namespace InariOnline.Game.Coop
             _gone.Clear();
             _pulses.Clear();
             _petals.Clear();
+            _warningScratch.Clear();
+            _phaseIds.Clear();
+            _phaseDrawCounts.Clear();
+            _nextPhaseId = 0;
+            _warningRotation = 0;
             _petalFrame = -1;
             _spriteKeys.Clear();
             _sprites.Clear();
             _loadedSprites = false;
             _sceneHash = 0;
+            _sceneRoot = null;
+            _sceneBoss = null;
+            _roundId = 0;
+            _lastClockFrame = -1;
+            _challengeClock = 0f;
+            MissedVisuals = 0;
         }
     }
 }

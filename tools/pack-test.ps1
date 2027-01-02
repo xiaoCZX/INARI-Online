@@ -15,7 +15,7 @@ $OutputDir = Get-ReleaseOutputPath $OutputDir
 $BepInExDir = (Resolve-Path -LiteralPath $BepInExDir).ProviderPath
 $dist = Get-ReleaseDirectoryPath (Join-Path $OutputDir 'InariOnline')
 $distPlugin = Join-Path $dist $releasePluginPath
-$name = 'INARI-Online-0.1.0-playtest'
+$name = 'INARI-Online-0.1.1-playtest'
 $outZip = Join-Path $OutputDir "$name.zip"
 
 $coreDlls = @(
