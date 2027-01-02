@@ -831,7 +831,7 @@ namespace InariOnline.Core.Protocol
         public static bool TryDecode(PacketReader r, out ReturnToLobbyMsg msg)
         {
             msg = null;
-            if (!r.TryReadUInt(out var round) || round == 0 || !r.TryReadByte(out var code) || code > (byte)RoundEndReason.LoadTimedOut ||
+            if (!r.TryReadUInt(out var round) || round == 0 || !r.TryReadByte(out var code) || code > (byte)RoundEndReason.ChallengeReload ||
                 !r.TryReadString(ProtocolConstants.MaxStringBytes, out var reason) || !r.IsAtEnd) return false;
             msg = new ReturnToLobbyMsg { RoundId = round, Code = (RoundEndReason)code, Reason = reason };
             return true;

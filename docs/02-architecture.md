@@ -419,6 +419,10 @@ netManager.Connect("127.0.0.1", listenPort, pumpTokenHex); // key 用于房主 L
 | 0x72 | RulesUpdate | H→C | `roundId, rules`（大厅中回合号为 0） |
 | 0x7C | StorySyncAck | C→H | `roundId` |
 | 0x7D | SystemChat | H→C | `keyLen:u16 key:utf8 argCount:u8 [argLen:u16 arg:utf8] × argCount` |
+| 0x81 | BossChallengeSupport | C→H | 空负载，客人在 JoinAccepted 后声明首领战能力 |
+| 0x82 | BossChallengeState | H→C | `roundId:u32 flags:u8 phase:u8 lives:u8 animation:i32 animationSpeed/health/maxHealth/defence/maxDefence/clearTime:f32 musicStep:u8 openDoors:u16` |
+
+首领战是 v27 的可选功能。房主确认所有已接入的客人声明能力后，才会为原版三张 `Scene_BossChallenge_*` 发送 `BeginLoad.Mode=1`，并关闭本轮的剧情发送与应答等待。旧版 v27 客人可继续加入普通战役。挑战期间（含两轮之间重新加载的间隙）暂停首次加入和断线重入。重试或前往下一阶段使用 `ReturnToLobby.Code=3` 和新的回合号，基线继续传当前场景名。`BossChallengeState` 只在已开始的同一挑战回合应用，`flags` 从低位起为开战、击败、已记录、有用时、隐藏和朝左。
 
 `ShurikenFx` 的 `Kind` 取值为 `0 Throw`、`1 Dash`、`2 Stick`、`3 Remove`。`VisualId` 为 `uint64`，Kind=0/2/3 必须非零，Kind=1（Dash）固定为 0。`EntityId` 为 `uint32` 的房主快照实体 ID，Kind=2 可携带实体锚点；`Z`、`AnchorX`、`AnchorY` 和 `AnchorAngle` 均为 `float32`。世界锚点使用 `EntityId=0`，实体锚点只用于 Stick。
 
@@ -733,6 +737,7 @@ internal static class Patch_GetMove {
 - 控制通道上的 `CombatScene`（`0x79`）声明本次在场代次，场景哈希为 0 表示离开或切图。`CatchUpArrival` 使用 `0x7A`，`DeathState` 使用 `0x7B`。[剧情、死亡与检查点](gameplay-rules-v21.md)
 - `CombatAttack`、`PlayerHurt` 和 `ShurikenFx` 共用战斗标记，依次编码六个小端 `u32` 字段（回合、连接代次、场景哈希、客人在场代次、序号、房主时钟毫秒）。攻击另有本地帧和房主在场代次，受击另有房主在场代次和目标玩家号。客人通过 `Ping/Pong` 估计房主时钟，三个消息的最大包龄分别为 450、400、600 毫秒。
 - 同场时，房主按客人姿态和攻击类型限制命中框、伤害及每帧和每秒攻击数。每个原生攻击窗口保留各自的序号；房主在当前场景对重叠目标结算。房主收到苦无特效后按发送连接重写归属，只向同场且姿态有效的客人转发。
+- 首领战快照使用实体类型 21、22、23 表示投射物、预警和爆炸区域。`Extra` 依次是精灵标识 `u32`、宽、高、角度 `f32`。`Flags` 的低三位是矩形、水平翻转和垂直翻转。显示对象无碰撞，实体上限与快照字节预算沿用会话规则，伤害通过同场的 `PlayerHurt` 下发。
 
 ### 9.4 联机平衡
 

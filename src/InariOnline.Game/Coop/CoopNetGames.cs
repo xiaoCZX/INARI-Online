@@ -173,6 +173,7 @@ namespace InariOnline.Game.Coop
         {
             // M6 第一阶段：采集房主世界敌人/BOSS 状态并随快照下发（客人端先登记，傀儡接管后续接入）
             EntitySyncRuntime.CollectHostEntities(dst, maxEntities);
+            BossChallengeHazards.CollectHost(dst, maxEntities);
         }
 
         public byte[] BuildBaseline()
@@ -191,6 +192,7 @@ namespace InariOnline.Game.Coop
             var gm = Singleton<GameManager>.Instance;
             var dm = gm?.DataManager;
             var save = dm?.OutGameData ?? throw new InvalidOperationException("host save unavailable");
+            if (save.SaveDataIndex == SavePaths.kBossChallengeSlot) throw new InvalidOperationException("challenge saves do not have story sync");
             string scene = AvatarStateUtil.GetCurrentSceneName(gm);
             if (!AvatarStateUtil.CanLoadGameplayScene(scene)) throw new InvalidOperationException("host story scene unavailable");
             Vector3 spawn = save.SpawnPoint;
@@ -370,6 +372,7 @@ namespace InariOnline.Game.Coop
         private uint _roundId;
         private string _beginLoadScene;
         private bool _beginLoadIncludesStory;
+        private bool _bossChallenge;
         private bool _entryRequested;
         private string _preparedEntryScene;
         private bool _entrySavePrepared;
@@ -461,6 +464,7 @@ namespace InariOnline.Game.Coop
             CoopBalanceRuntime.SetPlayerCount(Math.Max(1, snap.Players?.Length ?? 0));
             if (gm.PlayMode == PlayMode.GameMode) TryApplyStorySyncToCurrentSave(gm, _hostSceneName);
             EntitySyncRuntime.ApplyGuestSnapshot(snap);
+            if (_bossChallenge) BossChallengeRuntime.ApplyGuestPresentation(gm, snap);
             SyncLocalPlayerFromSnapshot(snap);
             CoopRemotePlayerView.UpdateFromSnapshot(snap, _localPlayerId);
         }
@@ -528,6 +532,7 @@ namespace InariOnline.Game.Coop
             _roundId = 0;
             _beginLoadScene = null;
             _beginLoadIncludesStory = false;
+            _bossChallenge = false;
             _roundEntryReady = false;
             _entryFailure = ClientLoadState.Pending;
             LastBaseline = null;
@@ -537,7 +542,7 @@ namespace InariOnline.Game.Coop
         /// <summary>房主已经开始游戏而客人还在标题页时，点击“进入游戏”按钮后调用。</summary>
         public void EnterGameFromPanel()
         {
-            if (!CanEnterFromTitle) return;
+            if (_bossChallenge || !CanEnterFromTitle) return;
             RequestEntry();
             TickSaveEntry();
         }
@@ -551,6 +556,7 @@ namespace InariOnline.Game.Coop
 
         private void ReleaseSave()
         {
+            if (_bossChallenge) BossChallengeRuntime.ResetGuestPresentation();
             EntitySyncRuntime.ClearGuestState();
             CoopBalanceRuntime.RestoreAll();
             CoopRuntime.PlayerCount = 1;
@@ -570,8 +576,10 @@ namespace InariOnline.Game.Coop
         {
             if (baseline == null || baseline.Length > ProtocolConstants.MaxStringBytes) return false;
             string scene = Encoding.UTF8.GetString(baseline);
-            if (!AvatarStateUtil.CanLoadGameplayScene(scene)) return false;
+            if (!AvatarStateUtil.CanLoadGameplayScene(scene) || BossChallengeRound.IsScene(scene) != _bossChallenge ||
+                (_bossChallenge && scene != _hostSceneName)) return false;
             LastBaseline = baseline;
+            if (_bossChallenge) return true;
             if (IsRejoin || _joinSyncCompleted)
             {
                 _joinSyncCompleted = true;
@@ -597,7 +605,8 @@ namespace InariOnline.Game.Coop
         /// <summary>收到房主发来的剧情同步数据（只在客人加入房间/开局时到达一次）。</summary>
         public bool AcceptStorySync(StorySyncMsg msg)
         {
-            if (msg == null || msg.RoundId != _roundId || !msg.TryGetEncodedSize(out _, out _) ||
+            if (_bossChallenge || msg == null || msg.RoundId != _roundId || !msg.TryGetEncodedSize(out _, out _) ||
+                BossChallengeRound.IsScene(msg.Scene) ||
                 !AvatarStateUtil.CanLoadGameplayScene(msg.Scene)) return false;
             if (LastStorySync != null) return true;
             LastStorySync = msg;
@@ -700,7 +709,7 @@ namespace InariOnline.Game.Coop
         /// <summary>客人端场景同步：本地场景与房主不一致时，调用游戏原生 MoveScene 切到房主的关卡场景。</summary>
         public void TrySyncScene()
         {
-            if (_joinSyncCompleted) return;
+            if (_bossChallenge || _joinSyncCompleted) return;
             if (!AvatarStateUtil.CanLoadGameplayScene(_hostSceneName)) return;
             if (_hostSceneHash != AvatarStateUtil.HashScene(_hostSceneName)) return;
             try
@@ -822,6 +831,7 @@ namespace InariOnline.Game.Coop
             _roundId = msg.RoundId;
             _beginLoadScene = msg.SceneId;
             _beginLoadIncludesStory = msg.IncludesStory;
+            _bossChallenge = msg.Mode == BossChallengeRound.ChallengeMode;
             RequestEntry();
             OnBeginLoadCallback?.Invoke(_beginLoadScene);
         }
@@ -831,6 +841,7 @@ namespace InariOnline.Game.Coop
             var gm = Singleton<GameManager>.Instance;
             if (gm == null) return ClientLoadState.Pending;
             if (!AvatarStateUtil.CanLoadGameplayScene(_beginLoadScene)) return ClientLoadState.InvalidScene;
+            if (_bossChallenge && !BossChallengeRuntime.Available) return ClientLoadState.EntryFailed;
             TickSaveEntry();
             if (_entryFailure != ClientLoadState.Pending) return _entryFailure;
             if (_enteredScene == null || CoopGuestSave.EntryStartedThisFrame) return ClientLoadState.Pending;
@@ -843,6 +854,7 @@ namespace InariOnline.Game.Coop
             if (!CoopGuestSave.IsActive(gm, _guestSaveGeneration)) return ClientLoadState.Cancelled;
             if (!RespawnCheckpointObjects.TryGetActiveScene(gm, out var root)) return ClientLoadState.Pending;
             if (root.SceneName != _beginLoadScene) return _roundEntryReady ? ClientLoadState.Cancelled : ClientLoadState.EntryFailed;
+            if (_bossChallenge && !BossChallengeRuntime.TryGetStage(root, out _, out _)) return ClientLoadState.EntryFailed;
             if (!HasUsablePlayer(gm)) return ClientLoadState.Pending;
             if (!_roundEntryReady) RecordSceneReady(root.SceneName);
             _roundEntryReady = true;
@@ -915,25 +927,27 @@ namespace InariOnline.Game.Coop
                     _entryTransitionObserved = false;
                     _sceneEntryDeadline = Time.unscaledTime + 60f;
                     CoopGuestSave.MarkSceneEntry();
-                    try { Singleton<BGMManager>.Instance.BeginLoadRestore(gm.DataManager.OutGameData); } catch (Exception) { }
-                    gm.MoveScene(scene, skipTransition: false, isLoad: true);
+                    if (_bossChallenge) BossChallengeRuntime.StopEntryMusic();
+                    else
+                        try { Singleton<BGMManager>.Instance.BeginLoadRestore(gm.DataManager.OutGameData); } catch (Exception) { }
+                    gm.MoveScene(scene, skipTransition: false, isLoad: !_bossChallenge);
                     LastAutoEnterInfo = new LocalizedText("game.guest_save.loading", GuestTempSaveSlot, scene);
                     CoopLog.I($"[GuestSave] 临时存档 #{GuestTempSaveSlot}（第 {_guestSaveGeneration} 代）开始加载 {scene}");
                     return;
                 }
 
                 if (!_entryRequested) return;
-                bool syncStory = SyncStoryEnabled && (_beginLoadScene == null || _beginLoadIncludesStory);
+                bool syncStory = !_bossChallenge && SyncStoryEnabled && (_beginLoadScene == null || _beginLoadIncludesStory);
                 if (syncStory && LastStorySync == null) return;
                 string target = _beginLoadScene ?? (string.IsNullOrEmpty(_hostSceneName) ? LastStorySync?.Scene : _hostSceneName);
-                if (!AvatarStateUtil.CanLoadGameplayScene(target)) return;
-                if (!CoopGuestSave.TryOpen(gm, !syncStory, out long generation)) return;
+                if (!AvatarStateUtil.CanLoadGameplayScene(target) || BossChallengeRound.IsScene(target) != _bossChallenge) return;
+                if (!CoopGuestSave.TryOpen(gm, !syncStory, _bossChallenge, out long generation)) return;
 
                 _guestSaveGeneration = generation;
                 _entryRequested = false;
                 AutoEnterAttempted = true;
                 IsRejoin = false;
-                _joinSyncCompleted = false;
+                _joinSyncCompleted = _bossChallenge;
                 _sceneSynced = false;
                 _sceneSyncMoveCount = 0;
                 _nextSceneSyncTry = 0f;
@@ -957,6 +971,20 @@ namespace InariOnline.Game.Coop
 
         private void PrepareEntrySave(GameManager gm, string target)
         {
+            if (_bossChallenge)
+            {
+                var challengeSave = CoopGuestSave.GetWritableSave(gm, _guestSaveGeneration);
+                if (challengeSave == null) throw new InvalidOperationException("challenge save ownership lost before entry");
+                gm.DataManager.ClearPersistenceData();
+                gm.DataManager.AddPersistenceData(gm.PlayerStateMachine.Entity);
+                challengeSave.UnlockSkill(PlayerSkillType.NormalShuriken);
+                challengeSave.UnlockSkill(PlayerSkillType.ExplosiveShuriken);
+                gm.DataManager.SaveOutGameData();
+                gm.PlayerStateMachine.PlayerRunTimeData.AddStamina(1000f);
+                gm.DataManager.SaveInGameData();
+                RehydrateRuntimeSkills(gm);
+                return;
+            }
             if (_syncStoryForSave)
             {
                 if (!ApplyStoryDataToLocalSave(gm, LastStorySync, target)) throw new InvalidOperationException("story rejected before entry");

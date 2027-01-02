@@ -82,10 +82,10 @@ namespace InariOnline.Mod
         private static float _nextWipeSend;
         private static float _nextPresenceSend;
 
-        private static bool CanGateCutscenes() => Role == LobbyRole.Host
+        private static bool CanGateCutscenes() => !InBossChallenge && (Role == LobbyRole.Host
             ? _hostSession?.State == SessionState.InGame && _hostSession.JoinedPlayerCount > 0
             : Role == LobbyRole.Guest && !_migrationWaiting && _clientSession?.State == SessionState.InGame &&
-                _clientGame?.HasActiveTempSave == true;
+                _clientGame?.HasActiveTempSave == true);
 
         private static void AttachGameplayRules()
         {
@@ -96,7 +96,9 @@ namespace InariOnline.Mod
             CutsceneSync.PlaybackConfirmed += ConfirmCutscenePlayback;
             CutsceneSync.PlaybackReleased += OnCutsceneReleased;
             RespawnRuleRuntime.IsActiveSession = () => Role == LobbyRole.Host
-                ? _hostSession != null && _hostSession.State != SessionState.Closed
+                ? _hostSession != null && _hostSession.State != SessionState.Closed &&
+                    (!HostChallengeReserved || _hostSession.IsBossChallenge || _pendingChallengeScene != null) &&
+                    (!HasLocalChallengeScene() || HostChallengeReserved)
                 : _clientSession?.State == SessionState.InGame;
             RespawnRuleRuntime.LocalCheckpointActivated = OnLocalCheckpoint;
             SceneManager.sceneUnloaded += OnRuleSceneUnloaded;
@@ -257,6 +259,12 @@ namespace InariOnline.Mod
                 gm?.PlayMode != PlayMode.PauseMode && RespawnCheckpointObjects.TryGetActiveScene(gm, out _);
             if (_team.TryCollectWipe(RespawnRuleRuntime.DeathId, hostWaiting, now, _wipeGuests))
             {
+                if (_hostSession.IsBossChallenge)
+                {
+                    RetryWipedChallenge(gm);
+                    return;
+                }
+                if (HostChallengeReserved) return;
                 uint generation = _hostSession.NextTeamRespawnGeneration();
                 foreach (var guest in _wipeGuests)
                     _wipeNotices[guest.Key] = new TeamRespawnMsg { RoundId = _hostSession.RoundId, Generation = generation, DeathId = guest.Value };
@@ -272,6 +280,7 @@ namespace InariOnline.Mod
 
         private static void OnLocalCheckpoint(byte _)
         {
+            if (InBossChallenge) return;
             if (!CheckpointLocation.TryCreate(RespawnRuleRuntime.LastCheckpointScene, RespawnRuleRuntime.LastCheckpointX,
                 RespawnRuleRuntime.LastCheckpointY, out var point) || point.Id != RespawnRuleRuntime.LastCheckpointId) return;
             if (Role == LobbyRole.Host && _hostSession != null)
@@ -316,7 +325,7 @@ namespace InariOnline.Mod
 
         private static void HostReceiveCheckpoint(byte pid, RespawnActivatedMsg report)
         {
-            if (!_team.IsPresent(pid) || (_checkpointPoseUsed.TryGetValue(pid, out var used) && !Sequence.IsNewer(report.PoseSequence, used)) ||
+            if (InBossChallenge || !_team.IsPresent(pid) || (_checkpointPoseUsed.TryGetValue(pid, out var used) && !Sequence.IsNewer(report.PoseSequence, used)) ||
                 !CheckpointLocation.TryCreate(report.SceneName, report.X, report.Y, out var point) ||
                 point.Id != report.CheckpointId) return;
             var key = (pid, point.Scene, point.Id);
@@ -404,7 +413,7 @@ namespace InariOnline.Mod
 
         private static void GuestReceiveCheckpoint(RespawnActivatedMsg msg)
         {
-            if (_clientGame?.HasActiveTempSave != true || _guestPresenceInGame != true || !IsValidTeleportTarget(msg.SceneName, msg.X, msg.Y) ||
+            if (InBossChallenge || _clientGame?.HasActiveTempSave != true || _guestPresenceInGame != true || !IsValidTeleportTarget(msg.SceneName, msg.X, msg.Y) ||
                 !CheckpointLocation.TryCreate(msg.SceneName, msg.X, msg.Y, out var point) || point.Id != msg.CheckpointId) return;
 
             if (_clientSession != null && msg.PlayerId == _clientSession.LocalPlayerId)
@@ -908,11 +917,12 @@ namespace InariOnline.Mod
 
         private static void HostHandleCatchUpRequest(byte pid)
         {
-            if (_hostSession?.State == SessionState.InGame) HostStartCatchUp(pid, false, Time.unscaledTime);
+            if (!InBossChallenge && _hostSession?.State == SessionState.InGame) HostStartCatchUp(pid, false, Time.unscaledTime);
         }
 
         public static void RequestCatchUpFromUi()
         {
+            if (InBossChallenge) return;
             if (Role == LobbyRole.Host) HostHandleCatchUpRequest(0);
             else if (TrySendGuestRule(SimpleExtraMessages.CatchUpRequest(_clientSession?.RoundId ?? 0)))
                 SetGatherNotice(Localized("notice.catch_up_requesting"), 3f);
@@ -920,6 +930,7 @@ namespace InariOnline.Mod
 
         private static void GuestReceiveCatchUp(CatchUpTeleportMsg msg)
         {
+            if (InBossChallenge) return;
             if (msg.ReservationId <= _lastCatchUpCommand) return;
             if (!IsValidTeleportTarget(msg.SceneName, msg.X, msg.Y) ||
                 !CheckpointLocation.TryCreate(msg.SceneName, msg.X, msg.Y, out var target) || target.Id != msg.CheckpointId) return;

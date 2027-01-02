@@ -80,6 +80,8 @@ namespace InariOnline.Core.Protocol
         GatherTeleport = 0x7E,
         GatherArrival = 0x7F,
         GatherStarted = 0x80,
+        BossChallengeSupport = 0x81,
+        BossChallengeState = 0x82,
         RejoinRequest = 0x50,
         RejoinAccepted = 0x51,
         RejoinRejected = 0x52
@@ -302,7 +304,8 @@ namespace InariOnline.Core.Protocol
     {
         HostReturned,
         LoadFailed,
-        LoadTimedOut
+        LoadTimedOut,
+        ChallengeReload
     }
 
     // ------------------------------------------------------------------ 控制消息
@@ -883,7 +886,10 @@ namespace InariOnline.Core.Protocol
                 if (!r.TryReadUInt(out e.EntityId) || !r.TryReadUShort(out e.Archetype) || !r.TryReadByte(out e.Flags) || !r.TryReadByte(out e.Hp) ||
                     !r.TryReadFloat(out e.PosX) || !r.TryReadFloat(out e.PosY) || !r.TryReadFloat(out e.VelX) || !r.TryReadFloat(out e.VelY) ||
                     !r.TryReadBytesPrefixed(ProtocolConstants.MaxEntityExtraBytes, out e.Extra)) return false;
-                if (!ProtocolValidation.IsValidEntityExtra(e.Extra) || !ProtocolValidation.IsCheckpointPosition(e.PosX, e.PosY) ||
+                bool validExtra = BossChallengeHazard.IsArchetype(e.Archetype)
+                    ? BossChallengeHazard.TryRead(in e, out _, out _, out _, out _)
+                    : ProtocolValidation.IsValidEntityExtra(e.Extra);
+                if (!validExtra || !ProtocolValidation.IsCheckpointPosition(e.PosX, e.PosY) ||
                     !ProtocolValidation.AllFinite(e.VelX, e.VelY) || Math.Abs(e.VelX) > ProtocolValidation.MaxVelocity || Math.Abs(e.VelY) > ProtocolValidation.MaxVelocity)
                     return false;
                 entities[i] = e;

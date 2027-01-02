@@ -51,11 +51,13 @@ namespace InariOnline.Game.Coop
         {
             public int Generation = -1;
             public bool AttackSent;
+            public bool ImpactSent;
             public readonly HashSet<byte> HitPlayers = new HashSet<byte>();
         }
 
         private static readonly ConditionalWeakTable<HitInstance, HitInstanceState> _hitStates =
             new ConditionalWeakTable<HitInstance, HitInstanceState>();
+        private static readonly List<KanaeBomb> _challengeBombs = new List<KanaeBomb>();
 
         public static void Reset() => _hitStates.Clear();
 
@@ -84,6 +86,7 @@ namespace InariOnline.Game.Coop
                 {
                     state.Generation = inst.Generation;
                     state.AttackSent = false;
+                    state.ImpactSent = false;
                     state.HitPlayers.Clear();
                 }
                 if (OnHostSendHurt != null)
@@ -104,14 +107,21 @@ namespace InariOnline.Game.Coop
             bool isBoss = src is BossInGameEntity;
             if (!isEnemy && !isBoss) return;
 
+            bool challenge = BossChallengeRuntime.IsHostBattle;
             IHitShapeQuery shape = inst.Lifetime?.Detector as IHitShapeQuery;
-            if (shape == null) return;
+            Vector2 sweepStart = default, sweepEnd = default, sweepExtent = default;
+            if (shape == null && (!challenge || !BossChallengeHazards.TryGetAxeSweep(inst, out sweepStart, out sweepEnd, out sweepExtent))) return;
 
             var gm = Singleton<GameManager>.Instance;
             if (!AvatarStateUtil.TryGetActiveGameplayScene(gm, out var root) || !EntitySyncRuntime.IsInScene(src, root.gameObject.scene)) return;
             uint hostHash = AvatarStateUtil.HashScene(root.SceneName);
 
-            Vector3 srcPos = src.transform.position;
+            if (challenge && !state.ImpactSent)
+            {
+                state.ImpactSent = true;
+                BossChallengeHazards.RecordImpact(inst);
+            }
+            Vector3 srcPos = challenge && (inst.IsRanged || shape == null) ? (Vector3)inst.GetOriginPosition() : src.transform.position;
             float dirX = 0f;
             float dmg = 0f;
             KnockbackInfo kb = null;
@@ -143,9 +153,10 @@ namespace InariOnline.Game.Coop
                 if (state.HitPlayers.Contains(h.PlayerId)) continue;
                 var pose = GetHostCombatPose?.Invoke(h.PlayerId, hostHash);
                 if (pose == null) continue;
-                var min = new Vector2(pose.PosX - 0.4f, pose.PosY - 0.2f);
-                var max = new Vector2(pose.PosX + 0.4f, pose.PosY + 1.9f);
-                if (!shape.OverlapsAabb(inst, min, max)) continue;
+                GetAvatarBounds(pose, out var min, out var max);
+                bool overlaps = shape != null ? shape.OverlapsAabb(inst, min, max) :
+                    BossChallengeHazards.SweepOverlaps(sweepStart, sweepEnd, sweepExtent, min, max);
+                if (!overlaps) continue;
 
                 float useDir = Mathf.Abs(dirX) > 0.01f ? Mathf.Sign(dirX) : Mathf.Sign(min.x + max.x - srcPos.x * 2f);
                 if (Mathf.Abs(useDir) < 0.01f) useDir = 1f;
@@ -162,8 +173,25 @@ namespace InariOnline.Game.Coop
                 if (!OnHostSendHurt(h.PlayerId, hostHash, msg)) continue;
                 state.HitPlayers.Add(h.PlayerId);
                 HostHurtsSent++;
-                CoopLog.I($"[Combat] 房主怪物 {src.name} 命中客人 P{h.PlayerId}：伤害 {dmg:0.#} 击退 {msg.KnockbackPower:0.#}×{msg.KnockbackDuration:0.##}s 类型={at}");
+                if (!challenge) CoopLog.I($"[Combat] 房主怪物 {src.name} 命中客人 P{h.PlayerId}：伤害 {dmg:0.#} 击退 {msg.KnockbackPower:0.#}×{msg.KnockbackDuration:0.##}s 类型={at}");
             }
+        }
+
+        internal static void GetAvatarBounds(AvatarStateMsg pose, out Vector2 min, out Vector2 max)
+        {
+            min = new Vector2(pose.PosX - 0.4f, pose.PosY - 0.2f);
+            max = new Vector2(pose.PosX + 0.4f, pose.PosY + 1.9f);
+        }
+
+        internal static bool HasLivingChallengeGuest()
+        {
+            if (!BossChallengeRuntime.IsHostBattle) return false;
+            uint scene = GetLocalScene();
+            if (scene == 0) return false;
+            var clones = PlayerCloneService.Clones;
+            for (int i = 0; i < clones.Count; i++)
+                if (GetHostCombatPose?.Invoke(clones[i].PlayerId, scene) != null) return true;
+            return false;
         }
 
         /// <summary>客人端：应用房主下发的怪物命中（原生 RequestDamage 流程：扣血、无敌帧、受击硬直、击退、死亡）。</summary>
@@ -199,7 +227,8 @@ namespace InariOnline.Game.Coop
                 sender.DirectionX = msg.DirectionX;
                 machine.Entity.RequestDamage(sender);
                 GuestHurtsApplied++;
-                CoopLog.I($"[Combat] 客人本地受到怪物攻击：伤害 {dmg:0.#} 方向 {(msg.DirectionX < 0 ? "左" : "右")} 来源=({msg.SourceX:0.0},{msg.SourceY:0.0}) 当前血量={SafeHp(machine)}");
+                if (!BossChallengeRuntime.IsGuestSave)
+                    CoopLog.I($"[Combat] 客人本地受到怪物攻击：伤害 {dmg:0.#} 方向 {(msg.DirectionX < 0 ? "左" : "右")} 来源=({msg.SourceX:0.0},{msg.SourceY:0.0}) 当前血量={SafeHp(machine)}");
             }
             catch (Exception ex) { CoopLog.W("[Combat] 客人应用受击异常：" + ex.Message); }
         }
@@ -452,6 +481,14 @@ namespace InariOnline.Game.Coop
                         ApplyToEntity(target, msg, source, owner);
                     }
                 }
+                if (!kunaiTeleport && BossChallengeRuntime.IsHostBattle)
+                {
+                    BossChallengeHazards.CollectBombs(scene, _challengeBombs);
+                    foreach (var bomb in _challengeBombs)
+                        if (bomb != null && TryGetEntityBounds(bomb, out var min, out var max) && MatchesAttack(msg, min, max))
+                            ApplyToEntity(bomb, msg, source, owner);
+                    _challengeBombs.Clear();
+                }
                 if (kunaiTarget == null) return;
                 if (kunaiTarget is EnemyInGameEntity enemy && !enemy.BuffComponent.CanShurikenHit()) return;
                 Patches.MarkHookLogic.ApplyGuestMark(kunaiTarget, owner, msg.Facing == 0 ? 180f : 0f);
@@ -470,7 +507,7 @@ namespace InariOnline.Game.Coop
                 new Vector2(range + 0.5f, halfHeight * 2f), 0f, min, max);
         }
 
-        private static void ApplyToEntity(WeaktableCharacterInGameEntity entity, CombatAttackMsg msg, PlayerInGameEntity source, MarkOwner owner)
+        private static void ApplyToEntity(InGameEntity entity, CombatAttackMsg msg, PlayerInGameEntity source, MarkOwner owner)
         {
             float direction = Mathf.Sign(entity.transform.position.x - msg.X);
             var sender = new GuestDamageSender(msg.Damage, source, owner)
@@ -480,7 +517,8 @@ namespace InariOnline.Game.Coop
             };
             entity.RequestDamage(sender);
             HostAttacksApplied++;
-            CoopLog.I($"[Combat] {owner.Player} 攻击（{sender.AttackType}）命中 {entity.name}，剩余血量 {entity.Health:0.#}");
+            if (!BossChallengeRuntime.IsHostBattle)
+                CoopLog.I($"[Combat] {owner.Player} 攻击（{sender.AttackType}）命中 {entity.name}，剩余血量 {entity.Health:0.#}");
         }
     }
 }

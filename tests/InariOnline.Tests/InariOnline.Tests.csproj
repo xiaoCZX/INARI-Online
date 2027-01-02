@@ -18,17 +18,20 @@
     <Compile Include="..\..\src\InariOnline.Mod\GamepadGestureState.cs" Link="GamepadGestureState.cs" />
     <Compile Include="..\..\src\InariOnline.Mod\GamepadUiFocus.cs" Link="GamepadUiFocus.cs" />
     <Compile Include="..\..\src\InariOnline.Mod\LanguageChoice.cs" Link="LanguageChoice.cs" />
-    <Compile Remove="AlphaDefaultsTests.cs;MarkDetonationHookTests.cs" />
+    <Compile Remove="AlphaDefaultsTests.cs;MarkDetonationHookTests.cs;BossChallengeNativeTests.cs" />
     <Compile Include="..\..\src\InariOnline.Game\Input\UiInputGate.cs" Link="UiInputGate.cs"
              Condition="'$(INARI_GAME_DIR)' == '' or '$(BepInExCoreDir)' == ''" />
   </ItemGroup>
   <ItemGroup Condition="'$(INARI_GAME_DIR)' != '' and '$(BepInExCoreDir)' != ''">
     <Compile Include="AlphaDefaultsTests.cs" />
     <Compile Include="MarkDetonationHookTests.cs" />
+    <Compile Include="BossChallengeNativeTests.cs" />
     <Compile Include="..\..\src\InariOnline.Mod\OnlineConfig.cs" Link="OnlineConfig.cs" />
     <ProjectReference Include="..\..\src\InariOnline.Game\InariOnline.Game.csproj" />
     <Reference Include="BepInEx" HintPath="$(BepInExCoreDir)\BepInEx.dll" />
     <Reference Include="Inari.Runtime" HintPath="$(INARI_GAME_DIR)\Inari_Data\Managed\Inari.Runtime.dll" />
     <Reference Include="UnityEngine.CoreModule" HintPath="$(INARI_GAME_DIR)\Inari_Data\Managed\UnityEngine.CoreModule.dll" />
+    <Reference Include="UnityEngine.Physics2DModule" HintPath="$(INARI_GAME_DIR)\Inari_Data\Managed\UnityEngine.Physics2DModule.dll" />
+    <Reference Include="FMODUnity" HintPath="$(INARI_GAME_DIR)\Inari_Data\Managed\FMODUnity.dll" />
   </ItemGroup>
 </Project>
