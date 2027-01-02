@@ -71,7 +71,7 @@ namespace InariOnline.Mod
             {
                 if (_lobby.Role != LobbyRole.Host || req.Hello.LobbyId != _lobby.CurrentLobbyId || req.Hello.SessionNonce != _lobby.SessionNonce)
                     return PumpValidationResult.Reject(PumpRejectReason.StaleSession, "lobby generation mismatch");
-                if (!string.Equals(req.Hello.ModVersion, GameBuildCatalog.ModVersion, StringComparison.Ordinal))
+                if (!GameBuildCatalog.IsWireCompatibleVersion(req.Hello.ModVersion))
                     return PumpValidationResult.Reject(PumpRejectReason.VersionMismatch, "mod version mismatch");
                 var fp = InariOnlinePlugin.State.Fingerprint;
                 if (fp == null || !req.Hello.GameFingerprintTag.AsSpan().SequenceEqual(PumpHello.TagFromHex(fp.ShortTag)))
@@ -1552,6 +1552,7 @@ namespace InariOnline.Mod
             _hostBeginLoadPending = false;
             if (_hostSession.BeginLoad(sceneName, challenge ? BossChallengeRound.ChallengeMode : BossChallengeRound.StoryMode))
             {
+                if (challenge) _challengeFailedOpenEntry = false;
                 _status = Localized("session.starting_notify_guests");
                 InariOnlinePlugin.Log.LogInfo($"[Session] 房主进入游戏场景 {sceneName}，广播 BeginLoad，等待客人 LoadComplete");
             }
@@ -2486,6 +2487,8 @@ namespace InariOnline.Mod
                 {
                     _hostGame.ResetRound();
                     _hostBeginLoadPending = _hostRoundScene.InRound && _hostSession.JoinedPlayerCount == 0;
+                    if (_hostChallengeScene != null && _hostSession.LastRoundEndReason is RoundEndReason.LoadFailed or RoundEndReason.LoadTimedOut)
+                        _challengeFailedOpenEntry = true;
                     string key = _hostSession.LastRoundEndReason switch
                     {
                         RoundEndReason.HostReturned => "chat.local.host_round_ended",
@@ -2669,7 +2672,7 @@ namespace InariOnline.Mod
                 SessionNonce = Lobby.SessionNonce,
                 ClientNonce = _joinAttemptId,
                 GameFingerprintTag = PumpHello.TagFromHex(fp.ShortTag),
-                ModVersion = GameBuildCatalog.ModVersion,
+                ModVersion = GameBuildCatalog.WireCompatibleVersion,
                 PasswordProof = Lobby.PasswordProof
             };
             _clientPump = new ClientPump(_clientLink, hello);
@@ -2779,6 +2782,19 @@ namespace InariOnline.Mod
                 {
                     RespawnRuleRuntime.ResetForRound(_clientSession.RoundId);
                     CoopRuntime.Rules = _clientSession.Rules;
+                    if (_clientSession.IsBossChallenge)
+                    {
+                        RespawnRuleRuntime.BeginChallengeEntry(_clientSession.RoundId);
+                        var player = Singleton<GameManager>.Instance?.PlayerStateMachine;
+                        bool alive = player != null && player.CurrentStateType != PlayerStateType.Dead && player.Entity?.IsDead != true;
+                        if (!alive) alive = BossChallengeRuntime.RecoverGuestEntryPlayer(Singleton<GameManager>.Instance);
+                        RespawnRuleRuntime.CompleteChallengeEntryIfAlive(_clientSession.RoundId, alive);
+                    }
+                }
+                else if (st == SessionState.Loading && _clientSession.IsBossChallenge)
+                {
+                    CoopRuntime.Rules = _clientSession.Rules;
+                    RespawnRuleRuntime.BeginChallengeEntry(_clientSession.RoundId);
                 }
                 InariOnlinePlugin.Log.LogInfo($"[Session] 客人会话状态 -> {st}");
                 if (st == SessionState.InGame)

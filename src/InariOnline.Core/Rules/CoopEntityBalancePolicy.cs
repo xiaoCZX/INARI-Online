@@ -11,13 +11,15 @@ namespace InariOnline.Core.Rules
         public ushort Archetype { get; }
         public int EstimatedBytes { get; }
         public bool IsBoss { get; }
+        public bool IsHazardWarning { get; }
 
-        public EntitySelectionCandidate(uint entityId, ushort archetype, int estimatedBytes, bool isBoss)
+        public EntitySelectionCandidate(uint entityId, ushort archetype, int estimatedBytes, bool isBoss, bool isHazardWarning = false)
         {
             EntityId = entityId;
             Archetype = archetype;
             EstimatedBytes = estimatedBytes;
             IsBoss = isBoss;
+            IsHazardWarning = isHazardWarning;
         }
     }
 
@@ -35,17 +37,20 @@ namespace InariOnline.Core.Rules
 
             var selected = new List<int>(Math.Min(maxEntities, candidates.Count));
             int used = 0;
-            SelectPass(candidates, true, maxEntities, maxBytes, selected, ref used);
-            SelectPass(candidates, false, maxEntities, maxBytes, selected, ref used);
+            SelectPass(candidates, 0, maxEntities, maxBytes, selected, ref used);
+            SelectPass(candidates, 1, maxEntities, maxBytes, selected, ref used);
+            SelectPass(candidates, 2, maxEntities, maxBytes, selected, ref used);
             return selected.ToArray();
         }
 
-        private static void SelectPass(IList<EntitySelectionCandidate> candidates, bool bosses, int maxEntities, int maxBytes, List<int> selected, ref int used)
+        private static void SelectPass(IList<EntitySelectionCandidate> candidates, int pass, int maxEntities, int maxBytes, List<int> selected, ref int used)
         {
             for (int i = 0; i < candidates.Count && selected.Count < maxEntities; i++)
             {
                 var candidate = candidates[i];
-                if (candidate.IsBoss != bosses || selected.Contains(i)) continue;
+                bool matches = pass == 0 ? candidate.IsBoss && !candidate.IsHazardWarning :
+                    pass == 1 ? candidate.IsHazardWarning : !candidate.IsBoss && !candidate.IsHazardWarning;
+                if (!matches || selected.Contains(i)) continue;
                 int size = Math.Max(0, candidate.EstimatedBytes);
                 if (size > maxBytes - used) continue;
                 selected.Add(i);

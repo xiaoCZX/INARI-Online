@@ -170,7 +170,7 @@ public interface ISteamGateway {
 | 键 | 设置者 | 示例 | 说明 |
 |---|---|---|---|
 | `io_proto` | 房主，创建时 | `23` | 网络协议主版本。不兼容的客户端直接过滤或拒绝 |
-| `io_mod` | 房主 | `0.1.0` | 模组版本（仅提示，兼容性以 `io_proto` 与 `io_game` 为准） |
+| `io_mod` | 房主 | `0.1.0` | wire 兼容标识（alpha-0.1.0 与 alpha-0.1.1 保持相同）；产品版本显示在 F9 |
 | `io_game` | 房主 | `a1b2c3d4` | 游戏程序集构建哈希（M0 定义，取主程序集 MVID 或文件哈希前 8 位） |
 | `io_mode` | 房主 | `coop` | 玩法模式；为未来扩展保留 |
 | `io_state` | 房主 | `lobby` / `loading` / `playing` / `closed` | 会话阶段 |
@@ -184,7 +184,7 @@ public interface ISteamGateway {
 | `io_peer1` 至 `io_peer3` | 房主 | `<SteamID>/<nonce>` | 当前代次已通过会话校验的客人身份 |
 | `io_scene` | 房主 | `Forest_01` | 当前场景标识（仅展示/加载参考，不作同步依据） |
 
-成员数据包括 `io_slot`（0=房主，1–3=客人）、`io_ready`（`0/1`）、`io_load`（`0–100`）、`io_ver`（模组版本）和继任者确认 `io_handoff_ready`。
+成员数据包括 `io_slot`（0=房主，1–3=客人）、`io_ready`（`0/1`）、`io_load`（`0–100`）、`io_ver`（wire 兼容标识 `0.1.0`）和继任者确认 `io_handoff_ready`。产品版本为 alpha-0.1.1，普通战役仍与 alpha-0.1.0 双向互通。
 
 大厅移交记录受 Steam 大厅元数据的长度限制。若无法完整保存记录，原房主保留房间并显示失败状态。
 
@@ -206,7 +206,7 @@ public interface ISteamGateway {
 
 1. 入口三种：大厅列表点击、好友邀请（`GameLobbyJoinRequested_t`）、启动参数 `+connect_lobby <id>`（游戏未运行时由 Steam 拉起）。
 2. 去重：同一 `lobbyId` 的并发加入只保留一个。
-3. `JoinLobby(id)` → `LobbyEnter_t` 成功 → 校验 `io_proto`/`io_game`/`io_mode` → 进入 `LobbyGuest`。
+3. `JoinLobby(id)` → `LobbyEnter_t` 成功 → 校验 `io_proto`/`io_game`/`io_mode` → 进入 `LobbyGuest`。alpha-0.1.1 保持 wire 兼容标识 `0.1.0`，Steam 列表与加入不以产品补丁版本筛选房间。
 4. 客人核验 Steam owner、`io_host`、`io_nonce` 与 `io_epoch`，以及容量、加入状态和房间密码。未就绪时退出并显示失败原因。
 
 ### 4.4 邀请与“加入游戏”
@@ -283,7 +283,7 @@ public interface ISteamGateway {
 
 ### 5.4 隧道握手
 
-应用协议 v27 使用 Pump v3。`PumpHello` 布局为 `magic("IOP1") | type=0x01 | pumpVersion(u16) | lobbyId(u64) | sessionNonce(u64) | clientNonce(u64) | gameFingerprintTag(8 bytes) | modVersionLen(u8)+utf8 | proofLen(u8)+proof`。密码校验值长度为 0 或 8 字节。
+应用协议 v27 使用 Pump v3。`PumpHello` 布局为 `magic("IOP1") | type=0x01 | pumpVersion(u16) | lobbyId(u64) | sessionNonce(u64) | clientNonce(u64) | gameFingerprintTag(8 bytes) | modVersionLen(u8)+utf8 | proofLen(u8)+proof`。`modVersion` 在 v27 中是精确比较的 wire 兼容标识 `0.1.0`，不是 F9 显示的产品版本；alpha-0.1.0 与 alpha-0.1.1 因此能双向进行普通战役握手。密码校验值长度为 0 或 8 字节。
 
 `PumpWelcome`：`magic | type=0x02 | playerId(u8) | pumpToken(16 bytes) | hostTick(u32)`。
 `PumpReject`：`magic | type=0x03 | reasonCode(u8) | messageLen(u16)+utf8`。
@@ -419,10 +419,12 @@ netManager.Connect("127.0.0.1", listenPort, pumpTokenHex); // key 用于房主 L
 | 0x72 | RulesUpdate | H→C | `roundId, rules`（大厅中回合号为 0） |
 | 0x7C | StorySyncAck | C→H | `roundId` |
 | 0x7D | SystemChat | H→C | `keyLen:u16 key:utf8 argCount:u8 [argLen:u16 arg:utf8] × argCount` |
-| 0x81 | BossChallengeSupport | C→H | 空负载，客人在 JoinAccepted 后声明首领战能力 |
-| 0x82 | BossChallengeState | H→C | `roundId:u32 flags:u8 phase:u8 lives:u8 animation:i32 animationSpeed/health/maxHealth/defence/maxDefence/clearTime:f32 musicStep:u8 openDoors:u16` |
+| 0x81 | BossChallengeSupport | C→H | 空负载，客人在 JoinAccepted 与回到 Lobby 后声明首领战能力；房主对匹配连接代次幂等接收 |
+| 0x82 | BossChallengeState | H→C | v27 基础 39 字节；可选扩展到 52 字节，附动画播放序号、片段键、归一化进度与停止标记 |
 
-首领战是 v27 的可选功能。房主确认所有已接入的客人声明能力后，才会为原版三张 `Scene_BossChallenge_*` 发送 `BeginLoad.Mode=1`，并关闭本轮的剧情发送与应答等待。旧版 v27 客人可继续加入普通战役。挑战期间（含两轮之间重新加载的间隙）暂停首次加入和断线重入。重试或前往下一阶段使用 `ReturnToLobby.Code=3` 和新的回合号，基线继续传当前场景名。`BossChallengeState` 只在已开始的同一挑战回合应用，`flags` 从低位起为开战、击败、已记录、有用时、隐藏和朝左。
+`JoinRequest.modVersion` 与 `PumpHello.modVersion` 一样使用精确比较的 wire 兼容标识 `0.1.0`。产品版本 `0.1.1` 供 F9 和发布包显示，不参与 v27 握手。
+
+首领战是 v27 的可选功能。房主确认所有已接入的客人声明能力后，才会为原版三张 `Scene_BossChallenge_*` 发送 `BeginLoad.Mode=1`，并关闭本轮的剧情发送与应答等待。旧版 v27 客人可继续加入普通战役。挑战期间（含两轮之间重新加载的间隙）暂停首次加入和断线重入。重试或前往下一阶段使用 `ReturnToLobby.Code=3` 和新的回合号，基线继续传当前场景名。`BossChallengeState` 只在同一挑战回合应用，旧 39 字节状态仍可读取。扩展状态为 52 字节。`flags` 从低位起为开战、击败、已记录、有用时、隐藏、朝左和机制血量。韧性上限为 12800，按每段 100 点限制为最多 128 个 UI 分段。
 
 `ShurikenFx` 的 `Kind` 取值为 `0 Throw`、`1 Dash`、`2 Stick`、`3 Remove`。`VisualId` 为 `uint64`，Kind=0/2/3 必须非零，Kind=1（Dash）固定为 0。`EntityId` 为 `uint32` 的房主快照实体 ID，Kind=2 可携带实体锚点；`Z`、`AnchorX`、`AnchorY` 和 `AnchorAngle` 均为 `float32`。世界锚点使用 `EntityId=0`，实体锚点只用于 Stick。
 

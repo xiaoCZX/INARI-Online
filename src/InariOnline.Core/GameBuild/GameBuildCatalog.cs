@@ -27,7 +27,12 @@ namespace InariOnline.Core.GameBuild
     public static class GameBuildCatalog
     {
         public const int ProtocolVersion = 27;
-        public const string ModVersion = "0.1.0";
+        public const string ProductVersion = "0.1.1";
+        public const string WireCompatibleVersion = "0.1.0";
+        public const string ModVersion = WireCompatibleVersion;
+
+        public static bool IsWireCompatibleVersion(string version) =>
+            string.Equals(version, WireCompatibleVersion, StringComparison.Ordinal);
 
         public static readonly IReadOnlyList<SupportedGameBuild> Supported = new[]
         {

@@ -37,6 +37,24 @@ namespace InariOnline.Tests
         }
 
         [Fact]
+        public void RejectedWipeTransactionKeepsAllDeathReceiptsForRetry()
+        {
+            var team = new TeamWipeTracker();
+            var ready = new Dictionary<byte, uint>();
+            team.Add(1);
+            team.SetPresence(1, true);
+            team.ObservePose(1, 2f);
+            team.ObserveLife(1, 4, TeamPlayerObservation.WaitingRespawn);
+
+            Assert.True(team.TryObserveWipe(3, true, 2.1f, ready));
+            Assert.Equal(4u, ready[1]);
+            Assert.True(team.TryObserveWipe(3, true, 2.2f, ready));
+            Assert.Equal(4u, ready[1]);
+            Assert.True(team.CommitWipe(3, ready));
+            Assert.False(team.TryObserveWipe(3, true, 2.3f, ready));
+        }
+
+        [Fact]
         public void UnknownOrStaleAliveGuestStillBlocksWipeUntilExplicitExit()
         {
             var team = new TeamWipeTracker();

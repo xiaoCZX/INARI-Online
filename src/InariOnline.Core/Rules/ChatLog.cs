@@ -28,6 +28,8 @@ namespace InariOnline.Core.Rules
         private readonly List<ChatEntry> _entries = new List<ChatEntry>(MaxEntries + 1);
         private long _nextId = 1;
 
+        public static string EscapeRichText(string text) => (text ?? string.Empty).Replace("<", "<\u200B");
+
         public ChatEntry AddPlayer(PlayerId sender, string senderName, string text, float nowSeconds)
         {
             var e = new ChatEntry { Id = _nextId++, IsSystem = false, Sender = sender, SenderName = senderName ?? string.Empty, Text = text ?? string.Empty, TimestampSeconds = nowSeconds };

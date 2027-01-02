@@ -267,7 +267,7 @@ namespace InariOnline.Steam
         {
             SteamMatchmaking.SetLobbyMemberData(lobby, KeySlot, "0");
             SteamMatchmaking.SetLobbyMemberData(lobby, KeyReady, "1");
-            SteamMatchmaking.SetLobbyMemberData(lobby, KeyVer, GameBuildCatalog.ModVersion);
+            SteamMatchmaking.SetLobbyMemberData(lobby, KeyVer, GameBuildCatalog.WireCompatibleVersion);
         }
 
         // ------------------------------------------------------------------ 搜索
@@ -343,6 +343,7 @@ namespace InariOnline.Steam
             if (owner == 0) owner = host;
             string tag = SteamMatchmaking.GetLobbyData(lobby, KeyGame);
             string protoStr = SteamMatchmaking.GetLobbyData(lobby, KeyProto);
+            string modVersion = SteamMatchmaking.GetLobbyData(lobby, KeyMod);
             string mode = SteamMatchmaking.GetLobbyData(lobby, KeyMode);
             string state = SteamMatchmaking.GetLobbyData(lobby, KeyState);
             bool validCapacity = LobbyPublication.TryReadCapacity(new SteamLobbyStore(lobby), out int max);
@@ -379,6 +380,12 @@ namespace InariOnline.Steam
             {
                 summary.Compatible = false;
                 summary.Incompatibility = $"协议版本不一致（{protoStr}）";
+                LogIncompatible(summary, protoStr, mode, tag, owner, host, summary.Incompatibility);
+            }
+            else if (!string.IsNullOrEmpty(modVersion) && !GameBuildCatalog.IsWireCompatibleVersion(modVersion))
+            {
+                summary.Compatible = false;
+                summary.Incompatibility = _localize("ui.lobby.protocol_mismatch");
                 LogIncompatible(summary, protoStr, mode, tag, owner, host, summary.Incompatibility);
             }
             else if (!string.Equals(mode, "coop", StringComparison.Ordinal))
@@ -420,7 +427,7 @@ namespace InariOnline.Steam
                 var expected = new[]
                 {
                     KeyProto, GameBuildCatalog.ProtocolVersion.ToString(CultureInfo.InvariantCulture),
-                    KeyMod, GameBuildCatalog.ModVersion,
+                    KeyMod, GameBuildCatalog.WireCompatibleVersion,
                     KeyGame, _gameTag ?? string.Empty,
                     KeyMode, "coop",
                     KeyHost, HostSteamId.ToString(CultureInfo.InvariantCulture),
@@ -513,6 +520,7 @@ namespace InariOnline.Steam
             }
 
             string protoStr = SteamMatchmaking.GetLobbyData(lobby, KeyProto);
+            string modVersion = SteamMatchmaking.GetLobbyData(lobby, KeyMod);
             string tag = SteamMatchmaking.GetLobbyData(lobby, KeyGame);
             string mode = SteamMatchmaking.GetLobbyData(lobby, KeyMode);
             string hostStr = SteamMatchmaking.GetLobbyData(lobby, KeyHost);
@@ -527,6 +535,8 @@ namespace InariOnline.Steam
             int max = 0;
             if (!int.TryParse(protoStr, out var proto) || proto != GameBuildCatalog.ProtocolVersion)
                 reason = new LocalizedText("lobby.protocol_mismatch_detail", protoStr, GameBuildCatalog.ProtocolVersion);
+            else if (!string.IsNullOrEmpty(modVersion) && !GameBuildCatalog.IsWireCompatibleVersion(modVersion))
+                reason = new LocalizedText("ui.lobby.protocol_mismatch");
             else if (!string.Equals(mode, "coop", StringComparison.Ordinal)) reason = new LocalizedText("ui.lobby.mode_mismatch");
             else if (!string.Equals(tag, _gameTag, StringComparison.OrdinalIgnoreCase))
                 reason = new LocalizedText("lobby.build_mismatch_detail", tag, _gameTag);
@@ -577,7 +587,7 @@ namespace InariOnline.Steam
             LobbyState = SteamMatchmaking.GetLobbyData(lobby, KeyState);
             MaxPlayers = max;
             _isPublicLobby = store.Read(KeyVis) == "public";
-            SteamMatchmaking.SetLobbyMemberData(lobby, KeyVer, GameBuildCatalog.ModVersion);
+            SteamMatchmaking.SetLobbyMemberData(lobby, KeyVer, GameBuildCatalog.WireCompatibleVersion);
             SteamMatchmaking.SetLobbyMemberData(lobby, KeyReady, "0");
             SteamMatchmaking.SetLobbyMemberData(lobby, KeyLoad, "0");
             SteamGateway.Log($"[Lobby] 已加入大厅 state={LobbyState} max={MaxPlayers}");

@@ -333,6 +333,20 @@ namespace InariOnline.Tests
         }
 
         [Fact]
+        public void PlayerMarkupIsEscapedForDisplayWithoutChangingStoredChatText()
+        {
+            const string submitted = "<color=#FF0000>hello</color>";
+            var entry = new InariOnline.Core.Rules.ChatLog().AddPlayer(
+                new InariOnline.Core.Rules.PlayerId(1), "<color=#00FF00>name</color>", submitted, 0f);
+
+            Assert.Equal(submitted, entry.Text);
+            Assert.Equal("<​color=#00FF00>name<​/color>",
+                InariOnline.Core.Rules.ChatLog.EscapeRichText(entry.SenderName));
+            Assert.Equal("<​color=#FF0000>hello<​/color>",
+                InariOnline.Core.Rules.ChatLog.EscapeRichText(entry.Text));
+        }
+
+        [Fact]
         public void Chat_Messages_RoundTrip_And_Reject_Overlong_Or_Truncated()
         {
             var send = new InariOnline.Core.Protocol.ChatSendMsg { Text = "大家好，这是留言" }.Encode();

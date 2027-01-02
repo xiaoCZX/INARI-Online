@@ -10,7 +10,7 @@ namespace InariOnline.Game.Patches
     internal static class Patch_BossChallenge_Select
     {
         private static MethodBase TargetMethod() => PatchRegistry.RequireTarget(typeof(BossChallengeSelectUI), "StartSelected", false, typeof(void));
-        private static bool Prefix() => BossChallengeRuntime.CanSelect?.Invoke() != false;
+        private static bool Prefix(BossChallengeSelectUI __instance) => BossChallengeRuntime.HandleSelection(__instance);
     }
 
     [HarmonyPatch]
@@ -31,7 +31,8 @@ namespace InariOnline.Game.Patches
     internal static class Patch_BossChallenge_TravelTrigger
     {
         private static MethodBase TargetMethod() => PatchRegistry.RequireTarget(typeof(SceneMoveTrigger), "OnTriggerEnter2D", false, typeof(void), typeof(UnityEngine.Collider2D));
-        private static bool Prefix() => !BossChallengeRuntime.IsGuestSave;
+        private static bool Prefix(SceneMoveTrigger __instance, UnityEngine.Collider2D __0) =>
+            BossChallengeRuntime.AllowTravelTrigger(__instance, __0);
     }
 
     [HarmonyPatch]
@@ -46,6 +47,13 @@ namespace InariOnline.Game.Patches
     {
         private static MethodBase TargetMethod() => PatchRegistry.RequireTarget(typeof(BossBlackboard), "CommitBossStart", false, typeof(void));
         private static bool Prefix(BossBlackboard __instance) => BossChallengeRuntime.AllowBossIntro(__instance);
+    }
+
+    [HarmonyPatch]
+    internal static class Patch_BossChallenge_AnimationReplay
+    {
+        private static MethodBase TargetMethod() => PatchRegistry.RequireTarget(typeof(CustomAnimator), nameof(CustomAnimator.ReplayCurrentClip), false, typeof(void));
+        private static void Postfix(CustomAnimator __instance) => BossChallengeRuntime.NotifyAnimationReplay(__instance);
     }
 
     [HarmonyPatch]
@@ -72,6 +80,33 @@ namespace InariOnline.Game.Patches
             __result = false;
             return false;
         }
+    }
+
+    [HarmonyPatch]
+    internal static class Patch_BossChallenge_DefenceRebuild
+    {
+        private static MethodBase TargetMethod() => PatchRegistry.RequireTarget(typeof(BossDefenceUI), "RebuildSegments", false, typeof(void), typeof(float), typeof(float));
+        private static void Prefix(ref float __0, ref float __1)
+        {
+            if (BossChallengeRuntime.IsGuestSave) BossChallengeRuntime.ClampDefenceUi(ref __0, ref __1);
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class Patch_BossChallenge_DefenceCount
+    {
+        private static MethodBase TargetMethod() => PatchRegistry.RequireTarget(typeof(BossDefenceUI), "SetActiveCount", false, typeof(void), typeof(int));
+        private static void Prefix(ref int __0)
+        {
+            if (BossChallengeRuntime.IsGuestSave) __0 = BossChallengeRuntime.ClampDefenceSegmentCount(__0);
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class Patch_BossChallenge_Retry
+    {
+        private static MethodBase TargetMethod() => PatchRegistry.RequireTarget(typeof(BossChallengeTimer), "Restart", false, typeof(void));
+        private static bool Prefix(BossChallengeTimer __instance) => BossChallengeRuntime.HandleTimerRestart(__instance);
     }
 
     [HarmonyPatch]
@@ -117,6 +152,13 @@ namespace InariOnline.Game.Patches
     }
 
     [HarmonyPatch]
+    internal static class Patch_BossChallenge_ReturnMainMenu
+    {
+        private static MethodBase TargetMethod() => PatchRegistry.RequireTarget(typeof(GameInGame2MainMenuScenarioEvent), nameof(GameInGame2MainMenuScenarioEvent.StartScenario), true, typeof(void), typeof(GameInGame2MainMenuScenarioEvent));
+        private static bool Prefix() => BossChallengeRuntime.AllowMainMenuReturn();
+    }
+
+    [HarmonyPatch]
     internal static class Patch_BossChallenge_BombSpawn
     {
         private static MethodBase TargetMethod() => PatchRegistry.RequireTarget(typeof(GameSequenceManager), nameof(GameSequenceManager.RegisterDynamicObject), false, typeof(void), typeof(InGameEntity));
@@ -142,7 +184,7 @@ namespace InariOnline.Game.Patches
             typeof(DamageSender), typeof(Vector2), typeof(float), typeof(InGameEntity), typeof(float));
         private static void Postfix(KeeperAxe __instance, InGameEntity __3)
         {
-            if (__3 is BossInGameEntity) BossChallengeHazards.Track(__instance);
+            if (__3 is BossInGameEntity) BossChallengeHazards.TrackAxeLaunch(__instance);
         }
     }
 

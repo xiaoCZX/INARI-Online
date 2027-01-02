@@ -60,6 +60,9 @@ namespace InariOnline.Game.Coop
             return false;
         }
 
+        internal static bool CheckNativeBindings() => SaveFileLock?.FieldType == typeof(SemaphoreSlim) &&
+            SavingOutGame?.FieldType == typeof(bool);
+
         public static bool TryOpen(GameManager gm, bool copyLocalSave, bool bossChallenge, out long generation)
         {
             generation = 0;

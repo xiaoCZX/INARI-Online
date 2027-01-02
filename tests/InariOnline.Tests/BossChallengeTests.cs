@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Text;
 using InariOnline.Core.Net;
 using InariOnline.Core.Protocol;
+using InariOnline.Core.Rules;
 using Xunit;
 
 namespace InariOnline.Tests
@@ -114,6 +115,84 @@ namespace InariOnline.Tests
             Assert.False(harness.Host.CanBeginBossChallenge());
         }
 
+        [Fact]
+        public void LateJoinedCapabilityIsAcceptedDuringCampaignAndSurvivesReturnToLobby()
+        {
+            using var harness = NewHarness(out var first);
+            Assert.True(harness.Host.BeginLoad(Story));
+            harness.Network.DeliverAll();
+            var late = AddChallengeGuest(harness, 2);
+            Assert.Equal(SessionState.InGame, late.Session.State);
+            Assert.True(harness.Host.CanBeginBossChallenge());
+
+            Assert.True(harness.Host.SuspendSessionToLobby("return", RoundEndReason.HostReturned));
+            harness.Network.DeliverAll();
+            Assert.Equal(SessionState.Lobby, first.Session.State);
+            Assert.Equal(SessionState.Lobby, late.Session.State);
+            Assert.True(harness.Host.CanBeginBossChallenge());
+            Assert.True(harness.Host.BeginLoad(First, BossChallengeRound.ChallengeMode));
+            harness.TickAll(0.05f, 4);
+            Assert.True(first.Session.IsBossChallenge);
+            Assert.True(late.Session.IsBossChallenge);
+        }
+
+        [Theory]
+        [InlineData(DeathMode.SpectateUntilNextRespawnPoint)]
+        [InlineData(DeathMode.RespawnAtLastRespawnPoint)]
+        public void EntryAndResultDeathsRecoverForBothDeathModes(DeathMode mode)
+        {
+            Assert.Equal(ChallengeDeathAction.RecoverDuringEntry,
+                BossChallengeDeathPolicy.Resolve(true, true, false, mode));
+            Assert.Equal(ChallengeDeathAction.RecoverAfterResult,
+                BossChallengeDeathPolicy.Resolve(true, false, true, mode));
+
+            var entry = new ChallengeEntryProtection();
+            entry.Begin(22);
+            Assert.False(entry.CanCompleteLoad(22, alive: false));
+            Assert.True(entry.NeedsRecovery(22, alive: false));
+            Assert.False(entry.CanCompleteLoad(21, alive: true));
+            Assert.True(entry.CanCompleteLoad(22, alive: true));
+            Assert.True(entry.MarkAlive(22));
+            Assert.False(entry.IsActive(22));
+
+            var fightAction = mode == DeathMode.SpectateUntilNextRespawnPoint
+                ? ChallengeDeathAction.WaitForTeam : ChallengeDeathAction.WaitForPenalty;
+            Assert.Equal(fightAction, BossChallengeDeathPolicy.Resolve(true, false, false, mode));
+        }
+
+        [Fact]
+        public void RejectedChallengeRequestDoesNotConsumeSceneRoundContext()
+        {
+            var context = new ChallengeRequestContext();
+            var source = new object();
+            Assert.False(context.TryBegin(source, 8, requestAccepted: false));
+            Assert.False(context.Active);
+            Assert.True(context.TryBegin(source, 8, requestAccepted: true));
+            Assert.True(context.Matches(source, 8));
+            Assert.False(context.Matches(new object(), 8));
+            Assert.False(context.Matches(source, 9));
+            Assert.False(context.TryBegin(new object(), 9, requestAccepted: true));
+            context.Clear();
+            Assert.False(context.Active);
+            Assert.True(context.TryBegin(source, 9, requestAccepted: true));
+        }
+
+        [Fact]
+        public void WipeRetryWaitsBetweenAttemptsAndRecoversAfterDeadline()
+        {
+            var retry = new ChallengeWipeRetryState();
+            retry.Begin(10f, 3f);
+            Assert.True(retry.CanRetry(10f));
+            retry.Rejected(10f, 0.5f);
+            Assert.False(retry.CanRetry(10.25f));
+            Assert.True(retry.CanRetry(10.5f));
+            retry.Rejected(10.5f, 0.5f);
+            Assert.False(retry.ShouldRecover(12.99f));
+            Assert.True(retry.ShouldRecover(13f));
+            retry.Complete();
+            Assert.False(retry.Active);
+        }
+
         [Theory]
         [InlineData(First, BossChallengeRound.StoryMode, false)]
         [InlineData(First, BossChallengeRound.ChallengeMode, true)]
@@ -195,9 +274,17 @@ namespace InariOnline.Tests
             Assert.Equal(SessionState.Lobby, guest.Session.State);
             Assert.Equal(1, guest.Game.RoundEnds);
             Assert.False(harness.Host.IsBossChallenge);
+            Assert.True(harness.Host.CanBeginBossChallenge());
+
+            guest.Game.LoadState = ClientLoadState.Ready;
+            Assert.True(harness.Host.BeginLoad(Second, BossChallengeRound.ChallengeMode));
+            harness.TickAll(0.05f, 4);
+            Assert.Equal(SessionState.InGame, harness.Host.State);
+            Assert.True(guest.Session.IsBossChallenge);
+            Assert.True(harness.Host.SuspendSessionToLobby("story", RoundEndReason.HostReturned));
+            harness.Network.DeliverAll();
 
             harness.Host.Options.BuildStorySync = () => new StorySyncMsg { Scene = Story };
-            guest.Game.LoadState = ClientLoadState.Ready;
             Assert.True(harness.Host.BeginLoad(Story));
             harness.TickAll(0.05f, 4);
             Assert.Equal(SessionState.InGame, guest.Session.State);
@@ -217,6 +304,50 @@ namespace InariOnline.Tests
 
             var invalid = new BossChallengeState(5, BossChallengeFlags.HasClearTime, 1, 0, 55, 1f, 0f, 100f, 0f, 0f, float.NaN).Encode();
             Assert.False(BossChallengeState.TryDecode(new PacketReader(invalid, 1, invalid.Length - 1), out _));
+        }
+
+        [Fact]
+        public void DefenceValuesForAllAuthoredBossesAndDefaultBalanceStayWithinUiBudget()
+        {
+            foreach (float maximum in new[] { 3500f, 3000f, 4000f, 6000f, BossChallengeState.MaxDisplayDefence })
+            {
+                var state = new BossChallengeState(7, BossChallengeFlags.Started, 1, 3, 12, 1f,
+                    100f, 100f, maximum, maximum, 0f);
+                byte[] bytes = state.Encode();
+                Assert.True(BossChallengeState.TryDecode(new PacketReader(bytes, 1, bytes.Length - 1), out var decoded));
+                Assert.Equal(maximum, decoded.MaxDefence);
+                Assert.True(decoded.MaxDefence / BossChallengeState.DefencePerSegment <= BossChallengeState.MaxDefenceSegments);
+            }
+        }
+
+        [Fact]
+        public void LegacyChallengeStateAndBoundedAnimationPlaybackDecodeSafely()
+        {
+            var state = new BossChallengeState(9, BossChallengeFlags.Started, 2, 3, -112, 1f,
+                80f, 100f, 3500f, 4000f, 0f, animationSequence: 5, animationClipKey: 77,
+                animationProgress: 0.5f, animationStopped: false);
+            byte[] bytes = state.Encode();
+            Assert.True(BossChallengeState.TryDecode(new PacketReader(bytes, 1, bytes.Length - 1), out var decoded));
+            Assert.Equal(5u, decoded.AnimationSequence);
+            Assert.Equal(77u, decoded.AnimationClipKey);
+            Assert.Equal(0.5f, decoded.AnimationProgress);
+
+            Array.Resize(ref bytes, bytes.Length - 13);
+            Assert.True(BossChallengeState.TryDecode(new PacketReader(bytes, 1, bytes.Length - 1), out decoded));
+            Assert.Equal(0u, decoded.AnimationSequence);
+        }
+
+        [Fact]
+        public void RepeatedHighDefenceMessagesAreRejectedAndCountedByTheClientSession()
+        {
+            using var harness = NewHarness(out var guest);
+            Assert.True(harness.Host.BeginLoad(First, BossChallengeRound.ChallengeMode));
+            harness.Network.DeliverAll();
+            var invalid = new BossChallengeState(guest.Session.RoundId, BossChallengeFlags.Started, 1, 3, 12, 1f,
+                100f, 100f, 12801f, 12801f, 0f).Encode();
+            long before = guest.Session.InvalidPackets;
+            for (int i = 0; i < 5; i++) guest.Endpoint.InjectFromHost(PacketChannel.Control, invalid);
+            Assert.Equal(before + 5, guest.Session.InvalidPackets);
         }
 
         [Fact]

@@ -33,6 +33,20 @@ namespace InariOnline.Tests
         }
 
         [Fact]
+        public void SnapshotBudgetKeepsBossAndAvoidableWarningAheadOfOrdinaryEntities()
+        {
+            var candidates = new[]
+            {
+                new EntitySelectionCandidate(1, 10, 30, false),
+                new EntitySelectionCandidate(2, 20, 30, true),
+                new EntitySelectionCandidate(3, BossChallengeHazard.Warning, 30, false, isHazardWarning: true),
+                new EntitySelectionCandidate(4, 10, 30, false)
+            };
+            var selected = CoopEntityBalancePolicy.SelectEntityIndices(candidates, 2, 60);
+            Assert.Equal(new[] { 1, 2 }, selected);
+        }
+
+        [Fact]
         public void EntityIdentity_RequiresArchetypePrototypeAndPosition()
         {
             Assert.True(CoopEntityBalancePolicy.MatchesEntityIdentity(20, 20, 77, 77, 4f, 16f));

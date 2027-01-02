@@ -27,6 +27,9 @@ namespace InariOnline.Tests
             }
             Assert.True(challengeHooks > 0);
             Assert.True((bool)typeof(BossChallengeRuntime).GetMethod("CheckNativeBindings", PrivateStatic).Invoke(null, null));
+            var clamp = typeof(BossChallengeRuntime).GetMethod("ClampDefenceSegmentCount", PrivateStatic);
+            Assert.Equal(128, clamp.Invoke(null, new object[] { 10000 }));
+            Assert.Equal(0, clamp.Invoke(null, new object[] { -4 }));
         }
 
         [Fact]

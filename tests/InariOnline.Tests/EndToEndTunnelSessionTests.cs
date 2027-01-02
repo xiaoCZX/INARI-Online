@@ -38,7 +38,7 @@ namespace InariOnline.Tests
                 if (req.RemoteSteamId != GuestSteam) return PumpValidationResult.Reject(PumpRejectReason.NotMember, "not member");
                 if (req.Hello.LobbyId != LobbyId || req.Hello.SessionNonce != Nonce) return PumpValidationResult.Reject(PumpRejectReason.StaleSession, "stale");
                 if (!req.Hello.GameFingerprintTag.SequenceEqual(Tag)) return PumpValidationResult.Reject(PumpRejectReason.GameBuildMismatch, "build");
-                if (!string.Equals(req.Hello.ModVersion, GameBuildCatalog.ModVersion, StringComparison.Ordinal)) return PumpValidationResult.Reject(PumpRejectReason.VersionMismatch, "mod");
+                if (!string.Equals(req.Hello.ModVersion, GameBuildCatalog.WireCompatibleVersion, StringComparison.Ordinal)) return PumpValidationResult.Reject(PumpRejectReason.VersionMismatch, "mod");
                 return PumpValidationResult.Accept(new PlayerIdValue(1));
             });
             var hostPump = new HostPump(listener, validator, 2);
@@ -63,8 +63,10 @@ namespace InariOnline.Tests
             var hello = new PumpHello
             {
                 LobbyId = LobbyId, SessionNonce = Nonce, ClientNonce = 7,
-                GameFingerprintTag = Tag, ModVersion = GameBuildCatalog.ModVersion
+                GameFingerprintTag = Tag, ModVersion = GameBuildCatalog.WireCompatibleVersion
             };
+            Assert.Equal("0.1.0", hello.ModVersion);
+            Assert.Equal("0.1.1", GameBuildCatalog.ProductVersion);
             var clientPump = new ClientPump(link, hello);
             var clientTransport = new LiteNetTransport();
             clientTransport.StartClient();

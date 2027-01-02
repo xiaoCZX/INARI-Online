@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using InariOnline.Core.GameBuild;
 using InariOnline.Core.Net;
 using InariOnline.Core.Protocol;
 using InariOnline.Core.Rules;
@@ -68,6 +69,18 @@ namespace InariOnline.Tests
             };
             Assert.True(LobbyHandoff.TryCreate(11, 123, 22, 456, true, "playing", true, 55, Proof, new ulong[] { 77, 88 }, rules, out var handoff));
             return handoff;
+        }
+
+        [Fact]
+        public void PublishedLobbyUsesWireVersionAndKeepsCompatibleWithAlpha010()
+        {
+            var lobby = OpenRoom(4);
+
+            Assert.Equal(GameBuildCatalog.WireCompatibleVersion, lobby.Read("io_mod"));
+            Assert.Equal("0.1.0", lobby.Read("io_mod"));
+            Assert.True(GameBuildCatalog.IsWireCompatibleVersion(lobby.Read("io_mod")));
+            Assert.Equal("0.1.1", GameBuildCatalog.ProductVersion);
+            Assert.Equal(GameBuildCatalog.ProtocolVersion, 27);
         }
 
         [Theory]
